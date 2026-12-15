@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Activity, Download, Mail, Play, Square, Plus, Trash2, CheckCircle2, Layers, Cpu } from 'lucide-react';
 import { api, formatBytes } from '../api';
+import { OpsP2Panel } from './OpsP2Panel';
 import type { HostSnapshot, Role } from '../types';
 
 interface OpsCenterViewProps {
@@ -582,6 +583,8 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
           </div>
         </form>
       )}
+
+      {tab === 'health' && <OpsP2Panel snapshots={snapshots} isAdmin={isAdmin} />}
     </div>
   );
 };

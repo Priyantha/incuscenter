@@ -462,11 +462,25 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                   )}
                 </div>
 
-                {/* PCI & USB */}
+                {/* PCI, USB & Physical Storage Disks */}
                 <div className="border border-slate-200 rounded p-3 space-y-1.5">
                   <div className="font-semibold text-slate-700">
-                    PCI ({hwDevices.resources.pci?.devices?.length || 0}) &amp; USB ({hwDevices.resources.usb?.devices?.length || 0})
+                    PCI ({hwDevices.resources.pci?.devices?.length || 0}), USB ({hwDevices.resources.usb?.devices?.length || 0}) &amp; Disks ({hwDevices.resources.storage?.disks?.length || 0})
                   </div>
+                  {(hwDevices.resources.storage?.disks || []).length > 0 && (
+                    <div className="space-y-1 pb-1 border-b border-slate-100">
+                      {(hwDevices.resources.storage.disks as any[]).slice(0, 6).map((d, idx) => (
+                        <div key={`disk-${idx}`} className="flex items-center justify-between text-[11px] px-2 py-1 rounded bg-slate-50">
+                          <span className="truncate mr-2 font-mono">
+                            {d.id} · {d.model || d.type || 'disk'}
+                          </span>
+                          <span className="text-slate-600 shrink-0 font-mono">
+                            {d.size ? formatBytes(d.size) : '—'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {(hwDevices.resources.pci?.devices || []).length === 0 && (hwDevices.resources.usb?.devices || []).length === 0 ? (
                     <div className="text-slate-400">No passthrough PCI/USB devices reported.</div>
                   ) : (
@@ -933,6 +947,28 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                                 title="Resize custom volume quota"
                               >
                                 Resize
+                              </button>
+                              <button
+                                onClick={async () => {
+                                  const dstPool = window.prompt(`Copy volume "${v.name}" to target pool:`, v.pool);
+                                  if (!dstPool?.trim()) return;
+                                  const dstName = window.prompt('Target volume name:', `${v.name}-copy`);
+                                  if (!dstName?.trim()) return;
+                                  try {
+                                    await api.copyStorageVolume(host.id, v.pool, v.name, {
+                                      target_pool: dstPool.trim(),
+                                      target_name: dstName.trim(),
+                                    });
+                                    setVolMsg(`Copied ${v.pool}/${v.name} → ${dstPool.trim()}/${dstName.trim()}.`);
+                                    onSync();
+                                  } catch (err) {
+                                    setVolMsg(err instanceof Error ? err.message : 'Volume copy failed');
+                                  }
+                                }}
+                                className="text-slate-600 hover:text-teal-800 px-1.5 py-0.5 text-[11px] font-semibold border border-slate-200 rounded bg-white hover:bg-slate-50 cursor-pointer"
+                                title="Copy custom volume to another pool or name"
+                              >
+                                Copy
                               </button>
                               <button
                                 onClick={async () => {

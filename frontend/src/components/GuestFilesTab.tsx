@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Folder, FileText, Download, Save, ArrowUp, RefreshCw } from 'lucide-react';
 import { api } from '../api';
+import { GuestUpdatesAndScripts } from './GuestUpdatesAndScripts';
 import type { Role } from '../types';
 
 interface GuestFilesTabProps {
@@ -70,6 +71,7 @@ export const GuestFilesTab: React.FC<GuestFilesTabProps> = ({ hostId, project, i
   };
 
   return (
+    <>
     <div className="bg-white border border-slate-200 rounded-lg overflow-hidden text-xs">
       <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
         <form
@@ -154,5 +156,7 @@ export const GuestFilesTab: React.FC<GuestFilesTabProps> = ({ hostId, project, i
         />
       )}
     </div>
+    <GuestUpdatesAndScripts hostId={hostId} project={project} instanceName={instanceName} isRunning={true} />
+    </>
   );
 };

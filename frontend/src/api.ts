@@ -843,6 +843,122 @@ export const api = {
     if (!res.ok) throw new Error(data.error || `VM import failed (${res.status})`);
     return data as { task: TaskRecord; name: string };
   },
+
+  // Phase 15: Scoped RBAC Grants, Volume Copy, Cluster Groups, Cert Expiry, Datastoreclusters, Guest Updates/Scripts, Image Distribute, Settings & Update Planner
+  listUserGrants: () =>
+    request<{ grants: Array<{ id: number; user_id: number; username: string; host_id: string; project: string; role: Role; created_at: string }> }>(
+      '/api/v1/rbac/grants'
+    ),
+  createUserGrant: (payload: { user_id: number; host_id: string; project: string; role: Role }) =>
+    request<{ status: string }>('/api/v1/rbac/grants', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteUserGrant: (id: number) =>
+    request<{ status: string }>(`/api/v1/rbac/grants/${id}`, { method: 'DELETE' }),
+  copyStorageVolume: (hostId: string, pool: string, name: string, payload: { target_pool: string; target_name: string; volume_only?: boolean }) =>
+    request<{ status: string; target_pool: string; target_name: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/volumes/custom/${encodeURIComponent(name)}/copy`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  listClusterGroups: (hostId: string) =>
+    request<{ groups: Array<{ name: string; description?: string; members: string[] }> }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/groups`
+    ),
+  createClusterGroup: (hostId: string, payload: { name: string; description?: string; members: string[] }) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/groups`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteClusterGroup: (hostId: string, group: string) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/groups/${encodeURIComponent(group)}`, {
+      method: 'DELETE',
+    }),
+  patchClusterFailureDomain: (hostId: string, member: string, failure_domain: string) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/members/${encodeURIComponent(member)}/failure-domain`,
+      { method: 'PATCH', body: JSON.stringify({ failure_domain }) }
+    ),
+  deleteClusterMember: (hostId: string, member: string, force = false) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/members/${encodeURIComponent(member)}?force=${force ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    ),
+  listHostCertificates: (hostId: string) =>
+    request<{
+      certificates: Array<{
+        fingerprint: string;
+        name: string;
+        type: string;
+        restricted: boolean;
+        projects: string[];
+        subject: string;
+        not_after: string;
+        days_remaining: number;
+        expiring_soon: boolean;
+      }>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/certificates`),
+  listStoragePoolGroups: () =>
+    request<{
+      groups: Array<{
+        id: string;
+        name: string;
+        description: string;
+        required_driver: string;
+        min_free_pct: number;
+        members: Array<{ host_id: string; pool_name: string }>;
+        total_bytes: number;
+        used_bytes: number;
+        compliant: boolean;
+        violations: string[];
+      }>;
+    }>('/api/v1/storage/pool-groups'),
+  createStoragePoolGroup: (payload: {
+    name: string;
+    description?: string;
+    required_driver?: string;
+    min_free_pct?: number;
+    members: Array<{ host_id: string; pool_name: string }>;
+  }) => request<{ id: string }>('/api/v1/storage/pool-groups', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteStoragePoolGroup: (id: string) =>
+    request<{ status: string }>(`/api/v1/storage/pool-groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  guestUpdates: (hostId: string, name: string, project: string, action: 'check' | 'upgrade') =>
+    request<{ return_code: number; stdout: string; stderr: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/guest-updates?project=${encodeURIComponent(project)}`,
+      { method: 'POST', body: JSON.stringify({ action }) }
+    ),
+  listGuestScripts: () =>
+    request<{ scripts: Array<{ id: string; name: string; description: string; interpreter: string; body: string; created_at: string }> }>(
+      '/api/v1/guest-scripts'
+    ),
+  createGuestScript: (payload: { name: string; description?: string; interpreter?: string; body: string }) =>
+    request<{ script: { id: string; name: string } }>('/api/v1/guest-scripts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteGuestScript: (id: string) =>
+    request<{ status: string }>(`/api/v1/guest-scripts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  runGuestScript: (hostId: string, name: string, project: string, scriptId: string) =>
+    request<{ return_code: number; stdout: string; stderr: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/run-script/${encodeURIComponent(scriptId)}?project=${encodeURIComponent(project)}`,
+      { method: 'POST' }
+    ),
+  distributeImage: (hostId: string, fingerprint: string, payload: { project?: string; alias?: string; target_host_ids: string[] }) =>
+    request<{ task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/images/${encodeURIComponent(fingerprint)}/distribute`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  getAppSettings: () => request<{ settings: Record<string, string> }>('/api/v1/ops/settings'),
+  saveAppSettings: (settings: Record<string, string>) =>
+    request<{ status: string }>('/api/v1/ops/settings', { method: 'PUT', body: JSON.stringify({ settings }) }),
+  updatePlannerCheck: () =>
+    request<{
+      current_version: string;
+      latest_version: string;
+      update_available: boolean;
+      release_url?: string;
+      published_at?: string;
+      notes?: string;
+      error?: string;
+    }>('/api/v1/ops/update-check'),
+  exportConfigBundle: () => request<Record<string, unknown>>('/api/v1/ops/config-bundle'),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

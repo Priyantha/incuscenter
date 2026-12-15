@@ -247,6 +247,33 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/hosts/{id}/import/capabilities", s.authSvc.RequireRole(auth.RoleViewer, s.handleImportCapabilities))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/import/vm", s.authSvc.RequireRole(auth.RoleOperator, s.handleImportVM))
 
+	// Phase 15: Scoped RBAC Grants (ID04/ID05), Volume Copy (ST06), Cluster Groups/Failure Domains (CL05/06/09),
+	// TLS Cert Expiry (SE02), Datastoreclusters (SP01-SP03), Guest Updates & Scripts (GS05/GS09),
+	// Image Distribution (IM05/IM07), Settings/Retention/Update Planner/Config Export (VC03/VC04/AD02)
+	mux.HandleFunc("GET /api/v1/rbac/grants", s.authSvc.RequireRole(auth.RoleAdmin, s.handleListUserGrants))
+	mux.HandleFunc("POST /api/v1/rbac/grants", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateUserGrant))
+	mux.HandleFunc("DELETE /api/v1/rbac/grants/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteUserGrant))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/storage-pools/{pool}/volumes/custom/{name}/copy", s.authSvc.RequireRole(auth.RoleOperator, s.handleCopyStorageVolume))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/cluster/groups", s.authSvc.RequireRole(auth.RoleViewer, s.handleListClusterGroups))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/cluster/groups", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateClusterGroup))
+	mux.HandleFunc("DELETE /api/v1/hosts/{id}/cluster/groups/{group}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteClusterGroup))
+	mux.HandleFunc("PATCH /api/v1/hosts/{id}/cluster/members/{member}/failure-domain", s.authSvc.RequireRole(auth.RoleAdmin, s.handlePatchClusterFailureDomain))
+	mux.HandleFunc("DELETE /api/v1/hosts/{id}/cluster/members/{member}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteClusterMember))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/certificates", s.authSvc.RequireRole(auth.RoleViewer, s.handleListHostCertificates))
+	mux.HandleFunc("GET /api/v1/storage/pool-groups", s.authSvc.RequireRole(auth.RoleViewer, s.handleListStoragePoolGroups))
+	mux.HandleFunc("POST /api/v1/storage/pool-groups", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateStoragePoolGroup))
+	mux.HandleFunc("DELETE /api/v1/storage/pool-groups/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteStoragePoolGroup))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/guest-updates", s.authSvc.RequireRole(auth.RoleOperator, s.handleGuestUpdates))
+	mux.HandleFunc("GET /api/v1/guest-scripts", s.authSvc.RequireRole(auth.RoleViewer, s.handleListGuestScripts))
+	mux.HandleFunc("POST /api/v1/guest-scripts", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateGuestScript))
+	mux.HandleFunc("DELETE /api/v1/guest-scripts/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteGuestScript))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/run-script/{scriptId}", s.authSvc.RequireRole(auth.RoleOperator, s.handleRunGuestScript))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/images/{fingerprint}/distribute", s.authSvc.RequireRole(auth.RoleOperator, s.handleDistributeImage))
+	mux.HandleFunc("GET /api/v1/ops/settings", s.authSvc.RequireRole(auth.RoleAdmin, s.handleGetAppSettings))
+	mux.HandleFunc("PUT /api/v1/ops/settings", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveAppSettings))
+	mux.HandleFunc("GET /api/v1/ops/update-check", s.authSvc.RequireRole(auth.RoleViewer, s.handleUpdatePlannerCheck))
+	mux.HandleFunc("GET /api/v1/ops/config-bundle", s.authSvc.RequireRole(auth.RoleAdmin, s.handleExportConfigBundle))
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})

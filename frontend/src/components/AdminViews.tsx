@@ -16,6 +16,7 @@ import {
   Play,
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime } from '../api';
+import { ScopedGrantsPanel } from './ScopedGrantsPanel';
 import type {
   AuditEntry,
   HostRecord,
@@ -1117,7 +1118,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
           </table>
         </div>
 
-        {/* Effective Permissions Matrix (ID08) */}
+        {/* Effective Permissions Matrix */}
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
             <div className="text-sm font-bold text-slate-800 flex items-center gap-2">
@@ -1151,6 +1152,8 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
               ))}
           </div>
         </div>
+
+        <ScopedGrantsPanel users={users} snapshots={snapshots} />
 
         {/* OIDC / SSO Authentication (ID01) */}
         <form onSubmit={handleSaveOIDC} className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
