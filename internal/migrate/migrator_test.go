@@ -23,7 +23,7 @@ func TestBuildTargetSpecSanitizesVolatileAndMapsDevices(t *testing.T) {
 			"root": {"type": "disk", "path": "/", "pool": "local"},
 		},
 		ExpandedDevices: map[string]map[string]string{
-			"eth0": {"type": "nic", "name": "eth0", "network": "gptstage0"},
+			"eth0": {"type": "nic", "name": "eth0", "network": "appnet0"},
 		},
 	}
 

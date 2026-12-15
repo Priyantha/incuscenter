@@ -7,7 +7,7 @@ Thank you for your interest in contributing to IncusCenter!
 1. **Backend (Go 1.26+):**
    ```bash
    go test -v ./...
-   go run ./cmd/incuscenter --listen 127.0.0.1:8080 --db ./data/dev.db --dev-origin http://localhost:5173
+   INCUSCENTER_LISTEN=127.0.0.1:8080 INCUSCENTER_DATA_DIR=./data go run ./cmd/incuscenter
    ```
 
 2. **Frontend (React + TypeScript + Vite):**

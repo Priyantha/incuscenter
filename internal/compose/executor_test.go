@@ -18,7 +18,7 @@ services:
 volumes:
   appdata: {}
 `
-	steps, err := BuildExecutionPlan(valid, "default", "gptstage0")
+	steps, err := BuildExecutionPlan(valid, "default", "appnet0")
 	if err != nil {
 		t.Fatalf("BuildExecutionPlan failed: %v", err)
 	}
@@ -35,7 +35,7 @@ services:
     image: alpine:3.20
     depends_on: [a]
 `
-	if _, err := BuildExecutionPlan(cyclic, "default", "gptstage0"); err == nil {
+	if _, err := BuildExecutionPlan(cyclic, "default", "appnet0"); err == nil {
 		t.Fatal("expected cycle detection error")
 	}
 }

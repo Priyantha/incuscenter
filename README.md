@@ -10,6 +10,25 @@ IncusCenter brings enterprise-style multi-host inventory, real-time & historical
 
 ---
 
+## Screenshots
+
+All screenshots below were taken in the built-in demo mode with simulated hosts and example data.
+
+| | |
+|---|---|
+| ![Datacenter overview](docs/screenshots/01-datacenter-overview.png) | ![Interactive topology](docs/screenshots/02-topology.png) |
+| **Datacenter overview** across all managed hosts | **Interactive topology** of networks, workloads and volumes |
+| ![Host monitoring](docs/screenshots/03-host-monitoring.png) | ![Workloads](docs/screenshots/04-workloads.png) |
+| **Performance telemetry**: CPU, memory, disk IOPS and network | **Workloads**: LXC containers, OCI applications and VMs |
+| ![Storage](docs/screenshots/05-storage.png) | ![Networks](docs/screenshots/06-networks.png) |
+| **Storage**: volumes, usage vs. quota, S3 buckets | **Networks**: bridges, OVN, forwards, ACLs, peers, load balancers, BGP |
+
+![OCI and Compose](docs/screenshots/07-oci-compose.png)
+
+**OCI / Docker applications and Compose planner** running natively on Incus.
+
+---
+
 ## Key Features
 
 ### Multi-Host Inventory, Topology & Monitoring
@@ -74,12 +93,12 @@ cd ..
 # 2. Run tests
 go test ./...
 
-# 3. Build and start IncusCenter
+# 3. Build and start IncusCenter (configured via environment variables)
 go build -o incuscenter ./cmd/incuscenter
-./incuscenter --listen 127.0.0.1:8080 --db ./data/incuscenter.db
+INCUSCENTER_LISTEN=127.0.0.1:8080 INCUSCENTER_DATA_DIR=./data ./incuscenter
 ```
 
-Open `http://127.0.0.1:8080` to create the initial administrator account and register your first Incus host (or enable demo mode with `--demo`).
+Open `http://127.0.0.1:8080` to create the initial administrator account and register your first Incus host. Demo mode with simulated hosts is enabled by default (`INCUSCENTER_DEMO=true`); set `INCUSCENTER_DEMO=false` to disable it. See [deploy/incuscenter.env.example](deploy/incuscenter.env.example) for all options.
 
 ### Production Deployment
 See [deploy/DEPLOY.md](deploy/DEPLOY.md) for deploying IncusCenter as a single static Linux binary inside an Incus container or directly on a Linux host with `systemd`.

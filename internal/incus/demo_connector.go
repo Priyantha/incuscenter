@@ -92,7 +92,7 @@ func (d *DemoConnector) seed() {
 			Devices: map[string]map[string]string{
 				"eth0": {
 					"type":                   "nic",
-					"network":                "gptstage0",
+					"network":                "appnet0",
 					"security.mac_filtering": "true",
 					"security.ipv4_filtering": "true",
 				},
@@ -170,7 +170,7 @@ func (d *DemoConnector) seed() {
 		ip := fmt.Sprintf("%s.%s", d.subnetBase, sp.ipLast)
 		devs := map[string]map[string]string{
 			"root": {"type": "disk", "path": "/", "pool": "local", "size": sp.rootQuota},
-			"eth0": {"type": "nic", "network": "gptstage0", "ipv4.address": ip},
+			"eth0": {"type": "nic", "network": "appnet0", "ipv4.address": ip},
 		}
 		for _, vName := range sp.extraVols {
 			devs[vName] = map[string]string{
@@ -297,7 +297,7 @@ func (d *DemoConnector) seed() {
 	}
 	d.networks = []Network{
 		{
-			Name:        "gptstage0",
+			Name:        "appnet0",
 			Type:        "bridge",
 			Managed:     true,
 			Status:      "Created",
@@ -488,7 +488,7 @@ func (d *DemoConnector) CreateOCIInstance(_ context.Context, spec OCIDeploySpec)
 
 	netName := spec.Network
 	if netName == "" {
-		netName = "gptstage0"
+		netName = "appnet0"
 	}
 	ip := fmt.Sprintf("%s.%d", d.subnetBase, 100+len(d.instances))
 	devs := map[string]map[string]string{
