@@ -266,10 +266,13 @@ func (s *Server) handleInstanceSerialConsoleWS(w http.ResponseWriter, r *http.Re
 		for {
 			mt, data, rErr := ioWS.ReadMessage()
 			if rErr != nil {
+				_ = clientWS.Close()
 				return
 			}
-			if wErr := clientWS.WriteMessage(mt, data); wErr != nil {
-				return
+			if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
+				if wErr := clientWS.WriteMessage(websocket.TextMessage, data); wErr != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -296,7 +299,7 @@ func (s *Server) handleInstanceSerialConsoleWS(w http.ResponseWriter, r *http.Re
 				continue
 			}
 		}
-		if wErr := ioWS.WriteMessage(mt, data); wErr != nil {
+		if wErr := ioWS.WriteMessage(websocket.BinaryMessage, data); wErr != nil {
 			break
 		}
 	}

@@ -25,7 +25,9 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const dataDispRef = useRef<{ dispose: () => void } | null>(null);
   const [mode, setMode] = useState<'exec' | 'serial' | 'bootlog' | 'vga'>('exec');
   const [shell, setShell] = useState('auto');
   const [connected, setConnected] = useState(false);
@@ -36,6 +38,10 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
   const isVM = instanceType === 'virtual-machine';
 
   const disconnect = () => {
+    if (dataDispRef.current) {
+      dataDispRef.current.dispose();
+      dataDispRef.current = null;
+    }
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
@@ -65,7 +71,15 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
     disconnect();
     if (!containerRef.current) return;
 
+    // Ensure xterm is mounted inside the currently active containerRef DOM element
+    if (termRef.current && (!termRef.current.element || !containerRef.current.contains(termRef.current.element))) {
+      termRef.current.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    }
+
     if (!termRef.current) {
+      containerRef.current.innerHTML = '';
       const term = new Terminal({
         cursorBlink: true,
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
@@ -81,18 +95,13 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
       term.open(containerRef.current);
       fit.fit();
       termRef.current = term;
-
-      const onResize = () => {
-        fit.fit();
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-        }
-      };
-      window.addEventListener('resize', onResize);
+      fitRef.current = fit;
+    } else {
+      fitRef.current?.fit();
     }
 
     const term = termRef.current;
-    term.clear();
+    term.reset();
     term.writeln(
       `\x1b[36mConnecting to ${project}/${instanceName} (${targetMode === 'serial' ? 'serial console' : shell})...\x1b[0m`
     );
@@ -113,19 +122,26 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
     }
 
     const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
 
     ws.onopen = () => {
       setConnected(true);
+      fitRef.current?.fit();
       term.focus();
       ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      if (targetMode === 'serial') {
+        term.writeln('\x1b[90m(Connected — press Enter if the login prompt does not appear immediately)\x1b[0m');
+      }
     };
 
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         term.write(ev.data);
+      } else if (ev.data instanceof ArrayBuffer) {
+        term.write(new Uint8Array(ev.data));
       } else if (ev.data instanceof Blob) {
-        ev.data.text().then((t) => term.write(t));
+        ev.data.arrayBuffer().then((buf) => term.write(new Uint8Array(buf)));
       }
     };
 
@@ -144,9 +160,25 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
         ws.send(data);
       }
     });
+    dataDispRef.current = disp;
 
-    ws.addEventListener('close', () => disp.dispose());
+    ws.addEventListener('close', () => {
+      disp.dispose();
+      if (dataDispRef.current === disp) dataDispRef.current = null;
+    });
   };
+
+  useEffect(() => {
+    const onResize = () => {
+      if (mode !== 'exec' && mode !== 'serial') return;
+      fitRef.current?.fit();
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && termRef.current) {
+        wsRef.current.send(JSON.stringify({ type: 'resize', cols: termRef.current.cols, rows: termRef.current.rows }));
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [mode]);
 
   useEffect(() => {
     return () => {
@@ -260,13 +292,11 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
         )}
       </div>
 
-      {(mode === 'exec' || mode === 'serial') && (
-        <div
-          ref={containerRef}
-          className="h-[460px] w-full bg-[#0b1622] p-2"
-          onClick={() => termRef.current?.focus()}
-        />
-      )}
+      <div
+        ref={containerRef}
+        className={`h-[460px] w-full bg-[#0b1622] p-2 ${mode === 'exec' || mode === 'serial' ? '' : 'hidden'}`}
+        onClick={() => termRef.current?.focus()}
+      />
 
       {mode === 'bootlog' && (
         <pre className="h-[460px] overflow-auto bg-[#0b1622] text-slate-200 font-mono text-xs p-4 whitespace-pre-wrap">
