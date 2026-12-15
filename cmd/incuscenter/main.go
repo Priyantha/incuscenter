@@ -1,0 +1,111 @@
+// Command incuscenter runs the self-hosted vCenter-inspired multi-host Incus management server.
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"incuscenter/internal/alerts"
+	"incuscenter/internal/api"
+	"incuscenter/internal/auth"
+	"incuscenter/internal/collector"
+	"incuscenter/internal/config"
+	"incuscenter/internal/crypto"
+	"incuscenter/internal/db"
+	"incuscenter/internal/migrate"
+	"incuscenter/internal/sysbackup"
+	"incuscenter/web"
+)
+
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+
+	sqlDB, err := db.Open(cfg.DBPath)
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+	defer sqlDB.Close()
+
+	vault, err := crypto.NewVault(cfg.MasterKey)
+	if err != nil {
+		log.Fatalf("init vault: %v", err)
+	}
+
+	authSvc := auth.NewService(sqlDB, cfg.SessionTTL, cfg.CookieSecure)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Optional non-interactive admin bootstrap via environment variables.
+	if cfg.BootstrapAdmin != "" && cfg.BootstrapPass != "" {
+		if has, err := authSvc.HasUsers(ctx); err == nil && !has {
+			if _, err := authSvc.CreateUser(ctx, cfg.BootstrapAdmin, "Administrator", cfg.BootstrapPass, auth.RoleAdmin); err != nil {
+				log.Printf("bootstrap admin warning: %v", err)
+			} else {
+				log.Printf("bootstrapped initial admin user %q", cfg.BootstrapAdmin)
+			}
+		}
+	}
+
+	col := collector.NewManager(sqlDB, vault, cfg.PollInterval, cfg.MetricRetention)
+	if cfg.EnableDemoSeed {
+		if err := col.SeedDemoHosts(ctx); err != nil {
+			log.Printf("seed demo hosts warning: %v", err)
+		}
+	}
+
+	alertEval := alerts.NewEvaluator(sqlDB)
+	if err := alertEval.SeedDefaultRules(ctx); err != nil {
+		log.Printf("seed alert rules warning: %v", err)
+	}
+
+	go col.Start(ctx)
+	go func() {
+		ticker := time.NewTicker(cfg.PollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if snaps, err := col.GetAllSnapshots(ctx); err == nil {
+					alertEval.Evaluate(ctx, snaps)
+				}
+			}
+		}
+	}()
+
+	replSched := migrate.NewReplicationScheduler(sqlDB, col)
+	go replSched.Start(ctx)
+
+	sysBackupMgr := sysbackup.NewManager(sqlDB, vault)
+	go sysBackupMgr.Start(ctx)
+
+	apiSrv := api.NewServer(sqlDB, vault, authSvc, col, alertEval, replSched, sysBackupMgr, cfg.StaticDevOrigin, web.DistFS())
+	httpSrv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           apiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		log.Printf("IncusCenter listening on http://%s (db=%s, demo_seed=%t)", cfg.ListenAddr, cfg.DBPath, cfg.EnableDemoSeed)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("http server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("shutting down IncusCenter...")
+	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutCtx)
+}

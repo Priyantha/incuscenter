@@ -1,0 +1,826 @@
+import type {
+  AlertEvent,
+  AlertRule,
+  AuditEntry,
+  AuthStatus,
+  ComposeAnalysisResult,
+  ComposePlanRecord,
+  HostRecord,
+  HostSnapshot,
+  IncusImage,
+  Instance,
+  InstanceCreateSpec,
+  MetricPoint,
+  MigrationPreflightResult,
+  MigrationRequest,
+  OCIDigestResolution,
+  OCIRevisionRecord,
+  OCISearchResult,
+  OCITagInfo,
+  OIDCConfig,
+  ProbeResult,
+  RemoteImagePreset,
+  ReplicationJob,
+  Role,
+  SessionInfo,
+  Snapshot,
+  SystemBackupConfig,
+  TagAssignment,
+  TagCategory,
+  TaskRecord,
+  TransportType,
+  User,
+} from './types';
+
+async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    ...options,
+  });
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
+  if (!res.ok) {
+    const msg = (data as { error?: string })?.error || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export const api = {
+  authStatus: () => request<AuthStatus>('/api/v1/auth/status'),
+  setup: (username: string, display_name: string, password: string) =>
+    request<{ user: User }>('/api/v1/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username, display_name, password }),
+    }),
+  login: (username: string, password: string) =>
+    request<{ user: User }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => request<{ status: string }>('/api/v1/auth/logout', { method: 'POST' }),
+
+  inventory: () => request<{ hosts: HostSnapshot[]; generated_at: string }>('/api/v1/inventory'),
+  syncHost: (hostId: string) => request<HostSnapshot>(`/api/v1/hosts/${encodeURIComponent(hostId)}/sync`, { method: 'POST' }),
+
+  probeHost: (payload: {
+    name: string;
+    transport_type: TransportType;
+    endpoint: string;
+    ssh_user?: string;
+    ssh_host_key_fingerprint?: string;
+    tls_cert_fingerprint?: string;
+    socket_path?: string;
+    credentials?: Record<string, string>;
+  }) =>
+    request<ProbeResult>('/api/v1/hosts/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createHost: (payload: {
+    name: string;
+    location: string;
+    environment_tag: string;
+    description: string;
+    transport_type: TransportType;
+    endpoint: string;
+    ssh_user?: string;
+    ssh_host_key_fingerprint?: string;
+    tls_cert_fingerprint?: string;
+    socket_path?: string;
+    enabled?: boolean;
+    credentials?: Record<string, string>;
+  }) =>
+    request<{ host: HostRecord }>('/api/v1/hosts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateHost: (
+    hostId: string,
+    payload: {
+      name: string;
+      location: string;
+      environment_tag: string;
+      description: string;
+      transport_type: TransportType;
+      endpoint: string;
+      ssh_user?: string;
+      ssh_host_key_fingerprint?: string;
+      tls_cert_fingerprint?: string;
+      socket_path?: string;
+      enabled?: boolean;
+      credentials?: Record<string, string>;
+    }
+  ) =>
+    request<{ host: HostRecord }>(`/api/v1/hosts/${encodeURIComponent(hostId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteHost: (hostId: string) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}`, { method: 'DELETE' }),
+
+  getInstance: (hostId: string, name: string, project = 'default') =>
+    request<{ instance: Instance }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}?project=${encodeURIComponent(project)}`
+    ),
+
+  instanceState: (hostId: string, name: string, project: string, action: string, force = false) =>
+    request<{ task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/state`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ project, action, force, timeout: 30 }),
+      }
+    ),
+
+  updateInstanceConfig: (
+    hostId: string,
+    name: string,
+    project: string,
+    patch: {
+      description?: string;
+      config?: Record<string, string>;
+      unset_keys?: string[];
+      root_quota?: string;
+      devices?: Record<string, Record<string, string>>;
+      remove_devices?: string[];
+      etag?: string;
+    }
+  ) =>
+    request<{ instance: Instance; task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/config?project=${encodeURIComponent(project)}`,
+      {
+        method: 'PUT',
+        headers: patch.etag ? { 'If-Match': patch.etag } : {},
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteInstance: (hostId: string, name: string, project = 'default') =>
+    request<{ task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}?project=${encodeURIComponent(project)}`,
+      { method: 'DELETE' }
+    ),
+
+  hostMetrics: (hostId: string, range: string) =>
+    request<{ points: MetricPoint[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/metrics?range=${encodeURIComponent(range)}`
+    ),
+
+  instanceMetrics: (hostId: string, name: string, project: string, range: string) =>
+    request<{ points: MetricPoint[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/metrics?project=${encodeURIComponent(project)}&range=${encodeURIComponent(range)}`
+    ),
+
+  tasks: (limit = 40) => request<{ tasks: TaskRecord[] }>(`/api/v1/tasks?limit=${limit}`),
+  users: () => request<{ users: User[] }>('/api/v1/users'),
+  createUser: (username: string, display_name: string, password: string, role: Role) =>
+    request<{ user: User }>('/api/v1/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, display_name, password, role }),
+    }),
+  updateUser: (id: number, display_name: string, role: Role, is_active: boolean, password = '') =>
+    request<{ user: User }>(`/api/v1/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ display_name, role, is_active, password }),
+    }),
+  sessions: () => request<{ sessions: SessionInfo[] }>('/api/v1/sessions'),
+  revokeSession: (id: string) =>
+    request<{ status: string }>(`/api/v1/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  audit: (limit = 100) => request<{ entries: AuditEntry[] }>(`/api/v1/audit?limit=${limit}`),
+
+  // Phase 2: OCI Registry, App Deployments & Docker Compose Analysis
+  ociSearch: (q: string) =>
+    request<{ results: OCISearchResult[] }>(`/api/v1/oci/search?q=${encodeURIComponent(q)}`),
+  ociTags: (registry: string, repo: string) =>
+    request<{ tags: OCITagInfo[] }>(
+      `/api/v1/oci/tags?registry=${encodeURIComponent(registry)}&repo=${encodeURIComponent(repo)}`
+    ),
+  ociResolve: (registry: string, repository: string, tag: string, target_arch = 'x86_64') =>
+    request<OCIDigestResolution>('/api/v1/oci/resolve', {
+      method: 'POST',
+      body: JSON.stringify({ registry, repository, tag, target_arch }),
+    }),
+  ociRevisions: () => request<{ revisions: OCIRevisionRecord[] }>('/api/v1/oci/revisions'),
+  ociDeploy: (hostId: string, spec: Record<string, unknown>) =>
+    request<{ revision_id: string; task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/oci/deploy`,
+      {
+        method: 'POST',
+        body: JSON.stringify(spec),
+      }
+    ),
+  ociProbeRevision: (revId: string) =>
+    request<{ revision_id: string; status: string; detail: string; checked_at: string }>(
+      `/api/v1/oci/revisions/${encodeURIComponent(revId)}/probe`,
+      { method: 'POST' }
+    ),
+  composeAnalyze: (payload: {
+    name?: string;
+    host_id?: string;
+    project?: string;
+    raw_yaml: string;
+    dotenv?: string;
+    active_profiles?: string[];
+    save?: boolean;
+  }) =>
+    request<{ plan_id: string; analysis: ComposeAnalysisResult }>('/api/v1/compose/analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  composePlans: () => request<{ plans: ComposePlanRecord[] }>('/api/v1/compose/plans'),
+  deleteComposePlan: (id: string) =>
+    request<{ status: string }>(`/api/v1/compose/plans/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  executeComposePlan: (id: string, host_id: string, project = 'default', network = 'incusbr0') =>
+    request<{ status: string; outcomes: Array<{ order: number; service: string; status: string; error?: string }> }>(
+      `/api/v1/compose/plans/${encodeURIComponent(id)}/execute`,
+      { method: 'POST', body: JSON.stringify({ host_id, project, network }) }
+    ),
+
+  // Phase 3: Snapshots & Alerts
+  listSnapshots: (hostId: string, name: string, project = 'default') =>
+    request<{ snapshots: Snapshot[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/snapshots?project=${encodeURIComponent(project)}`
+    ),
+  createSnapshot: (hostId: string, name: string, project: string, snapName: string, stateful: boolean, expires_days: number) =>
+    request<{ snapshot: string; task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/snapshots?project=${encodeURIComponent(project)}`,
+      { method: 'POST', body: JSON.stringify({ name: snapName, stateful, expires_days }) }
+    ),
+  restoreSnapshot: (hostId: string, name: string, project: string, snap: string, stateful = false) =>
+    request<{ task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/snapshots/${encodeURIComponent(snap)}/restore?project=${encodeURIComponent(project)}`,
+      { method: 'POST', body: JSON.stringify({ stateful }) }
+    ),
+  deleteSnapshot: (hostId: string, name: string, project: string, snap: string) =>
+    request<{ task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/snapshots/${encodeURIComponent(snap)}?project=${encodeURIComponent(project)}`,
+      { method: 'DELETE' }
+    ),
+
+  alertRules: () => request<{ rules: AlertRule[] }>('/api/v1/alerts/rules'),
+  createAlertRule: (rule: Partial<AlertRule>) =>
+    request<{ rule: AlertRule }>('/api/v1/alerts/rules', { method: 'POST', body: JSON.stringify(rule) }),
+  deleteAlertRule: (id: string) =>
+    request<{ status: string }>(`/api/v1/alerts/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  alertEvents: () => request<{ events: AlertEvent[] }>('/api/v1/alerts/events'),
+  ackAlertEvent: (id: string) =>
+    request<{ status: string }>(`/api/v1/alerts/events/${encodeURIComponent(id)}/ack`, { method: 'POST' }),
+
+  // vMotion / Workload Migration
+  migrationPreflight: (req: MigrationRequest) =>
+    request<MigrationPreflightResult>('/api/v1/migrations/preflight', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  migrationExecute: (req: MigrationRequest) =>
+    request<{ task: TaskRecord; preflight: MigrationPreflightResult }>('/api/v1/migrations/execute', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+
+  // Phase 4: VM/LXC Provisioning, Images, Storage Volumes, Console Log, Replication & OIDC
+  listImages: (hostId: string, project = 'default') =>
+    request<{ images: IncusImage[]; remote_presets: RemoteImagePreset[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/images?project=${encodeURIComponent(project)}`
+    ),
+  deleteImage: (hostId: string, fingerprint: string, project = 'default') =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/images/${encodeURIComponent(fingerprint)}?project=${encodeURIComponent(project)}`,
+      { method: 'DELETE' }
+    ),
+  createInstance: (hostId: string, spec: InstanceCreateSpec) =>
+    request<{ task: TaskRecord }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/instances`, {
+      method: 'POST',
+      body: JSON.stringify(spec),
+    }),
+  createStorageVolume: (
+    hostId: string,
+    pool: string,
+    payload: { name: string; content_type: string; size?: string; description?: string }
+  ) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/volumes`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  deleteStorageVolume: (hostId: string, pool: string, volType: string, name: string) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/volumes/${encodeURIComponent(volType)}/${encodeURIComponent(name)}`,
+      { method: 'DELETE' }
+    ),
+  getConsoleLog: (hostId: string, name: string, project = 'default') =>
+    request<{ log: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/console/log?project=${encodeURIComponent(project)}`
+    ),
+  listReplicationJobs: () => request<{ jobs: ReplicationJob[] }>('/api/v1/replication/jobs'),
+  createReplicationJob: (job: Partial<ReplicationJob>) =>
+    request<{ job: ReplicationJob }>('/api/v1/replication/jobs', {
+      method: 'POST',
+      body: JSON.stringify(job),
+    }),
+  deleteReplicationJob: (id: string) =>
+    request<{ status: string }>(`/api/v1/replication/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  runReplicationJob: (id: string) =>
+    request<{ task: TaskRecord }>(`/api/v1/replication/jobs/${encodeURIComponent(id)}/run`, { method: 'POST' }),
+  getOIDCConfig: () => request<{ oidc: OIDCConfig }>('/api/v1/auth/oidc/config'),
+  updateOIDCConfig: (payload: Partial<OIDCConfig> & { client_secret?: string }) =>
+    request<{ oidc: OIDCConfig }>('/api/v1/auth/oidc/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  // Phase 5: P1 Pilot Completion (Rename, Task Cancel, Profile Impact, Self-Backup)
+  renameInstance: (hostId: string, name: string, project: string, new_name: string) =>
+    request<{ status: string; new_name: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/rename?project=${encodeURIComponent(project)}`,
+      { method: 'POST', body: JSON.stringify({ new_name }) }
+    ),
+  cancelTask: (taskId: string) =>
+    request<{ status: string }>(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' }),
+  profileImpact: (hostId: string, profileName: string, config_key = '') =>
+    request<{
+      profile: string;
+      affected_count: number;
+      affected: Array<{
+        instance_name: string;
+        project: string;
+        status: string;
+        profile_order: string;
+        local_override: boolean;
+        effective_value: string;
+      }>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/profiles/${encodeURIComponent(profileName)}/impact`, {
+      method: 'POST',
+      body: JSON.stringify({ config_key }),
+    }),
+  getSystemBackupConfig: () => request<{ config: SystemBackupConfig }>('/api/v1/system/backup/config'),
+  saveSystemBackupConfig: (payload: Partial<SystemBackupConfig> & { secret?: string }) =>
+    request<{ config: SystemBackupConfig }>('/api/v1/system/backup/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  runSystemBackupNow: () =>
+    request<{ destination: string; size_bytes: number; config: SystemBackupConfig }>('/api/v1/system/backup/run', {
+      method: 'POST',
+    }),
+
+  // Phase 6: Tags, Projects/Quotas, Templates, Guest Files & Bulk Actions
+  listTagCategories: () => request<{ categories: TagCategory[] }>('/api/v1/tags/categories'),
+  createTagCategory: (payload: { name: string; description?: string; cardinality: 'single' | 'multi' }) =>
+    request<{ id: string }>('/api/v1/tags/categories', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTagCategory: (id: string) =>
+    request<{ status: string }>(`/api/v1/tags/categories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  createTag: (payload: { category_id: string; name: string; color: string }) =>
+    request<{ id: string }>('/api/v1/tags', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTag: (id: string) =>
+    request<{ status: string }>(`/api/v1/tags/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listTagAssignments: (object_type?: string, object_id?: string) => {
+    const qs = new URLSearchParams();
+    if (object_type) qs.set('object_type', object_type);
+    if (object_id) qs.set('object_id', object_id);
+    return request<{ assignments: TagAssignment[] }>(`/api/v1/tags/assignments?${qs.toString()}`);
+  },
+  assignTag: (tag_id: string, object_type: string, object_id: string) =>
+    request<{ status: string }>('/api/v1/tags/assign', {
+      method: 'POST',
+      body: JSON.stringify({ tag_id, object_type, object_id }),
+    }),
+  unassignTag: (tag_id: string, object_type: string, object_id: string) =>
+    request<{ status: string }>('/api/v1/tags/assign', {
+      method: 'DELETE',
+      body: JSON.stringify({ tag_id, object_type, object_id }),
+    }),
+  createProject: (hostId: string, payload: { name: string; description?: string; config?: Record<string, string> }) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/projects`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (hostId: string, name: string) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/projects/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  publishInstanceTemplate: (
+    hostId: string,
+    name: string,
+    project: string,
+    payload: { alias: string; description?: string; public?: boolean }
+  ) =>
+    request<{ task: TaskRecord; alias: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/publish?project=${encodeURIComponent(project)}`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  readInstanceFile: (hostId: string, name: string, project: string, path: string) =>
+    request<{ type: 'directory' | 'file'; path: string; entries?: string[]; content?: string; size?: number }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/files?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`
+    ),
+  writeInstanceFile: async (hostId: string, name: string, project: string, path: string, content: string) => {
+    const res = await fetch(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/files?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`,
+      { method: 'POST', credentials: 'include', body: content }
+    );
+    if (!res.ok) throw new Error(await res.text());
+    return res.json();
+  },
+  bulkInstanceAction: (hostId: string, payload: { project?: string; action: string; instances: string[] }) =>
+    request<{ results: Array<{ instance: string; status: string; error?: string; task_id?: string }> }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/bulk`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  effectivePermissions: () => request<{ permissions: Record<string, boolean> }>('/api/v1/auth/effective-permissions'),
+
+  // Phase 7: Storage Pools, Volume Resize, Networks/Leases/Forwards/ACLs & Cluster Maintenance
+  createStoragePool: (hostId: string, payload: { name: string; driver: string; description?: string; config?: Record<string, string> }) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  resizeStorageVolume: (hostId: string, pool: string, volType: string, name: string, size: string) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/volumes/${encodeURIComponent(volType)}/${encodeURIComponent(name)}/resize`,
+      { method: 'PUT', body: JSON.stringify({ size }) }
+    ),
+  createNetwork: (hostId: string, payload: { name: string; type: string; description?: string; config?: Record<string, string> }) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/networks`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteNetwork: (hostId: string, name: string) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  listNetworkLeases: (hostId: string, network: string) =>
+    request<{ leases: Array<{ hostname: string; hwaddr: string; address: string; type: string }> }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/leases`
+    ),
+  listNetworkForwards: (hostId: string, network: string) =>
+    request<{
+      forwards: Array<{
+        listen_address: string;
+        description: string;
+        ports: Array<{ protocol: string; listen_port: string; target_port: string; target_address: string }>;
+      }>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/forwards`),
+  listNetworkACLs: (hostId: string) =>
+    request<{ acls: Array<{ name: string; description: string; used_by?: string[] }> }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/network-acls`
+    ),
+  createNetworkACL: (hostId: string, payload: { name: string; description?: string }) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/network-acls`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteNetworkACL: (hostId: string, name: string) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/network-acls/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  createClusterJoinToken: (hostId: string, member_name: string) =>
+    request<{ token: string; member_name: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/join-token`, {
+      method: 'POST',
+      body: JSON.stringify({ member_name }),
+    }),
+  setClusterMemberState: (hostId: string, member: string, action: 'evacuate' | 'restore') =>
+    request<{ task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/members/${encodeURIComponent(member)}/state`,
+      { method: 'POST', body: JSON.stringify({ action }) }
+    ),
+
+  // Phase 8: OCI Private Registries (Vault), Rollback & In-Place Upgrade
+  listOCIRegistries: () =>
+    request<{
+      registries: Array<{
+        id: string;
+        name: string;
+        registry_url: string;
+        username: string;
+        has_credentials: boolean;
+        project_scope: string;
+      }>;
+    }>('/api/v1/oci/registries'),
+  createOCIRegistry: (payload: {
+    name: string;
+    registry_url: string;
+    username?: string;
+    password?: string;
+    project_scope?: string;
+  }) => request<{ id: string }>('/api/v1/oci/registries', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteOCIRegistry: (id: string) =>
+    request<{ status: string }>(`/api/v1/oci/registries/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  rollbackOCIRevision: (revId: string, payload?: { new_tag?: string; new_manifest_digest?: string }) =>
+    request<{ task: TaskRecord; action: string }>(`/api/v1/oci/revisions/${encodeURIComponent(revId)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+
+  // Phase 9: DRS Placement, Capacity Report, Appliance Health, IaC Export, SMTP & vApps
+  capacityReport: () =>
+    request<{
+      generated_at: string;
+      hosts: Array<{
+        host_id: string;
+        host_name: string;
+        status: string;
+        score: number;
+        recommended: boolean;
+        cpu_usage_pct: number | null;
+        mem_free_bytes: number;
+        mem_total_bytes: number;
+        storage_free_bytes: number;
+        storage_total_bytes: number;
+        workload_count: number;
+        note: string;
+        avg_cpu_pct_7d: number | null;
+        peak_cpu_pct_7d: number | null;
+        days_to_90pct_disk: number | null;
+      }>;
+    }>('/api/v1/ops/capacity-report'),
+  applianceHealth: () =>
+    request<{
+      status: string;
+      started_at: string;
+      uptime_seconds: number;
+      go_version: string;
+      goroutines: number;
+      heap_alloc_bytes: number;
+      db_size_bytes: number;
+      hosts_count: number;
+      host_metric_samples: number;
+      inst_metric_samples: number;
+      tasks_count: number;
+      audit_entries_count: number;
+    }>('/api/v1/ops/appliance-health'),
+  exportInstanceIaC: (hostId: string, name: string, project = 'default') =>
+    request<{ hcl: string; cli: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/iac?project=${encodeURIComponent(project)}`
+    ),
+  getSMTPConfig: () =>
+    request<{
+      smtp: {
+        enabled: boolean;
+        host: string;
+        port: number;
+        username: string;
+        has_password: boolean;
+        from_address: string;
+        to_addresses: string;
+        use_tls: boolean;
+      };
+    }>('/api/v1/settings/smtp'),
+  saveSMTPConfig: (payload: Record<string, unknown>) =>
+    request<{ smtp: Record<string, unknown> }>('/api/v1/settings/smtp', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testSMTP: () => request<{ status: string; to: string }>('/api/v1/settings/smtp/test', { method: 'POST' }),
+  listVApps: () =>
+    request<{
+      vapps: Array<{
+        id: string;
+        name: string;
+        description: string;
+        steps: Array<{ host_id: string; project: string; instance_name: string; delay_sec: number }>;
+      }>;
+    }>('/api/v1/vapps'),
+  createVApp: (payload: {
+    name: string;
+    description: string;
+    steps: Array<{ host_id: string; project: string; instance_name: string; delay_sec: number }>;
+  }) => request<{ id: string }>('/api/v1/vapps', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteVApp: (id: string) => request<{ status: string }>(`/api/v1/vapps/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  runVAppAction: (id: string, action: 'start' | 'stop') =>
+    request<{ task: TaskRecord }>(`/api/v1/vapps/${encodeURIComponent(id)}/${action}`, { method: 'POST' }),
+
+  // Phase 10: Optional Enterprise Integration Adapters
+  listIntegrations: () =>
+    request<{
+      integrations: Array<{
+        id: string;
+        kind: 'redfish' | 'kubernetes' | 'truenas' | 'linstor' | 'ceph';
+        name: string;
+        endpoint_url: string;
+        host_id?: string;
+        username?: string;
+        has_secret: boolean;
+        tls_skip_verify: boolean;
+        enabled: boolean;
+      }>;
+    }>('/api/v1/integrations'),
+  createIntegration: (payload: {
+    kind: 'redfish' | 'kubernetes' | 'truenas' | 'linstor' | 'ceph';
+    name: string;
+    endpoint_url: string;
+    host_id?: string;
+    username?: string;
+    secret?: string;
+    ca_cert_pem?: string;
+    tls_skip_verify?: boolean;
+  }) => request<{ id: string }>('/api/v1/integrations', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteIntegration: (id: string) =>
+    request<{ status: string }>(`/api/v1/integrations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  queryIntegration: (id: string) =>
+    request<{ kind: string; name: string; queried_at: string; telemetry: Record<string, unknown> }>(
+      `/api/v1/integrations/${encodeURIComponent(id)}/query`
+    ),
+
+  // Phase 11 & 12: Hardware Passthrough, OCI Scaling/Rolling Updates, Drift, Self-Service Catalog & API Explorer
+  hostHardwareDevices: (hostId: string) =>
+    request<{ resources: Record<string, unknown>; pci_owner: Record<string, string> }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/hardware-devices`
+    ),
+  listOCIAppGroups: () =>
+    request<{
+      groups: Array<{
+        id: string;
+        name: string;
+        host_id: string;
+        project: string;
+        registry: string;
+        repository: string;
+        tag: string;
+        replicas: number;
+        network: string;
+        cpu_limit: string;
+        memory_limit: string;
+      }>;
+    }>('/api/v1/oci/groups'),
+  createOCIAppGroup: (payload: Record<string, unknown>) =>
+    request<{ group: Record<string, unknown> }>('/api/v1/oci/groups', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteOCIAppGroup: (id: string) =>
+    request<{ status: string }>(`/api/v1/oci/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  scaleOCIAppGroup: (id: string, replicas: number) =>
+    request<{ task: TaskRecord }>(`/api/v1/oci/groups/${encodeURIComponent(id)}/scale`, {
+      method: 'POST',
+      body: JSON.stringify({ replicas }),
+    }),
+  rollingUpdateOCIAppGroup: (id: string, tag: string) =>
+    request<{ task: TaskRecord }>(`/api/v1/oci/groups/${encodeURIComponent(id)}/rolling-update`, {
+      method: 'POST',
+      body: JSON.stringify({ tag }),
+    }),
+  complianceDrift: () =>
+    request<{
+      baseline_incus_version: string;
+      hosts: Array<{
+        host_id: string;
+        host_name: string;
+        incus_version: string;
+        kernel_version: string;
+        os_name: string;
+        compliant: boolean;
+        findings: Array<{ severity: string; code: string; message: string }>;
+      }>;
+    }>('/api/v1/ops/compliance-drift'),
+  selfServiceCatalog: () =>
+    request<{
+      blueprints: Array<{
+        id: string;
+        name: string;
+        category: string;
+        kind: 'container' | 'virtual-machine' | 'oci';
+        source_type?: string;
+        alias?: string;
+        registry?: string;
+        repository?: string;
+        tag?: string;
+        cpu: string;
+        memory: string;
+        disk?: string;
+        description: string;
+      }>;
+    }>('/api/v1/catalog/blueprints'),
+  apiExplorerSpec: () =>
+    request<{ current_role: string; endpoints: Array<{ method: string; path: string; role: string; summary: string }> }>(
+      '/api/v1/ops/api-explorer'
+    ),
+
+  // Phase 13: ISO Upload (VM02), Incus S3 Storage Buckets (ST10), OVN Peers/LBs & BGP (SD04, SD06, SD07)
+  uploadISOVolume: async (hostId: string, pool: string, name: string, file: File) => {
+    const fd = new FormData();
+    fd.append('name', name);
+    fd.append('file', file);
+    const res = await fetch(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/isos?name=${encodeURIComponent(name)}`,
+      { method: 'POST', credentials: 'include', body: fd }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
+    return data as { status: string; pool: string; name: string };
+  },
+  listStorageBuckets: (hostId: string, pool: string) =>
+    request<{ buckets: Array<{ name: string; description?: string; size?: string; s3_url?: string; config?: Record<string, string> }> }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/buckets`
+    ),
+  createStorageBucket: (hostId: string, pool: string, payload: { name: string; size?: string; description?: string }) =>
+    request<{ bucket: { name: string; s3_url?: string } }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/buckets`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  deleteStorageBucket: (hostId: string, pool: string, bucket: string) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/buckets/${encodeURIComponent(bucket)}`,
+      { method: 'DELETE' }
+    ),
+  listStorageBucketKeys: (hostId: string, pool: string, bucket: string) =>
+    request<{ keys: Array<{ name: string; role: string; description?: string; 'access-key'?: string; 'secret-key'?: string }> }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/buckets/${encodeURIComponent(bucket)}/keys`
+    ),
+  createStorageBucketKey: (hostId: string, pool: string, bucket: string, payload: { name: string; role: 'admin' | 'read-only'; description?: string }) =>
+    request<{ key: { name: string; role: string; 'access-key'?: string; 'secret-key'?: string } }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/buckets/${encodeURIComponent(bucket)}/keys`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  deleteStorageBucketKey: (hostId: string, pool: string, bucket: string, keyName: string) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(pool)}/buckets/${encodeURIComponent(bucket)}/keys/${encodeURIComponent(keyName)}`,
+      { method: 'DELETE' }
+    ),
+  listNetworkPeers: (hostId: string, network: string) =>
+    request<{ peers: Array<{ name: string; description?: string; target_project?: string; target_network?: string; status?: string }> }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/peers`
+    ),
+  createNetworkPeer: (hostId: string, network: string, payload: { name: string; target_project?: string; target_network: string; description?: string }) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/peers`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  deleteNetworkPeer: (hostId: string, network: string, peer: string) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/peers/${encodeURIComponent(peer)}`,
+      { method: 'DELETE' }
+    ),
+  listNetworkLoadBalancers: (hostId: string, network: string) =>
+    request<{
+      load_balancers: Array<{
+        listen_address: string;
+        description?: string;
+        backends?: Array<{ name: string; target_address: string; target_port?: string }>;
+        ports?: Array<{ protocol: string; listen_port: string; target_backend: string[] }>;
+      }>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/load-balancers`),
+  createNetworkLoadBalancer: (
+    hostId: string,
+    network: string,
+    payload: {
+      listen_address: string;
+      description?: string;
+      backends: Array<{ name: string; target_address: string; target_port?: string }>;
+      ports: Array<{ protocol: string; listen_port: string; target_backend: string[] }>;
+    }
+  ) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/load-balancers`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  deleteNetworkLoadBalancer: (hostId: string, network: string, listenAddr: string) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/load-balancers/${encodeURIComponent(listenAddr)}`,
+      { method: 'DELETE' }
+    ),
+  patchHostBGP: (hostId: string, payload: { bgp_address?: string; bgp_asn?: string; bgp_routerid?: string }) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/bgp`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  patchNetworkBGP: (hostId: string, network: string, payload: { peer_name: string; peer_address?: string; peer_asn?: string; remove?: boolean }) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/networks/${encodeURIComponent(network)}/bgp`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+};
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || Number.isNaN(bytes)) return 'Unknown';
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const v = bytes / Math.pow(1024, i);
+  return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`;
+}
+
+export function formatRate(bps: number | null | undefined): string {
+  if (bps === null || bps === undefined || Number.isNaN(bps)) return 'Unknown';
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatRelativeTime(iso?: string): string {
+  if (!iso) return 'Never';
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 10) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}

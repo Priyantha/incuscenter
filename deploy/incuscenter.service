@@ -1,0 +1,26 @@
+[Unit]
+Description=IncusCenter Multi-Host Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=incuscenter
+Group=incuscenter
+EnvironmentFile=/etc/incuscenter/incuscenter.env
+ExecStart=/usr/local/bin/incuscenter
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/incuscenter
+CapabilityBoundingSet=
+LockPersonality=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target

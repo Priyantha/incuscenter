@@ -1,0 +1,373 @@
+// Package db manages the pure-Go SQLite database in WAL mode and runs schema migrations.
+package db
+
+import (
+	"database/sql"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Open initializes a SQLite database with WAL mode, foreign keys, and schema migrations.
+func Open(path string) (*sql.DB, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", path)
+	conn, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// SQLite handles concurrent readers best with a single writer or bounded pool.
+	conn.SetMaxOpenConns(4)
+	conn.SetMaxIdleConns(4)
+	conn.SetConnMaxLifetime(30 * time.Minute)
+
+	if err := conn.Ping(); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+
+	if err := migrate(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("migrate sqlite: %w", err)
+	}
+
+	return conn, nil
+}
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS users (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	username TEXT NOT NULL UNIQUE,
+	display_name TEXT NOT NULL,
+	password_hash TEXT NOT NULL,
+	role TEXT NOT NULL CHECK(role IN ('admin', 'operator', 'viewer')),
+	is_active INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	last_login_at DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+	id TEXT PRIMARY KEY,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	token_hash TEXT NOT NULL UNIQUE,
+	expires_at DATETIME NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	ip_address TEXT NOT NULL DEFAULT '',
+	user_agent TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS hosts (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	location TEXT NOT NULL DEFAULT 'OVH',
+	environment_tag TEXT NOT NULL DEFAULT 'production',
+	description TEXT NOT NULL DEFAULT '',
+	transport_type TEXT NOT NULL CHECK(transport_type IN ('ssh_unix', 'mtls', 'demo')),
+	endpoint TEXT NOT NULL,
+	ssh_user TEXT NOT NULL DEFAULT '',
+	ssh_host_key_fingerprint TEXT NOT NULL DEFAULT '',
+	tls_cert_fingerprint TEXT NOT NULL DEFAULT '',
+	encrypted_credentials TEXT NOT NULL DEFAULT '',
+	socket_path TEXT NOT NULL DEFAULT '/var/lib/incus/unix.socket',
+	api_extensions_json TEXT NOT NULL DEFAULT '[]',
+	incus_version TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'unknown',
+	last_seen_at DATETIME,
+	last_error TEXT NOT NULL DEFAULT '',
+	poll_interval_sec INTEGER NOT NULL DEFAULT 15,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+	id TEXT PRIMARY KEY,
+	request_id TEXT NOT NULL UNIQUE,
+	host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+	operation_id TEXT NOT NULL DEFAULT '',
+	user_id INTEGER,
+	username TEXT NOT NULL DEFAULT 'system',
+	action TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	target_type TEXT NOT NULL,
+	target_name TEXT NOT NULL,
+	status TEXT NOT NULL CHECK(status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled', 'unknown')),
+	cancellable INTEGER NOT NULL DEFAULT 0,
+	progress_json TEXT NOT NULL DEFAULT '{}',
+	error_message TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	finished_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_host ON tasks(host_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS metric_samples_host (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+	ts INTEGER NOT NULL,
+	cpu_pct REAL,
+	mem_used_bytes INTEGER,
+	mem_total_bytes INTEGER,
+	disk_read_iops REAL,
+	disk_write_iops REAL,
+	disk_read_bps REAL,
+	disk_write_bps REAL,
+	net_rx_bps REAL,
+	net_tx_bps REAL,
+	storage_used_bytes INTEGER,
+	storage_total_bytes INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_host_ts ON metric_samples_host(host_id, ts);
+
+CREATE TABLE IF NOT EXISTS metric_samples_instance (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	workload_kind TEXT NOT NULL CHECK(workload_kind IN ('vm', 'container', 'oci')),
+	ts INTEGER NOT NULL,
+	cpu_pct REAL,
+	mem_used_bytes INTEGER,
+	mem_limit_bytes INTEGER,
+	disk_read_iops REAL,
+	disk_write_iops REAL,
+	disk_read_bps REAL,
+	disk_write_bps REAL,
+	net_rx_bps REAL,
+	net_tx_bps REAL,
+	root_used_bytes INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_inst_ts ON metric_samples_instance(host_id, project, instance_name, ts);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	user_id INTEGER,
+	username TEXT NOT NULL,
+	action TEXT NOT NULL,
+	target_type TEXT NOT NULL,
+	target_id TEXT NOT NULL,
+	details_json TEXT NOT NULL DEFAULT '{}',
+	status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
+
+CREATE TABLE IF NOT EXISTS oci_revisions (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	registry TEXT NOT NULL,
+	repository TEXT NOT NULL,
+	tag TEXT NOT NULL,
+	manifest_digest TEXT NOT NULL DEFAULT '',
+	platform TEXT NOT NULL DEFAULT 'linux/amd64',
+	incus_fingerprint TEXT NOT NULL DEFAULT '',
+	entrypoint TEXT NOT NULL DEFAULT '',
+	env_keys_json TEXT NOT NULL DEFAULT '[]',
+	volumes_json TEXT NOT NULL DEFAULT '[]',
+	ports_json TEXT NOT NULL DEFAULT '[]',
+	probe_url TEXT NOT NULL DEFAULT '',
+	probe_status TEXT NOT NULL DEFAULT 'unknown',
+	probe_checked_at DATETIME,
+	probe_detail TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_oci_rev_host ON oci_revisions(host_id, project, instance_name);
+
+CREATE TABLE IF NOT EXISTS compose_plans (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	host_id TEXT NOT NULL DEFAULT '',
+	project TEXT NOT NULL DEFAULT 'default',
+	raw_yaml TEXT NOT NULL,
+	analysis_json TEXT NOT NULL,
+	status TEXT NOT NULL CHECK(status IN ('ready', 'needs_confirmation', 'blocked')),
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_compose_plans_created ON compose_plans(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS alert_rules (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	metric TEXT NOT NULL CHECK(metric IN ('host_unreachable', 'host_cpu_pct', 'host_mem_pct', 'storage_pool_pct', 'instance_stopped')),
+	threshold REAL NOT NULL DEFAULT 0,
+	duration_sec INTEGER NOT NULL DEFAULT 60,
+	severity TEXT NOT NULL CHECK(severity IN ('warning', 'critical')),
+	webhook_url TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS alert_events (
+	id TEXT PRIMARY KEY,
+	rule_id TEXT NOT NULL REFERENCES alert_rules(id) ON DELETE CASCADE,
+	host_id TEXT NOT NULL,
+	target_name TEXT NOT NULL,
+	severity TEXT NOT NULL,
+	status TEXT NOT NULL CHECK(status IN ('firing', 'acknowledged', 'resolved')),
+	message TEXT NOT NULL,
+	value_str TEXT NOT NULL DEFAULT '',
+	fired_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	acked_by TEXT NOT NULL DEFAULT '',
+	acked_at DATETIME,
+	resolved_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_alert_events_status ON alert_events(status, fired_at DESC);
+
+CREATE TABLE IF NOT EXISTS replication_jobs (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	source_host_id TEXT NOT NULL,
+	source_project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	target_host_id TEXT NOT NULL,
+	target_project TEXT NOT NULL DEFAULT 'default',
+	target_name TEXT NOT NULL,
+	target_pool TEXT NOT NULL DEFAULT '',
+	target_network TEXT NOT NULL DEFAULT '',
+	instance_only INTEGER NOT NULL DEFAULT 0,
+	interval_minutes INTEGER NOT NULL DEFAULT 1440,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_run_at DATETIME,
+	last_status TEXT NOT NULL DEFAULT 'never',
+	last_bytes INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS oidc_config (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	enabled INTEGER NOT NULL DEFAULT 0,
+	provider_name TEXT NOT NULL DEFAULT 'SSO (OIDC)',
+	issuer_url TEXT NOT NULL DEFAULT '',
+	client_id TEXT NOT NULL DEFAULT '',
+	encrypted_client_secret TEXT NOT NULL DEFAULT '',
+	redirect_url TEXT NOT NULL DEFAULT '',
+	default_role TEXT NOT NULL DEFAULT 'viewer' CHECK(default_role IN ('admin', 'operator', 'viewer')),
+	auto_create_users INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS system_backup_config (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	enabled INTEGER NOT NULL DEFAULT 0,
+	destination_type TEXT NOT NULL DEFAULT 'local' CHECK(destination_type IN ('local', 'sftp', 's3')),
+	interval_hours INTEGER NOT NULL DEFAULT 24,
+	keep_last INTEGER NOT NULL DEFAULT 14,
+	local_path TEXT NOT NULL DEFAULT '/var/lib/incuscenter/backups',
+	sftp_host TEXT NOT NULL DEFAULT '',
+	sftp_user TEXT NOT NULL DEFAULT 'root',
+	sftp_path TEXT NOT NULL DEFAULT '/var/backups/incuscenter',
+	s3_endpoint TEXT NOT NULL DEFAULT '',
+	s3_region TEXT NOT NULL DEFAULT 'us-east-1',
+	s3_bucket TEXT NOT NULL DEFAULT '',
+	s3_prefix TEXT NOT NULL DEFAULT 'incuscenter-backups/',
+	s3_access_key TEXT NOT NULL DEFAULT '',
+	encrypted_secret TEXT NOT NULL DEFAULT '',
+	last_run_at DATETIME,
+	last_status TEXT NOT NULL DEFAULT 'never',
+	last_file TEXT NOT NULL DEFAULT '',
+	last_size_bytes INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS tag_categories (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	cardinality TEXT NOT NULL DEFAULT 'single' CHECK(cardinality IN ('single', 'multi')),
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+	id TEXT PRIMARY KEY,
+	category_id TEXT NOT NULL REFERENCES tag_categories(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	color TEXT NOT NULL DEFAULT '#0d9488',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(category_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS object_tags (
+	tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+	object_type TEXT NOT NULL,
+	object_id TEXT NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (tag_id, object_type, object_id)
+);
+CREATE INDEX IF NOT EXISTS idx_object_tags_obj ON object_tags(object_type, object_id);
+
+CREATE TABLE IF NOT EXISTS oci_registries (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	registry_url TEXT NOT NULL,
+	username TEXT NOT NULL DEFAULT '',
+	encrypted_password TEXT NOT NULL DEFAULT '',
+	project_scope TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS smtp_config (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	enabled INTEGER NOT NULL DEFAULT 0,
+	host TEXT NOT NULL DEFAULT '',
+	port INTEGER NOT NULL DEFAULT 587,
+	username TEXT NOT NULL DEFAULT '',
+	encrypted_password TEXT NOT NULL DEFAULT '',
+	from_address TEXT NOT NULL DEFAULT '',
+	to_addresses TEXT NOT NULL DEFAULT '',
+	use_tls INTEGER NOT NULL DEFAULT 1,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS vapps (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	steps_json TEXT NOT NULL DEFAULT '[]',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS enterprise_integrations (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL CHECK(kind IN ('redfish', 'kubernetes', 'truenas', 'linstor', 'ceph')),
+	name TEXT NOT NULL UNIQUE,
+	endpoint_url TEXT NOT NULL,
+	host_id TEXT NOT NULL DEFAULT '',
+	username TEXT NOT NULL DEFAULT '',
+	encrypted_secret TEXT NOT NULL DEFAULT '',
+	ca_cert_pem TEXT NOT NULL DEFAULT '',
+	tls_skip_verify INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS oci_app_groups (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	registry TEXT NOT NULL DEFAULT 'docker.io',
+	repository TEXT NOT NULL,
+	tag TEXT NOT NULL DEFAULT 'latest',
+	manifest_digest TEXT NOT NULL DEFAULT '',
+	replicas INTEGER NOT NULL DEFAULT 2,
+	network TEXT NOT NULL DEFAULT 'incusbr0',
+	cpu_limit TEXT NOT NULL DEFAULT '1',
+	memory_limit TEXT NOT NULL DEFAULT '512MiB',
+	probe_url TEXT NOT NULL DEFAULT '',
+	env_json TEXT NOT NULL DEFAULT '{}',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`
+
+func migrate(conn *sql.DB) error {
+	_, err := conn.Exec(schemaSQL)
+	return err
+}

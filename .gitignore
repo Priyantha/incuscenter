@@ -1,0 +1,30 @@
+# Compiled binaries
+/incuscenter
+/incuscenter.exe
+/incuscenter.exe~
+/incuscenter-linux-*
+/dist/
+
+# Local runtime databases & secrets
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.pem
+.env
+.env.*
+
+# Frontend dependencies & embedded build artifacts
+/frontend/node_modules/
+/frontend/dist/
+/web/dist/
+!/web/dist/.gitkeep
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
