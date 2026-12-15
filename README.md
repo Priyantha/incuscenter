@@ -100,6 +100,17 @@ INCUSCENTER_LISTEN=127.0.0.1:8080 INCUSCENTER_DATA_DIR=./data ./incuscenter
 
 Open `http://127.0.0.1:8080` to create the initial administrator account and register your first Incus host. Demo mode with simulated hosts is enabled by default (`INCUSCENTER_DEMO=true`); set `INCUSCENTER_DEMO=false` to disable it. See [deploy/incuscenter.env.example](deploy/incuscenter.env.example) for all options.
 
+### Quick Demo on Windows / macOS / Linux (Single Binary)
+
+IncusCenter is 100% pure Go (`CGO_ENABLED=0`) with the web UI and SQLite embedded. You can build or download a standalone executable for Windows (`incuscenter-windows-amd64.exe`), macOS, or Linux and run it directly on your laptop with zero dependencies:
+
+```powershell
+# Windows (starts on http://127.0.0.1:8080 with built-in demo hosts enabled)
+.\incuscenter-windows-amd64.exe
+```
+
+You can also connect real remote Incus 7.x hosts over SSH directly from the Windows/macOS executable.
+
 ### Production Deployment
 See [deploy/DEPLOY.md](deploy/DEPLOY.md) for deploying IncusCenter as a single static Linux binary inside an Incus container or directly on a Linux host with `systemd`.
 
