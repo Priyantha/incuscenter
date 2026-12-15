@@ -318,19 +318,21 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
             <span className="font-semibold text-blue-700">Custom ZFS Volumes</span>
           </div>
           <ReactFlow
+            className="light bg-slate-50"
             nodes={nodes}
             edges={edges}
             fitView
             nodesDraggable={true}
+            style={{ background: '#f8fafc' }}
             onNodeClick={(_, node) => {
               if (node.id.startsWith('inst:')) {
                 setSelectedInstName(node.id.replace('inst:', ''));
               }
             }}
           >
-            <Background color="#cbd5e1" gap={18} />
+            <Background color="#cbd5e1" bgColor="#f8fafc" gap={18} />
             <Controls />
-            <MiniMap zoomable pannable />
+            <MiniMap bgColor="#ffffff" maskColor="rgba(241, 245, 249, 0.7)" zoomable pannable />
           </ReactFlow>
         </div>
 
