@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strings"
@@ -261,4 +262,104 @@ func (c *HTTPConnector) PatchServerBGP(ctx context.Context, config map[string]st
 	body := map[string]any{"config": config}
 	_, _, err := c.doJSON(ctx, http.MethodPatch, "/1.0", body, "", nil)
 	return err
+}
+
+// CreateConsoleOperation starts an Incus VM console operation (e.g. type="vga") and returns the
+// operation ID and websocket secrets so multi-channel SPICE clients can dial each channel (GS03).
+func (c *HTTPConnector) CreateConsoleOperation(ctx context.Context, project, name, consoleType string, width, height int) (string, string, string, error) {
+	if consoleType == "" {
+		consoleType = "vga"
+	}
+	if width <= 0 {
+		width = 1280
+	}
+	if height <= 0 {
+		height = 800
+	}
+	p := fmt.Sprintf("/1.0/instances/%s/console", url.PathEscape(name))
+	if project != "" {
+		p += "?project=" + url.QueryEscape(project)
+	}
+	body := map[string]any{
+		"type":   consoleType,
+		"width":  width,
+		"height": height,
+	}
+	_, op, err := c.doJSON(ctx, http.MethodPost, p, body, "", nil)
+	if err != nil {
+		return "", "", "", err
+	}
+	if op == nil || op.ID == "" {
+		return "", "", "", fmt.Errorf("incus did not return an async console operation")
+	}
+	var meta struct {
+		FDS map[string]string `json:"fds"`
+	}
+	if err := json.Unmarshal(op.Metadata, &meta); err != nil {
+		return "", "", "", fmt.Errorf("parse console metadata: %w", err)
+	}
+	secretIO := meta.FDS["0"]
+	if secretIO == "" {
+		return "", "", "", fmt.Errorf("missing fd 0 websocket secret in console operation")
+	}
+	return op.ID, secretIO, meta.FDS["control"], nil
+}
+
+// ImportVMImage uploads a split metadata.tar.gz + raw rootfs.img as an Incus virtual-machine image (IM08).
+func (c *HTTPConnector) ImportVMImage(ctx context.Context, project string, metaReader, rootfsReader io.Reader, alias string) (*Operation, error) {
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+
+	go func() {
+		defer pw.Close()
+		defer mw.Close()
+		if p1, err := mw.CreateFormFile("metadata", "metadata.tar.gz"); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		} else if _, err := io.Copy(p1, metaReader); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		if p2, err := mw.CreateFormFile("rootfs.img", "rootfs.img"); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		} else if _, err := io.Copy(p2, rootfsReader); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+	}()
+
+	p := "/1.0/images"
+	if project != "" {
+		p += "?project=" + url.QueryEscape(project)
+	}
+	streamClient := &http.Client{Transport: c.client.Transport}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, pr)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if alias != "" {
+		req.Header.Set("X-Incus-alias", alias)
+	}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("import VM image HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var env incusEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, nil
+	}
+	if env.Type == "async" && len(env.Metadata) > 0 {
+		var op Operation
+		if json.Unmarshal(env.Metadata, &op) == nil {
+			return &op, nil
+		}
+	}
+	return nil, nil
 }

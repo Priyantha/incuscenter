@@ -306,6 +306,88 @@ func (s *Server) handleInstanceSerialConsoleWS(w http.ResponseWriter, r *http.Re
 	<-done
 }
 
+// handleCreateVGASession allocates a single Incus SPICE/VGA console operation and returns its op+secret
+// so the browser SPICE HTML5 client can open multiple channels (Main, Display, Inputs, Cursor) (GS03).
+func (s *Server) handleCreateVGASession(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	name := r.PathValue("name")
+	project := r.URL.Query().Get("project")
+	if project == "" {
+		project = "default"
+	}
+	hc := s.getHTTPConnector(w, r, hostID)
+	if hc == nil {
+		return
+	}
+	opID, secretIO, secretCtrl, err := hc.CreateConsoleOperation(r.Context(), project, name, "vga", 1280, 800)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "instance.console.vga", "instance", hostID+"/"+project+"/"+name, "success", map[string]any{"operation_id": opID})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"operation_id":   opID,
+		"secret_io":      secretIO,
+		"secret_control": secretCtrl,
+	})
+}
+
+// handleVGAChannelWS proxies a single binary SPICE WebSocket channel to an active Incus VGA operation (GS03).
+func (s *Server) handleVGAChannelWS(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("id")
+	opID := strings.TrimSpace(r.URL.Query().Get("op"))
+	secret := strings.TrimSpace(r.URL.Query().Get("secret"))
+	if opID == "" || secret == "" {
+		writeError(w, http.StatusBadRequest, "op and secret query parameters are required")
+		return
+	}
+	hc := s.getHTTPConnector(w, r, hostID)
+	if hc == nil {
+		return
+	}
+	clientWS, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer clientWS.Close()
+
+	incusWS, err := hc.DialOperationWebSocket(r.Context(), opID, secret)
+	if err != nil {
+		return
+	}
+	defer incusWS.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			mt, data, rErr := incusWS.ReadMessage()
+			if rErr != nil {
+				_ = clientWS.Close()
+				return
+			}
+			if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
+				if wErr := clientWS.WriteMessage(websocket.BinaryMessage, data); wErr != nil {
+					return
+				}
+			}
+		}
+	}()
+	for {
+		mt, data, rErr := clientWS.ReadMessage()
+		if rErr != nil {
+			break
+		}
+		if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
+			if wErr := incusWS.WriteMessage(websocket.BinaryMessage, data); wErr != nil {
+				break
+			}
+		}
+	}
+	<-done
+}
+
 // handleExportInstanceBackup creates an Incus tarball backup, streams it to the browser, and deletes the temporary backup (BK01).
 func (s *Server) handleExportInstanceBackup(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())

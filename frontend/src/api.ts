@@ -799,6 +799,50 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  createVGASession: (hostId: string, name: string, project = 'default') =>
+    request<{ operation_id: string; secret_io: string; secret_control: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/console/vga-session?project=${encodeURIComponent(project)}`,
+      { method: 'POST' }
+    ),
+  importCapabilities: (hostId: string) =>
+    request<{ qemu_img_available: boolean; supported_formats: string[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/import/capabilities`
+    ),
+  importVM: async (
+    hostId: string,
+    file: File,
+    opts: {
+      project?: string;
+      name?: string;
+      pool?: string;
+      network?: string;
+      cpu?: string;
+      memory?: string;
+      secure_boot?: boolean;
+      start_now?: boolean;
+      image_only?: boolean;
+    }
+  ) => {
+    const fd = new FormData();
+    if (opts.project) fd.append('project', opts.project);
+    if (opts.name) fd.append('name', opts.name);
+    if (opts.pool) fd.append('pool', opts.pool);
+    if (opts.network) fd.append('network', opts.network);
+    if (opts.cpu) fd.append('cpu', opts.cpu);
+    if (opts.memory) fd.append('memory', opts.memory);
+    fd.append('secure_boot', opts.secure_boot ? 'true' : 'false');
+    fd.append('start_now', opts.start_now ? 'true' : 'false');
+    fd.append('image_only', opts.image_only ? 'true' : 'false');
+    fd.append('file', file);
+    const res = await fetch(`/api/v1/hosts/${encodeURIComponent(hostId)}/import/vm`, {
+      method: 'POST',
+      credentials: 'include',
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `VM import failed (${res.status})`);
+    return data as { task: TaskRecord; name: string };
+  },
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

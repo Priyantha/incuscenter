@@ -14,11 +14,13 @@ import {
   Trash2,
   Disc,
   Download,
+  Upload,
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime } from '../api';
 import type { HostSnapshot, IncusImage, Instance } from '../types';
 import { MetricsCharts } from './MetricsCharts';
 import { CreateWorkloadModal } from './CreateWorkloadModal';
+import { ImportVMModal } from './ImportVMModal';
 import { StorageBucketsPanel } from './StorageBucketsPanel';
 import { OVNAdvancedPanel } from './OVNAdvancedPanel';
 
@@ -32,6 +34,7 @@ interface HostDetailProps {
 export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSync, onSelectInstance }) => {
   const [tab, setTab] = useState<'summary' | 'monitor' | 'workloads' | 'storage' | 'networks' | 'images' | 'projects'>('summary');
   const [showCreateWorkload, setShowCreateWorkload] = useState(false);
+  const [showImportVM, setShowImportVM] = useState(false);
   const [selectedInsts, setSelectedInsts] = useState<string[]>([]);
   const [bulkMsg, setBulkMsg] = useState('');
   const [newProjName, setNewProjName] = useState('');
@@ -172,6 +175,13 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[#087363] hover:bg-[#065d51] text-white cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" /> New VM / LXC
+                </button>
+                <button
+                  onClick={() => setShowImportVM(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-teal-300 bg-teal-50 hover:bg-teal-100 text-teal-900 cursor-pointer"
+                  title="Import OVA / VMDK / QCOW2 / RAW virtual machine"
+                >
+                  <Upload className="w-3.5 h-3.5" /> Import VM
                 </button>
                 <button
                   onClick={onSync}
@@ -1394,6 +1404,16 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
           onClose={() => setShowCreateWorkload(false)}
           onCreated={() => {
             setShowCreateWorkload(false);
+            onSync();
+          }}
+        />
+      )}
+      {showImportVM && (
+        <ImportVMModal
+          snapshot={snapshot}
+          onClose={() => setShowImportVM(false)}
+          onStarted={() => {
+            setShowImportVM(false);
             onSync();
           }}
         />

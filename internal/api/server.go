@@ -136,6 +136,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{name}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteStorageVolume))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/console/log", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetConsoleLog))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/console/ws", s.authSvc.RequireRole(auth.RoleOperator, s.handleInstanceSerialConsoleWS))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/console/vga-session", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateVGASession))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/console/vga-ws", s.authSvc.RequireRole(auth.RoleOperator, s.handleVGAChannelWS))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/backup/export", s.authSvc.RequireRole(auth.RoleOperator, s.handleExportInstanceBackup))
 	mux.HandleFunc("GET /api/v1/replication/jobs", s.authSvc.RequireRole(auth.RoleViewer, s.handleListReplicationJobs))
 	mux.HandleFunc("POST /api/v1/replication/jobs", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateReplicationJob))
@@ -240,6 +242,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/networks/{name}/load-balancers/{listen}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteNetworkLoadBalancer))
 	mux.HandleFunc("PATCH /api/v1/hosts/{id}/bgp", s.authSvc.RequireRole(auth.RoleAdmin, s.handlePatchHostBGP))
 	mux.HandleFunc("PATCH /api/v1/hosts/{id}/networks/{name}/bgp", s.authSvc.RequireRole(auth.RoleAdmin, s.handlePatchNetworkBGP))
+
+	// Phase 14: VM Image Import (OVF / OVA / VMDK / QCOW2 / RAW)
+	mux.HandleFunc("GET /api/v1/hosts/{id}/import/capabilities", s.authSvc.RequireRole(auth.RoleViewer, s.handleImportCapabilities))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/import/vm", s.authSvc.RequireRole(auth.RoleOperator, s.handleImportVM))
 
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {

@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { Terminal as TerminalIcon, Plug, Unplug, FileText, Monitor, RefreshCw } from 'lucide-react';
+import { SpiceMainConn, sendCtrlAltDel } from 'spice-client';
+import { Terminal as TerminalIcon, Plug, Unplug, FileText, Monitor, RefreshCw, Camera, Maximize2, Keyboard } from 'lucide-react';
 import { api } from '../api';
 import type { Role } from '../types';
 
@@ -28,16 +29,80 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const dataDispRef = useRef<{ dispose: () => void } | null>(null);
+  const spiceRef = useRef<SpiceMainConn | null>(null);
+  const spiceScreenRef = useRef<HTMLDivElement | null>(null);
   const [mode, setMode] = useState<'exec' | 'serial' | 'bootlog' | 'vga'>('exec');
   const [shell, setShell] = useState('auto');
   const [connected, setConnected] = useState(false);
+  const [vgaConnected, setVgaConnected] = useState(false);
+  const [vgaStatus, setVgaStatus] = useState('');
   const [bootLog, setBootLog] = useState('');
   const [loadingLog, setLoadingLog] = useState(false);
 
   const canOperate = userRole === 'admin' || userRole === 'operator';
   const isVM = instanceType === 'virtual-machine';
 
+  const disconnectVGA = () => {
+    if (spiceRef.current) {
+      try {
+        spiceRef.current.stop();
+      } catch {
+        /* ignore */
+      }
+      spiceRef.current = null;
+    }
+    if (spiceScreenRef.current) {
+      spiceScreenRef.current.innerHTML = '';
+    }
+    setVgaConnected(false);
+  };
+
+  const connectVGA = async () => {
+    disconnectVGA();
+    setVgaStatus('Allocating Incus SPICE/VGA session...');
+    try {
+      const sess = await api.createVGASession(hostId, instanceName, project);
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const qs = new URLSearchParams({ op: sess.operation_id, secret: sess.secret_io });
+      const uri = `${proto}//${window.location.host}/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(instanceName)}/console/vga-ws?${qs.toString()}`;
+      setVgaStatus('Connecting SPICE display channel...');
+      const sc = new SpiceMainConn({
+        uri,
+        screen_id: `spice-screen-${hostId}-${instanceName}`,
+        password: '',
+        onsuccess: () => {
+          setVgaConnected(true);
+          setVgaStatus('SPICE/VGA connected');
+        },
+        onerror: (err: unknown) => {
+          setVgaConnected(false);
+          setVgaStatus(`SPICE error: ${err instanceof Error ? err.message : String(err)}`);
+        },
+        onagent: () => {
+          setVgaStatus('SPICE/VGA connected (VDAGENT active)');
+        },
+      });
+      spiceRef.current = sc;
+    } catch (err) {
+      setVgaConnected(false);
+      setVgaStatus(err instanceof Error ? err.message : 'Failed to start SPICE/VGA session');
+    }
+  };
+
+  const captureVGAScreenshot = () => {
+    const canvas = spiceScreenRef.current?.querySelector('canvas');
+    if (!canvas) return;
+    const url = canvas.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${instanceName}-vga-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
   const disconnect = () => {
+    disconnectVGA();
     if (dataDispRef.current) {
       dataDispRef.current.dispose();
       dataDispRef.current = null;
@@ -305,29 +370,68 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
       )}
 
       {mode === 'vga' && (
-        <div className="p-6 space-y-4 text-xs text-slate-700">
-          <div className="flex items-start gap-3 p-4 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-950">
-            <Monitor className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
-            <div className="space-y-1.5">
-              <div className="font-bold text-sm">VM Graphical VGA / SPICE Console</div>
-              <p>
-                Incus exposes VM graphical consoles via the SPICE protocol over WebSocket (
-                <code className="font-mono bg-indigo-100 px-1 rounded">
-                  /api/v1/hosts/{hostId}/instances/{instanceName}/console/ws?type=vga
-                </code>
-                ), authenticated with your IncusCenter session cookie and audited per session.
-              </p>
-              <p>
-                For full graphical ISO installation or desktop access with native SPICE clipboard/USB support, connect
-                with <code className="font-mono bg-indigo-100 px-1 rounded">remote-viewer</code> via Incus CLI, or use
-                the <strong>Serial Console</strong> tab above directly in the browser for kernel/UEFI boot
-                diagnostics.
-              </p>
+        <div className="bg-[#0b1622] text-slate-200">
+          <div className="px-4 py-2 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className={`w-2 h-2 rounded-full ${vgaConnected ? 'bg-emerald-400' : 'bg-slate-500'}`} />
+              <span className="text-slate-300 font-medium">
+                {vgaStatus || 'Click Connect to open the browser SPICE/VGA graphical console'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {!vgaConnected ? (
+                <button
+                  type="button"
+                  disabled={instanceStatus !== 'Running'}
+                  onClick={connectVGA}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-semibold cursor-pointer"
+                >
+                  <Plug className="w-3.5 h-3.5" /> Connect VGA
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (spiceRef.current) sendCtrlAltDel(spiceRef.current);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+                    title="Send Ctrl+Alt+Del to VM"
+                  >
+                    <Keyboard className="w-3.5 h-3.5" /> Ctrl+Alt+Del
+                  </button>
+                  <button
+                    type="button"
+                    onClick={captureVGAScreenshot}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+                    title="Download PNG screenshot"
+                  >
+                    <Camera className="w-3.5 h-3.5" /> Screenshot
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => spiceScreenRef.current?.requestFullscreen?.()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+                    title="Fullscreen"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" /> Fullscreen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={disconnectVGA}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer"
+                  >
+                    <Unplug className="w-3.5 h-3.5" /> Disconnect
+                  </button>
+                </>
+              )}
             </div>
           </div>
-          <div className="bg-slate-900 text-teal-300 font-mono p-3 rounded-lg">
-            incus console --type=vga {instanceName}
-          </div>
+          <div
+            id={`spice-screen-${hostId}-${instanceName}`}
+            ref={spiceScreenRef}
+            className="min-h-[520px] w-full flex items-center justify-center overflow-auto bg-[#0b1622] p-2"
+          />
         </div>
       )}
     </div>
