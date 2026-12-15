@@ -223,7 +223,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-              <Cpu className="w-4 h-4 text-teal-600" /> Hardware & OS (HO01)
+              <Cpu className="w-4 h-4 text-teal-600" /> Hardware & OS
             </div>
             <dl className="grid grid-cols-2 gap-y-2 text-xs">
               <dt className="text-slate-500">CPU</dt>
@@ -247,7 +247,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
               <dd className="font-medium text-slate-800">{host.api_extensions?.length ?? 0} advertised</dd>
               {snapshot.server_info?.environment?.server_clustered && (
                 <>
-                  <dt className="text-slate-500">Cluster Quorum (CL04)</dt>
+                  <dt className="text-slate-500">Cluster Quorum</dt>
                   <dd className="font-semibold text-indigo-800">
                     {(() => {
                       const voters = (snapshot.cluster_members || []).filter((m) => m.database);
@@ -263,7 +263,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
 
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-              <Server className="w-4 h-4 text-teal-600" /> Host Memory (HO02)
+              <Server className="w-4 h-4 text-teal-600" /> Host Memory
             </div>
             <div className="text-2xl font-bold text-slate-900 tabular-nums">
               {formatBytes(memUsed)}{' '}
@@ -282,7 +282,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
 
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-              <HardDrive className="w-4 h-4 text-teal-600" /> Storage Pools (ST01)
+              <HardDrive className="w-4 h-4 text-teal-600" /> Storage Pools
             </div>
             <div className="space-y-3">
               {snapshot.storage_pools.map((p) => {
@@ -316,7 +316,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             <div className="lg:col-span-3 bg-white border border-indigo-200 rounded-lg p-4 space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-bold text-slate-900 text-sm">
-                  Native Incus Cluster Members & Maintenance Mode (CL01 / CL07 / CL08)
+                  Native Incus Cluster Members & Maintenance Mode
                 </div>
                 {canSync && (
                   <button
@@ -391,7 +391,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
-                  <Cpu className="w-4 h-4 text-teal-600" /> Physical Hardware, GPUs, PCI & NICs (HO04 / GP01 / GP04 / HW09)
+                  <Cpu className="w-4 h-4 text-teal-600" /> Physical Hardware, GPUs, PCI & NICs
                 </h3>
                 <span className="text-[11px] text-slate-500">
                   Live host resources &amp; exclusive PCI ownership map
@@ -552,7 +552,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                 URL.revokeObjectURL(url);
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
-              title="Export visible workloads list as CSV (IN08)"
+              title="Export visible workloads list as CSV"
             >
               <Download className="w-3.5 h-3.5" /> Export CSV
             </button>
@@ -704,7 +704,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                     onClick={() => setShowCreatePool((v) => !v)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"
                   >
-                    <Plus className="w-3.5 h-3.5" /> Create Pool (ST02)
+                    <Plus className="w-3.5 h-3.5" /> Create Pool
                   </button>
                   <button
                     onClick={() => setShowCreateVol((v) => !v)}
@@ -858,7 +858,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                   <tr>
                     <th className="text-left px-4 py-2.5">Volume</th>
                     <th className="text-left px-4 py-2.5">Pool / Type</th>
-                    <th className="text-left px-4 py-2.5">Actual Usage / Quota (ST07)</th>
+                    <th className="text-left px-4 py-2.5">Actual Usage / Quota</th>
                     <th className="text-left px-4 py-2.5">Attached Instances</th>
                     <th className="text-left px-4 py-2.5">Description</th>
                   </tr>
@@ -910,7 +910,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                             <span className="inline-flex items-center gap-1 shrink-0">
                               <button
                                 onClick={async () => {
-                                  const next = window.prompt(`New quota size for ${v.pool}/${v.name} (e.g. 50GiB, ST05):`, v.config?.size || '20GiB');
+                                  const next = window.prompt(`New quota size for ${v.pool}/${v.name} (e.g. 50GiB):`, v.config?.size || '20GiB');
                                   if (!next?.trim()) return;
                                   try {
                                     await api.resizeStorageVolume(host.id, v.pool, v.type, v.name, next.trim());
@@ -920,7 +920,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                                   }
                                 }}
                                 className="text-[10px] px-1.5 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
-                                title="Resize custom volume quota (ST05)"
+                                title="Resize custom volume quota"
                               >
                                 Resize
                               </button>
@@ -945,7 +945,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                                   URL.revokeObjectURL(url);
                                 }}
                                 className="text-teal-700 hover:text-teal-900 p-1 cursor-pointer"
-                                title="Export custom volume backup (.tar.gz, BK02)"
+                                title="Export custom volume backup (.tar.gz)"
                               >
                                 <Download className="w-3.5 h-3.5" />
                               </button>
@@ -985,7 +985,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                 onClick={() => setShowCreateNet((v) => !v)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[#087363] hover:bg-[#065d51] text-white cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5" /> Create Network (NW01 / SD01)
+                <Plus className="w-3.5 h-3.5" /> Create Network
               </button>
             </div>
           )}
@@ -1032,7 +1032,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
               <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                 <tr>
                   <th className="text-left px-4 py-2.5">Network</th>
-                  <th className="text-left px-4 py-2.5">Type / Scope (NW01)</th>
+                  <th className="text-left px-4 py-2.5">Type / Scope</th>
                   <th className="text-left px-4 py-2.5">IPv4 Subnet</th>
                   <th className="text-left px-4 py-2.5">Connected Workloads</th>
                   <th className="text-left px-4 py-2.5">Actions</th>
@@ -1098,7 +1098,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
               <div className="bg-white border border-teal-200 rounded-lg p-4 space-y-2">
                 <div className="flex justify-between items-center">
-                  <h4 className="font-bold text-slate-900">DHCP / IPAM Leases — {inspectNet} (SD03)</h4>
+                  <h4 className="font-bold text-slate-900">DHCP / IPAM Leases — {inspectNet}</h4>
                   <button onClick={() => setInspectNet(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">Close</button>
                 </div>
                 {netLeases.length === 0 ? (
@@ -1116,7 +1116,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                 )}
               </div>
               <div className="bg-white border border-teal-200 rounded-lg p-4 space-y-2">
-                <h4 className="font-bold text-slate-900">NAT / Port Forwards — {inspectNet} (SD05)</h4>
+                <h4 className="font-bold text-slate-900">NAT / Port Forwards — {inspectNet}</h4>
                 {netForwards.length === 0 ? (
                   <div className="text-slate-400">No network forwards configured on {inspectNet}.</div>
                 ) : (
@@ -1139,7 +1139,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
 
           {/* Network ACLs (SD08) */}
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
-            <h4 className="font-bold text-slate-900 text-sm">Network ACLs & Microsegmentation (SD08)</h4>
+            <h4 className="font-bold text-slate-900 text-sm">Network ACLs & Microsegmentation</h4>
             <div className="divide-y divide-slate-100 border border-slate-200 rounded">
               {netACLs.length === 0 ? (
                 <div className="px-3 py-3 text-slate-400">No Network ACLs configured on this host yet.</div>
@@ -1194,7 +1194,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
             <div className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-              <Disc className="w-4 h-4 text-teal-600" /> Local Host Image Library (IM01)
+              <Disc className="w-4 h-4 text-teal-600" /> Local Host Image Library
             </div>
             <button onClick={loadImages} className="text-xs text-teal-700 font-semibold hover:underline cursor-pointer">
               Refresh
@@ -1269,7 +1269,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
           {/* Projects & Quotas (OR07, OR08) */}
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900">Incus Projects & Quotas (OR07 / OR08)</h3>
+            <h3 className="text-sm font-bold text-slate-900">Incus Projects & Quotas</h3>
             <div className="divide-y divide-slate-100 border border-slate-200 rounded">
               {snapshot.projects.map((p) => (
                 <div key={p.name} className="px-3 py-2 flex items-center justify-between">
@@ -1325,7 +1325,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
 
           {/* Profile Impact Preview (IC04) */}
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900">Profile Change Impact Preview (IC04)</h3>
+            <h3 className="text-sm font-bold text-slate-900">Profile Change Impact Preview</h3>
             <p className="text-slate-500">
               Preview which workloads inherit a profile and whether a specific config key is locally overridden before modifying a profile.
             </p>

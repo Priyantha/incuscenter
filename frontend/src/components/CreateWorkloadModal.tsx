@@ -94,7 +94,7 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
               New VM / LXC Container on <span className="font-mono text-teal-800">{snapshot.host.name}</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Provision a system container or KVM virtual machine with cloud-init customization (VM01 / GS08).
+              Provision a system container or KVM virtual machine with cloud-init customization.
             </p>
           </div>
           <button onClick={onClose} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
@@ -247,7 +247,7 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
                   </select>
                   <label className="inline-flex items-center justify-center gap-2 px-3 py-2 rounded-md border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-semibold cursor-pointer">
                     {isoUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
-                    {isoUploading ? 'Uploading ISO...' : 'Upload .iso to Pool (VM02)'}
+                    {isoUploading ? 'Uploading ISO...' : 'Upload .iso to Pool'}
                     <input
                       type="file"
                       accept=".iso"
@@ -355,7 +355,7 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
           {/* Cloud-init (GS08) */}
           <div className="space-y-2 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
             <div className="font-semibold text-slate-700 flex items-center gap-1.5">
-              <KeyRound className="w-3.5 h-3.5 text-teal-600" /> Cloud-Init Customization (optional, GS08)
+              <KeyRound className="w-3.5 h-3.5 text-teal-600" /> Cloud-Init Customization (optional)
             </div>
             <input
               value={sshKey}

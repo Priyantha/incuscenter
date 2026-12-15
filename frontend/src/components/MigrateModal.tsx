@@ -270,7 +270,7 @@ export const MigrateModal: React.FC<MigrateModalProps> = ({
           {/* Storage Pool, Project (MI08) & Network mapping */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Target Project (MI08)</label>
+              <label className="block font-semibold text-slate-700 mb-1">Target Project</label>
               <select
                 value={targetProject}
                 onChange={(e) => setTargetProject(e.target.value)}
@@ -371,7 +371,7 @@ export const MigrateModal: React.FC<MigrateModalProps> = ({
                     checked={migrateCustomVolumes}
                     onChange={(e) => setMigrateCustomVolumes(e.target.checked)}
                   />
-                  Migrate attached custom volumes (MI09)
+                  Migrate attached custom volumes
                 </label>
               </>
             )}
@@ -405,7 +405,7 @@ export const MigrateModal: React.FC<MigrateModalProps> = ({
               Skip snapshots (instance only)
             </label>
             <label className="inline-flex items-center gap-1.5 font-medium text-slate-800">
-              <span>Throttle (MB/s, MI10):</span>
+              <span>Throttle (MB/s):</span>
               <input
                 type="number"
                 min={0}

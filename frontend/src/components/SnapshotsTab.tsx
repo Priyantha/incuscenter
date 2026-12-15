@@ -136,7 +136,7 @@ export const SnapshotsTab: React.FC<SnapshotsTabProps> = ({ hostId, instance, us
         <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
           <div>
-            <strong>Snapshot Scope Notice (SN04 / IC08):</strong> Instance snapshots cover the{' '}
+            <strong>Snapshot Scope Notice:</strong> Instance snapshots cover the{' '}
             <strong>root disk</strong> only. Independent custom ZFS volumes attached to this workload (
             <span className="font-mono">{attachedVolumes.map(([, d]) => d.source).join(', ')}</span>) have their own
             lifecycle and are <strong>not</strong> rolled back when restoring an instance snapshot.
@@ -263,7 +263,7 @@ export const SnapshotsTab: React.FC<SnapshotsTabProps> = ({ hostId, instance, us
       {canOperate && (
         <form onSubmit={handleSaveSchedule} className="bg-white border border-slate-200 rounded-lg p-4 space-y-2.5 text-xs">
           <div className="font-bold text-slate-800 flex items-center gap-1.5">
-            <Clock className="w-4 h-4 text-teal-600" /> Automatic Snapshot Schedule & Retention (SN10)
+            <Clock className="w-4 h-4 text-teal-600" /> Automatic Snapshot Schedule & Retention
           </div>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 items-end">
             <div>

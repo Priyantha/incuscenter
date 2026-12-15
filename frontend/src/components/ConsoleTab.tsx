@@ -220,7 +220,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
               }}
               className={`px-2.5 py-1 border-l border-slate-300 cursor-pointer ${mode === 'serial' ? 'bg-[#087363] text-white' : 'text-slate-700 hover:bg-slate-50'}`}
             >
-              Serial Console (GS02)
+              Serial Console
             </button>
             <button
               onClick={() => {
@@ -239,7 +239,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
                 }}
                 className={`px-2.5 py-1 border-l border-slate-300 cursor-pointer inline-flex items-center gap-1 ${mode === 'vga' ? 'bg-indigo-600 text-white' : 'text-slate-700 hover:bg-slate-50'}`}
               >
-                <Monitor className="w-3 h-3" /> VGA / SPICE (GS01)
+                <Monitor className="w-3 h-3" /> VGA / SPICE
               </button>
             )}
           </div>
@@ -309,7 +309,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
           <div className="flex items-start gap-3 p-4 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-950">
             <Monitor className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
             <div className="space-y-1.5">
-              <div className="font-bold text-sm">VM Graphical VGA / SPICE Console (GS01)</div>
+              <div className="font-bold text-sm">VM Graphical VGA / SPICE Console</div>
               <p>
                 Incus exposes VM graphical consoles via the SPICE protocol over WebSocket (
                 <code className="font-mono bg-indigo-100 px-1 rounded">
@@ -320,7 +320,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
               <p>
                 For full graphical ISO installation or desktop access with native SPICE clipboard/USB support, connect
                 with <code className="font-mono bg-indigo-100 px-1 rounded">remote-viewer</code> via Incus CLI, or use
-                the <strong>Serial Console (GS02)</strong> tab above directly in the browser for kernel/UEFI boot
+                the <strong>Serial Console</strong> tab above directly in the browser for kernel/UEFI boot
                 diagnostics.
               </p>
             </div>

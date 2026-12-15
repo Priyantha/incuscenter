@@ -89,7 +89,7 @@ export const ReplicationView: React.FC<ReplicationViewProps> = ({ snapshots, use
       <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <RefreshCw className="w-5 h-5 text-teal-600" /> Scheduled Cross-Host Replication (BK03 / BK04)
+            <RefreshCw className="w-5 h-5 text-teal-600" /> Scheduled Cross-Host Replication
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             Automated incremental <code className="font-mono">--refresh</code> replication between Incus hosts via the

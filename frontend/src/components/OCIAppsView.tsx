@@ -335,8 +335,8 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
               OCI / Docker Applications & Compose Planner
             </h1>
             <p className="text-xs text-slate-500">
-              Native Incus 7.x OCI containers (no Docker daemon required) with digest pinning (RG05), independent
-              volumes (DN01), readiness probes (BE05), and safe Compose plan analysis (CP01–CP06).
+              Native Incus 7.x OCI containers (no Docker daemon required) with digest pinning, independent
+              volumes, readiness probes, and safe Compose plan analysis.
             </p>
           </div>
           {canOperate && tab !== 'deploy' && (
@@ -354,8 +354,8 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
             { id: 'apps', label: `OCI Applications (${ociInstances.length})` },
             { id: 'deploy', label: 'Deploy & Registry Search' },
             { id: 'compose', label: `Docker Compose Analyzer (${savedPlans.length})` },
-            { id: 'groups', label: 'Replica Groups & Scaling (SC01)' },
-            { id: 'registries', label: 'Private Registries (RG02)' },
+            { id: 'groups', label: 'Replica Groups & Scaling' },
+            { id: 'registries', label: 'Private Registries' },
           ].map((t) => (
             <button
               key={t.id}
@@ -377,7 +377,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
         <div className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 text-sm font-bold text-slate-800">
-              Discovered OCI Workloads (via volatile.container.oci · IC02)
+              Discovered OCI Workloads (via volatile.container.oci)
             </div>
             <table className="w-full text-xs">
               <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
@@ -387,7 +387,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                   <th className="text-left px-4 py-2">Process Status</th>
                   <th className="text-left px-4 py-2">Image / Entrypoint</th>
                   <th className="text-left px-4 py-2">Limits</th>
-                  <th className="text-left px-4 py-2">Readiness Probe (BE05)</th>
+                  <th className="text-left px-4 py-2">Readiness Probe</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -478,7 +478,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
           {revisions.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 text-sm font-bold text-slate-800">
-                Portal Deployment Revisions & Digest Provenance (RG07)
+                Portal Deployment Revisions & Digest Provenance
               </div>
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 text-slate-600">
@@ -488,7 +488,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                     <th className="text-left px-4 py-2">Pinned Digest</th>
                     <th className="text-left px-4 py-2">Deployed By</th>
                     <th className="text-left px-4 py-2">When</th>
-                    {canOperate && <th className="text-right px-4 py-2">Lifecycle (BE10 / SC06)</th>}
+                    {canOperate && <th className="text-right px-4 py-2">Lifecycle</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -512,7 +512,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                               onRefreshInventory();
                             }}
                             className="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold text-[11px] cursor-pointer"
-                            title="1-click rollback to this pinned revision (SC06)"
+                            title="1-click rollback to this pinned revision"
                           >
                             Rollback
                           </button>
@@ -524,7 +524,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                               onRefreshInventory();
                             }}
                             className="px-2 py-0.5 rounded border border-cyan-300 bg-cyan-50 hover:bg-cyan-100 text-cyan-900 font-semibold text-[11px] cursor-pointer"
-                            title="In-place upgrade/rebuild while preserving custom data volumes (BE10)"
+                            title="In-place upgrade/rebuild while preserving custom data volumes"
                           >
                             Upgrade / Rebuild
                           </button>
@@ -602,7 +602,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                   <th className="text-left px-4 py-2">App Group</th>
                   <th className="text-left px-4 py-2">Image</th>
                   <th className="text-left px-4 py-2">Target Replicas</th>
-                  {canOperate && <th className="text-right px-4 py-2">Scale &amp; Rolling Update (SC01 / SC04)</th>}
+                  {canOperate && <th className="text-right px-4 py-2">Scale &amp; Rolling Update</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -774,7 +774,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
           {/* Left: Docker Hub Search */}
           <div className="xl:col-span-2 bg-white border border-slate-200 rounded-lg p-4 space-y-3">
             <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-              <Search className="w-4 h-4 text-cyan-600" /> Search Docker Hub (RG01 / RG04)
+              <Search className="w-4 h-4 text-cyan-600" /> Search Docker Hub
             </h2>
             <form onSubmit={handleSearchHub} className="flex gap-2">
               <input
@@ -829,7 +829,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
           {/* Right: Deploy Form with Digest Pinning */}
           <form onSubmit={handleDeploy} className="xl:col-span-3 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-              <Rocket className="w-4 h-4 text-teal-600" /> Deploy OCI Application Container (AP01–AP06)
+              <Rocket className="w-4 h-4 text-teal-600" /> Deploy OCI Application Container
             </h2>
 
             {deployMsg && (
@@ -846,7 +846,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
 
             {/* Step 1: Image & Digest Pinning */}
             <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-3">
-              <div className="text-xs font-bold text-slate-700">1. Image Source & Digest Pinning (RG05 / RG06)</div>
+              <div className="text-xs font-bold text-slate-700">1. Image Source & Digest Pinning</div>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-600 mb-1">Registry</label>
@@ -981,7 +981,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
             {/* Step 3: Independent Volume & Port Publish */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="p-3 bg-slate-50 rounded border border-slate-200 space-y-2">
-                <div className="text-xs font-bold text-slate-700">Independent Data Volume (DN01 / DN02)</div>
+                <div className="text-xs font-bold text-slate-700">Independent Data Volume</div>
                 <input
                   value={volName}
                   onChange={(e) => setVolName(e.target.value)}
@@ -1005,7 +1005,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
               </div>
 
               <div className="p-3 bg-slate-50 rounded border border-slate-200 space-y-2">
-                <div className="text-xs font-bold text-slate-700">Port Publish via Proxy Device (DN07)</div>
+                <div className="text-xs font-bold text-slate-700">Port Publish via Proxy Device</div>
                 <input
                   value={listenAddr}
                   onChange={(e) => setListenAddr(e.target.value)}
@@ -1034,7 +1034,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  Environment Variables (KEY=VALUE per line · AP03)
+                  Environment Variables (KEY=VALUE per line)
                 </label>
                 <textarea
                   rows={3}
@@ -1047,7 +1047,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
               <div className="space-y-2">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    HTTP Readiness Probe URL (BE05, optional)
+                    HTTP Readiness Probe URL (optional)
                   </label>
                   <input
                     value={probeURL}
@@ -1098,7 +1098,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                <FileCode2 className="w-4 h-4 text-teal-600" /> Docker Compose YAML Input (CP01)
+                <FileCode2 className="w-4 h-4 text-teal-600" /> Docker Compose YAML Input
               </h2>
               <input
                 value={composeName}
@@ -1119,7 +1119,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
             />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
               <div>
-                <label className="block font-semibold text-slate-600 mb-1">.env Variables (CP02 / CP06, optional)</label>
+                <label className="block font-semibold text-slate-600 mb-1">.env Variables (optional)</label>
                 <textarea
                   rows={3}
                   value={composeDotEnv}
@@ -1129,7 +1129,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-600 mb-1">Active Compose Profiles (CP02, comma-separated)</label>
+                <label className="block font-semibold text-slate-600 mb-1">Active Compose Profiles (comma-separated)</label>
                 <input
                   value={composeProfiles}
                   onChange={(e) => setComposeProfiles(e.target.value)}
@@ -1266,7 +1266,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                         <div className="flex items-center gap-2">
                           <button
                             disabled={p.status === 'blocked'}
-                            title={p.status === 'blocked' ? 'Resolve blocking findings first' : 'Execute stack in topological order (CP07/CP08)'}
+                            title={p.status === 'blocked' ? 'Resolve blocking findings first' : 'Execute stack in topological order'}
                             onClick={async () => {
                               if (!window.confirm(`Execute Compose plan "${p.name}" on host ${selectedHostSnap?.host.name}?`)) return;
                               setComposeErr('');

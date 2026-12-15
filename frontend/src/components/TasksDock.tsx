@@ -76,7 +76,7 @@ export const TasksDock: React.FC<TasksDockProps> = ({ tasks }) => {
                 ? 'bg-teal-50 border-teal-300 text-teal-800'
                 : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
             }`}
-            title="Live Incus Event Stream via SSE (OB05)"
+            title="Live Incus Event Stream via SSE"
           >
             <Radio className={`w-3.5 h-3.5 ${sseConnected ? 'text-emerald-600' : 'text-slate-400'}`} />
             Live Events ({liveEvents.length})
@@ -157,7 +157,7 @@ export const TasksDock: React.FC<TasksDockProps> = ({ tasks }) => {
                                 }
                               }}
                               className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 cursor-pointer"
-                              title="Cancel running operation (OB03)"
+                              title="Cancel running operation"
                             >
                               Cancel
                             </button>

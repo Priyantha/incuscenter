@@ -61,7 +61,7 @@ export const TagsView: React.FC<TagsViewProps> = ({ userRole }) => {
     <div className="space-y-4">
       <div className="bg-white border border-slate-200 rounded-lg p-4">
         <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-          <Tag className="w-5 h-5 text-teal-600" /> Tag Categories & Metadata (OR02 / OR03)
+          <Tag className="w-5 h-5 text-teal-600" /> Tag Categories & Metadata
         </h2>
         <p className="text-xs text-slate-500 mt-0.5">
           Organize hosts and workloads with vCenter-style tag categories. Single-cardinality categories enforce at most
@@ -93,7 +93,7 @@ export const TagsView: React.FC<TagsViewProps> = ({ userRole }) => {
             />
           </div>
           <div>
-            <label className="block font-semibold text-slate-600 mb-1">Cardinality (OR02)</label>
+            <label className="block font-semibold text-slate-600 mb-1">Cardinality</label>
             <select
               value={cardinality}
               onChange={(e) => setCardinality(e.target.value as 'single' | 'multi')}

@@ -141,7 +141,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
 
   const handlePublishTemplate = async () => {
     const alias = window.prompt(
-      `Publish "${inst.name}" as a reusable Incus image template (IM02).\nNote: Instance should be stopped first.\n\nTemplate alias:`,
+      `Publish "${inst.name}" as a reusable Incus image template.\nNote: Instance should be stopped first.\n\nTemplate alias:`,
       `${inst.name}-template`
     );
     if (!alias || !alias.trim()) return;
@@ -399,7 +399,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                       : 'bg-amber-50 text-amber-800 border-amber-200'
                   }`}
-                  title="incus-agent guest status (GS04) — tracked independently of VM power state"
+                  title="incus-agent guest status — tracked independently of VM power state"
                 >
                   {inst.state?.os_info?.os
                     ? `Agent: ${inst.state.os_info.os} ${inst.state.os_info.os_version || ''}`.trim()
@@ -471,7 +471,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
             <button
               disabled={!canOperate || busy}
               onClick={handleRename}
-              title="Rename instance (VM08)"
+              title="Rename instance"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 cursor-pointer"
             >
               <Edit3 className="w-3.5 h-3.5" /> Rename
@@ -479,7 +479,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
             <button
               disabled={!canOperate || busy}
               onClick={handlePublishTemplate}
-              title="Publish stopped instance as a reusable Incus image template (IM02)"
+              title="Publish stopped instance as a reusable Incus image template"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 cursor-pointer"
             >
               <Disc className="w-3.5 h-3.5" /> Publish Template
@@ -498,7 +498,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
         {confirmForce && (
           <div className="mt-3 p-3 bg-amber-50 border border-amber-300 rounded-lg flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs text-amber-900">
-              <strong>Confirm Hard Power-Off (VM06):</strong> Force stopping <code>{inst.name}</code> may cause data
+              <strong>Confirm Hard Power-Off:</strong> Force stopping <code>{inst.name}</code> may cause data
               corruption in databases or active writes.
             </div>
             <div className="flex gap-2">
@@ -538,7 +538,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
             { id: 'monitor', label: 'Monitor' },
             { id: 'snapshots', label: 'Snapshots' },
             { id: 'console', label: 'Console' },
-            { id: 'files', label: 'Files (GS06)' },
+            { id: 'files', label: 'Files' },
             { id: 'configure', label: 'Configure & Profiles' },
           ].map((t) => (
             <button
@@ -675,7 +675,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Description (OR05)</label>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Description</label>
               <input
                 type="text"
                 disabled={!canOperate}
@@ -687,7 +687,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
 
             <div className="grid grid-cols-3 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">vCPU Limit (HW01)</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">vCPU Limit</label>
                 <input
                   type="text"
                   disabled={!canOperate}
@@ -698,7 +698,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Memory Limit (HW03)</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Memory Limit</label>
                 <input
                   type="text"
                   disabled={!canOperate}
@@ -709,7 +709,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Root Quota (HW05)</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Root Quota</label>
                 <input
                   type="text"
                   disabled={!canOperate}
@@ -723,7 +723,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Disk Read Limit (SP05)</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Disk Read Limit</label>
                 <input
                   type="text"
                   disabled={!canOperate}
@@ -734,7 +734,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Disk Write Limit (SP05)</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Disk Write Limit</label>
                 <input
                   type="text"
                   disabled={!canOperate}
@@ -775,7 +775,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                   onChange={(e) => setAutoRestart(e.target.checked)}
                   className="rounded border-slate-300 text-teal-600"
                 />
-                Auto-restart on crash (BE07)
+                Auto-restart on crash
               </label>
             </div>
 
@@ -795,14 +795,14 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
           {/* Effective Config & Profile Inheritance Table (OR10 / IC03 / AP08) */}
           <div className="bg-white border border-slate-200 rounded-lg p-4">
             <div className="flex items-center justify-between mb-1">
-              <h3 className="text-sm font-semibold text-slate-800">Effective Configuration & Profile Origins (OR10)</h3>
+              <h3 className="text-sm font-semibold text-slate-800">Effective Configuration & Profile Origins</h3>
               {canOperate && (
                 <button
                   type="button"
                   onClick={() => setRevealSecrets((v) => !v)}
                   className="text-[11px] font-semibold text-teal-700 hover:underline cursor-pointer"
                 >
-                  {revealSecrets ? 'Mask Secrets (AP08)' : 'Reveal Secrets'}
+                  {revealSecrets ? 'Mask Secrets' : 'Reveal Secrets'}
                 </button>
               )}
               <button
@@ -813,7 +813,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                 }}
                 className="text-[11px] font-semibold text-indigo-700 hover:underline cursor-pointer ml-3"
               >
-                Export OpenTofu / Terraform (AU07)
+                Export OpenTofu / Terraform
               </button>
             </div>
             {iacSnippet && (
@@ -873,7 +873,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
           {/* Attached Custom Disks (HW05) */}
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
             <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-              <HardDrive className="w-4 h-4 text-teal-600" /> Attached Custom Volumes (HW05)
+              <HardDrive className="w-4 h-4 text-teal-600" /> Attached Custom Volumes
             </h3>
             <div className="divide-y divide-slate-100 border border-slate-200 rounded">
               {Object.entries(inst.devices || {})
@@ -955,7 +955,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
           {/* Network Interfaces (HW06) */}
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
             <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-              <NetworkIcon className="w-4 h-4 text-teal-600" /> Network Interfaces (HW06)
+              <NetworkIcon className="w-4 h-4 text-teal-600" /> Network Interfaces
             </h3>
             <div className="divide-y divide-slate-100 border border-slate-200 rounded">
               {Object.entries(inst.devices || {})
@@ -1021,7 +1021,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
           {/* Tags Assignment (OR03) */}
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
             <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-              <Tag className="w-4 h-4 text-teal-600" /> Assigned Tags (OR03)
+              <Tag className="w-4 h-4 text-teal-600" /> Assigned Tags
             </h3>
             <div className="flex flex-wrap gap-1.5">
               {assignedTags.map((a) => (
@@ -1087,7 +1087,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
           {inst.type === 'virtual-machine' && (
             <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
               <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-                <Monitor className="w-4 h-4 text-indigo-600" /> VM Hardware & Security (SE04 / HW08)
+                <Monitor className="w-4 h-4 text-indigo-600" /> VM Hardware & Security
               </h3>
               <div className="flex flex-wrap gap-2">
                 {canOperate && (
@@ -1110,7 +1110,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                       }}
                       className="px-3 py-1.5 rounded border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-semibold cursor-pointer"
                     >
-                      {inst.devices?.vtpm || inst.expanded_devices?.vtpm ? 'Remove Virtual TPM 2.0' : '+ Add Virtual TPM 2.0 (SE04)'}
+                      {inst.devices?.vtpm || inst.expanded_devices?.vtpm ? 'Remove Virtual TPM 2.0' : '+ Add Virtual TPM 2.0'}
                     </button>
                     <button
                       type="button"
@@ -1142,7 +1142,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-                <Cpu className="w-4 h-4 text-teal-600" /> Hardware Passthrough — GPU / PCI / USB (GP01 / GP04 / HW09)
+                <Cpu className="w-4 h-4 text-teal-600" /> Hardware Passthrough — GPU / PCI / USB
               </h3>
               <span className="text-[11px] text-slate-500">Exclusive PCI ownership enforced</span>
             </div>

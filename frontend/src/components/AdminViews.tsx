@@ -477,7 +477,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
             {transport === 'mtls' && (
               <div className="space-y-3 p-3 bg-slate-50 rounded border border-slate-200">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">Pinned Server TLS Fingerprint (SE01)</label>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Pinned Server TLS Fingerprint</label>
                   <input
                     value={tlsFingerprint}
                     onChange={(e) => setTlsFingerprint(e.target.value)}
@@ -626,7 +626,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                <Shield className="w-4 h-4 text-teal-600" /> OIDC / Single Sign-On (ID01)
+                <Shield className="w-4 h-4 text-teal-600" /> OIDC / Single Sign-On
               </h3>
               <p className="text-slate-500">
                 Connect Authentik, Keycloak, Authelia, Entra ID, or Google Workspace via OpenID Connect + PKCE.
@@ -721,7 +721,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                <HardDrive className="w-4 h-4 text-teal-600" /> IncusCenter Self-Backup & Automated Schedule (VC09)
+                <HardDrive className="w-4 h-4 text-teal-600" /> IncusCenter Self-Backup & Automated Schedule
               </h3>
               <p className="text-slate-500">
                 Consistent online SQLite backup (<code className="font-mono">VACUUM INTO</code> + gzip) — download
@@ -1038,7 +1038,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                           }
                         }}
                         className="px-2 py-0.5 text-xs uppercase font-semibold text-teal-800 border border-slate-300 rounded bg-white cursor-pointer"
-                        title="Change user role (ID03)"
+                        title="Change user role"
                       >
                         <option value="viewer">Viewer</option>
                         <option value="operator">Operator</option>
@@ -1062,7 +1062,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                             ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
                             : 'bg-red-100 text-red-700 hover:bg-red-200'
                         }`}
-                        title="Toggle active status (ID03)"
+                        title="Toggle active status"
                       >
                         {u.is_active ? 'Active' : 'Disabled'}
                       </button>
@@ -1121,7 +1121,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
             <div className="text-sm font-bold text-slate-800 flex items-center gap-2">
-              <Shield className="w-4 h-4 text-teal-600" /> Effective Permissions Matrix (ID08)
+              <Shield className="w-4 h-4 text-teal-600" /> Effective Permissions Matrix
             </div>
             <span className="text-[11px] text-slate-500">
               Your active role: <strong className="uppercase text-teal-800">{userRole}</strong>
@@ -1157,7 +1157,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                <Shield className="w-4 h-4 text-teal-600" /> OIDC / Single Sign-On (ID01)
+                <Shield className="w-4 h-4 text-teal-600" /> OIDC / Single Sign-On
               </h3>
               <p className="text-slate-500">
                 Connect Authentik, Keycloak, Authelia, Entra ID, or Google Workspace via OpenID Connect + PKCE.
@@ -1252,7 +1252,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                <HardDrive className="w-4 h-4 text-teal-600" /> IncusCenter Self-Backup & Automated Schedule (VC09)
+                <HardDrive className="w-4 h-4 text-teal-600" /> IncusCenter Self-Backup & Automated Schedule
               </h3>
               <p className="text-slate-500">
                 Consistent online SQLite backup (<code className="font-mono">VACUUM INTO</code> + gzip) — download
@@ -1485,7 +1485,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
     <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
       <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
         <div className="text-sm font-bold text-slate-800 flex items-center gap-2">
-          <FileText className="w-4 h-4 text-teal-600" /> Immutable Audit Trail (OB06)
+          <FileText className="w-4 h-4 text-teal-600" /> Immutable Audit Trail
         </div>
         <button onClick={loadAudit} className="text-xs font-semibold text-teal-700 hover:underline cursor-pointer">
           Refresh

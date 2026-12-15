@@ -55,7 +55,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ userRole }) => {
       <div className="bg-white border border-slate-200 rounded-lg p-4 flex items-center justify-between">
         <div>
           <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <Bell className="w-5 h-5 text-amber-600" /> Alerts & Threshold Rules (AL04–AL06)
+            <Bell className="w-5 h-5 text-amber-600" /> Alerts & Threshold Rules
           </h1>
           <p className="text-xs text-slate-500">
             Duration-filtered alert evaluation on every poll cycle with acknowledgement tracking and optional webhook notifications.

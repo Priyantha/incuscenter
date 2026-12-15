@@ -59,7 +59,7 @@ export const OVNAdvancedPanel: React.FC<OVNAdvancedPanelProps> = ({ hostId, netw
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h4 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-            <Globe className="w-4 h-4 text-teal-600" /> Advanced SDN: OVN Peering, Load Balancers &amp; BGP (SD04 / SD06 / SD07)
+            <Globe className="w-4 h-4 text-teal-600" /> Advanced SDN: OVN Peering, Load Balancers &amp; BGP
           </h4>
           <p className="text-slate-500">
             Configure OVN network peering, L4 load balancers, and host/network BGP dynamic routing.
@@ -86,7 +86,7 @@ export const OVNAdvancedPanel: React.FC<OVNAdvancedPanelProps> = ({ hostId, netw
         {/* OVN Network Peers (SD04) */}
         <div className="border border-slate-200 rounded-lg p-3 space-y-2.5">
           <h5 className="font-bold text-slate-800 flex items-center gap-1.5">
-            <GitBranch className="w-3.5 h-3.5 text-teal-600" /> Network Peers — {selectedNet || '—'} (SD04)
+            <GitBranch className="w-3.5 h-3.5 text-teal-600" /> Network Peers — {selectedNet || '—'}
           </h5>
           {canManage && selectedNet && (
             <form
@@ -167,7 +167,7 @@ export const OVNAdvancedPanel: React.FC<OVNAdvancedPanelProps> = ({ hostId, netw
         {/* OVN Load Balancers (SD06) */}
         <div className="border border-slate-200 rounded-lg p-3 space-y-2.5">
           <h5 className="font-bold text-slate-800 flex items-center gap-1.5">
-            <Scale className="w-3.5 h-3.5 text-teal-600" /> Network Load Balancers — {selectedNet || '—'} (SD06)
+            <Scale className="w-3.5 h-3.5 text-teal-600" /> Network Load Balancers — {selectedNet || '—'}
           </h5>
           {canManage && selectedNet && (
             <form
@@ -276,7 +276,7 @@ export const OVNAdvancedPanel: React.FC<OVNAdvancedPanelProps> = ({ hostId, netw
             }}
             className="border border-slate-200 rounded-lg p-3 space-y-2"
           >
-            <div className="font-bold text-slate-800">Host BGP Server Config (SD07)</div>
+            <div className="font-bold text-slate-800">Host BGP Server Config</div>
             <div className="grid grid-cols-3 gap-2">
               <input
                 placeholder="core.bgp_address (:179)"
@@ -324,7 +324,7 @@ export const OVNAdvancedPanel: React.FC<OVNAdvancedPanelProps> = ({ hostId, netw
               }}
               className="border border-slate-200 rounded-lg p-3 space-y-2"
             >
-              <div className="font-bold text-slate-800">Network BGP Peer — {selectedNet} (SD07)</div>
+              <div className="font-bold text-slate-800">Network BGP Peer — {selectedNet}</div>
               <div className="grid grid-cols-3 gap-2">
                 <input
                   required

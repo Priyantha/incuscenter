@@ -57,8 +57,8 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ snapshots, u
             <Plug className="w-5 h-5 text-teal-600" /> Enterprise Integration Modules (Phase 10)
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Optional, standards-compliant adapters for DMTF Redfish BMC sensors &amp; power (HO03/HO10), Kubernetes
-            clusters (KU01–KU09), TrueNAS SCALE API v2.0, and LINSTOR Controller REST API (VS01–VS10). All credentials
+            Optional, standards-compliant adapters for DMTF Redfish BMC sensors &amp; power, Kubernetes
+            clusters, TrueNAS SCALE API v2.0, and LINSTOR Controller REST API. All credentials
             are AES-256-GCM encrypted in the vault.
           </p>
         </div>
@@ -110,11 +110,11 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ snapshots, u
                 onChange={(e) => setKind(e.target.value as typeof kind)}
                 className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
               >
-                <option value="redfish">DMTF Redfish BMC (HO03 / HO10)</option>
-                <option value="kubernetes">Kubernetes REST API (KU01–KU09)</option>
-                <option value="truenas">TrueNAS SCALE REST API v2.0 (VS01)</option>
-                <option value="linstor">LINSTOR Controller REST API v1 (VS01)</option>
-                <option value="ceph">Ceph Manager Dashboard REST API (VS01)</option>
+                <option value="redfish">DMTF Redfish BMC</option>
+                <option value="kubernetes">Kubernetes REST API</option>
+                <option value="truenas">TrueNAS SCALE REST API v2.0</option>
+                <option value="linstor">LINSTOR Controller REST API v1</option>
+                <option value="ceph">Ceph Manager Dashboard REST API</option>
               </select>
             </div>
             <div>

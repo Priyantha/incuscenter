@@ -57,7 +57,7 @@ export const StorageBucketsPanel: React.FC<StorageBucketsPanelProps> = ({ hostId
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h4 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-            <Database className="w-4 h-4 text-teal-600" /> Incus S3 Storage Buckets &amp; Keys (ST10)
+            <Database className="w-4 h-4 text-teal-600" /> Incus S3 Storage Buckets &amp; Keys
           </h4>
           <p className="text-slate-500">
             Manage native Incus S3-compatible object storage buckets and access keys on supported pools.

@@ -82,17 +82,17 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
           <Activity className="w-5 h-5 text-teal-600" /> Operations, DRS Capacity & Diagnostics
         </h2>
         <p className="text-xs text-slate-500 mt-0.5">
-          DRS placement scoring (DR08/HA03), 7-day capacity trends (AL08/AL09), ordered vApp startup groups (OR09),
-          anonymized support bundles (OB08), and SMTP alerting (AD03).
+          DRS placement scoring, 7-day capacity trends, ordered vApp startup groups,
+          anonymized support bundles, and SMTP alerting.
         </p>
         <div className="flex gap-6 border-t border-slate-200 mt-4 pt-2 -mb-4 overflow-x-auto">
           {[
             { id: 'capacity', label: 'DRS & Capacity' },
-            { id: 'drift', label: 'Fleet Drift (LC04)' },
-            { id: 'catalog', label: 'Self-Service Catalog (CA02)' },
+            { id: 'drift', label: 'Fleet Drift' },
+            { id: 'catalog', label: 'Self-Service Catalog' },
             { id: 'vapps', label: `vApps (${vapps.length})` },
             { id: 'health', label: 'Health & Diagnostics' },
-            { id: 'api', label: 'API Explorer (AU02)' },
+            { id: 'api', label: 'API Explorer' },
             ...(isAdmin ? [{ id: 'smtp', label: 'SMTP Alerts' }] : []),
           ].map((t) => (
             <button
@@ -116,11 +116,11 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
             <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
               <tr>
                 <th className="text-left px-4 py-2.5">Host</th>
-                <th className="text-left px-4 py-2.5">DRS Score (DR08)</th>
+                <th className="text-left px-4 py-2.5">DRS Score</th>
                 <th className="text-left px-4 py-2.5">CPU (Now / 7d Avg / Peak)</th>
                 <th className="text-left px-4 py-2.5">Free RAM</th>
                 <th className="text-left px-4 py-2.5">Free Storage</th>
-                <th className="text-left px-4 py-2.5">Admission Control Note (HA03)</th>
+                <th className="text-left px-4 py-2.5">Admission Control Note</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -175,7 +175,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
             <span>
               Fleet Incus Baseline: <strong className="font-mono">{drift.baseline_incus_version || 'Unknown'}</strong>
             </span>
-            <span className="text-slate-500">Checks version drift (LC04), storage thresholds (ST01), and poll freshness (HO06)</span>
+            <span className="text-slate-500">Checks version drift, storage thresholds, and poll freshness</span>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {drift.hosts.map((h) => (
@@ -295,7 +295,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
           <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 font-bold text-slate-800">
-              IncusCenter REST API Explorer (AU02 · Role: {apiSpec.current_role})
+              IncusCenter REST API Explorer (Role: {apiSpec.current_role})
             </div>
             <div className="divide-y divide-slate-100 max-h-[420px] overflow-auto">
               {apiSpec.endpoints.map((ep) => (
@@ -335,7 +335,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
           {canOperate && (
             <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                <Layers className="w-4 h-4 text-teal-600" /> Create vApp Startup Group (OR09)
+                <Layers className="w-4 h-4 text-teal-600" /> Create vApp Startup Group
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <input value={vappName} onChange={(e) => setVappName(e.target.value)} placeholder="vApp name (e.g. Web Application Stack)" className="px-2.5 py-1.5 border border-slate-300 rounded" />
@@ -457,7 +457,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                <Cpu className="w-4 h-4 text-teal-600" /> IncusCenter Appliance Health (VC01)
+                <Cpu className="w-4 h-4 text-teal-600" /> IncusCenter Appliance Health
               </h3>
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">
                 <CheckCircle2 className="w-3.5 h-3.5" /> {health.status}
@@ -480,7 +480,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
           </div>
 
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900">Anonymized Support & Diagnostics Bundle (OB08)</h3>
+            <h3 className="text-sm font-bold text-slate-900">Anonymized Support & Diagnostics Bundle</h3>
             <p className="text-slate-600">
               Export a ZIP bundle with appliance health, host capabilities, recent tasks, and DRS capacity scores. All
               passwords, SSH keys, TLS keys, and session tokens are strictly excluded.
@@ -521,7 +521,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
         >
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-              <Mail className="w-4 h-4 text-teal-600" /> SMTP Email Alerts (AD03 / AL06)
+              <Mail className="w-4 h-4 text-teal-600" /> SMTP Email Alerts
             </h3>
             <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
               <input type="checkbox" checked={smtp.enabled} onChange={(e) => setSmtp({ ...smtp, enabled: e.target.checked })} />
