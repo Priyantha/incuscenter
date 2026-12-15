@@ -18,7 +18,7 @@
 # Frontend dependencies & embedded build artifacts
 /frontend/node_modules/
 /frontend/dist/
-/web/dist/
+/web/dist/*
 !/web/dist/.gitkeep
 
 # OS & editor files
