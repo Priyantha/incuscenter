@@ -538,6 +538,31 @@ CREATE TABLE IF NOT EXISTS ha_policies (
 	proactive_evacuate INTEGER NOT NULL DEFAULT 0,
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS http_routes (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	domain TEXT NOT NULL UNIQUE,
+	target_host_id TEXT NOT NULL,
+	target_project TEXT NOT NULL DEFAULT 'default',
+	target_instance TEXT NOT NULL,
+	target_port INTEGER NOT NULL DEFAULT 80,
+	enable_tls INTEGER NOT NULL DEFAULT 1,
+	proxy_type TEXT NOT NULL DEFAULT 'caddy', -- 'caddy', 'nginx', 'traefik'
+	notes TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS log_forwarders (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	target_type TEXT NOT NULL DEFAULT 'syslog', -- 'syslog' or 'loki'
+	endpoint TEXT NOT NULL,
+	host_id TEXT NOT NULL DEFAULT '', -- empty = all SSH hosts
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_status TEXT NOT NULL DEFAULT 'never',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {

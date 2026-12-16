@@ -14,6 +14,7 @@ import {
   Plus,
 } from 'lucide-react';
 import { api, formatRelativeTime } from '../api';
+import { OCIHTTPRoutesPanel } from './OCIHTTPRoutesPanel';
 import type {
   ComposeAnalysisResult,
   ComposePlanRecord,
@@ -58,7 +59,8 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
   onRefreshInventory,
   onOpenInstance,
 }) => {
-  const [tab, setTab] = useState<'apps' | 'deploy' | 'compose' | 'registries' | 'groups'>('apps');
+  const [tab, setTab] = useState<'apps' | 'deploy' | 'compose' | 'registries' | 'groups' | 'routes'>('apps');
+  const [configFiles, setConfigFiles] = useState<Array<{ path: string; mode: string; content: string }>>([]);
   const canOperate = userRole === 'admin' || userRole === 'operator';
   const isAdmin = userRole === 'admin';
 
@@ -278,6 +280,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
         auto_start: true,
         start_now: startNow,
         probe_url: probeURL.trim(),
+        config_files: configFiles.filter((f) => f.path.trim() !== ''),
       });
       setDeployMsg({ type: 'ok', text: `Deployed OCI container "${appName.trim()}" successfully.` });
       onRefreshInventory();
@@ -355,6 +358,7 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
             { id: 'deploy', label: 'Deploy & Registry Search' },
             { id: 'compose', label: `Docker Compose Analyzer (${savedPlans.length})` },
             { id: 'groups', label: 'Replica Groups & Scaling' },
+            { id: 'routes', label: 'HTTP Routes & Health' },
             { id: 'registries', label: 'Private Registries' },
           ].map((t) => (
             <button
@@ -371,6 +375,8 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
           ))}
         </div>
       </div>
+
+      {tab === 'routes' && <OCIHTTPRoutesPanel snapshots={snapshots} userRole={userRole} />}
 
       {/* TAB 1: Deployed OCI Apps & Revisions */}
       {tab === 'apps' && (
@@ -649,6 +655,31 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                             className="px-2.5 py-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 font-semibold cursor-pointer"
                           >
                             Auto-Heal &amp; HPA Check
+                          </button>
+                          <button
+                            onClick={async () => {
+                              const vip = window.prompt(`Listen VIP / Host IP for "${g.name}" Load Balancer:`, '10.0.0.100');
+                              if (!vip?.trim()) return;
+                              const lp = Number(window.prompt('Listen Port (e.g. 80):', '80'));
+                              const tp = Number(window.prompt('Container Target Port (e.g. 80):', '80'));
+                              if (!lp || !tp) return;
+                              try {
+                                const res = await api.publishOCIAppGroupLB(g.id, {
+                                  listen_address: vip.trim(),
+                                  listen_port: lp,
+                                  target_port: tp,
+                                  protocol: 'tcp',
+                                });
+                                setGrpMsg(
+                                  `Published "${g.name}" via ${res.method} on ${res.network} (${res.listen_address}:${lp} → ${res.backends.length} replica backend(s)).`
+                                );
+                              } catch (err) {
+                                setGrpMsg(err instanceof Error ? err.message : 'Publish LB failed');
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-semibold cursor-pointer"
+                          >
+                            Publish LB
                           </button>
                           <button
                             onClick={async () => {
@@ -1095,6 +1126,58 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                   Start container immediately after creation
                 </label>
               </div>
+            </div>
+
+            {/* Inline Config Files (AP07) */}
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-700">Inline Config Files (injected before container startup)</span>
+                <button
+                  type="button"
+                  onClick={() => setConfigFiles((prev) => [...prev, { path: '/etc/app/config.yaml', mode: '0644', content: '' }])}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> Add Config File
+                </button>
+              </div>
+              {configFiles.map((cf, idx) => (
+                <div key={idx} className="bg-white border border-slate-200 rounded p-2.5 space-y-1.5">
+                  <div className="flex gap-2 items-center">
+                    <input
+                      value={cf.path}
+                      onChange={(e) =>
+                        setConfigFiles((prev) => prev.map((x, i) => (i === idx ? { ...x, path: e.target.value } : x)))
+                      }
+                      placeholder="/etc/nginx/conf.d/default.conf"
+                      className="flex-1 px-2 py-1 text-xs font-mono border border-slate-300 rounded"
+                    />
+                    <input
+                      value={cf.mode}
+                      onChange={(e) =>
+                        setConfigFiles((prev) => prev.map((x, i) => (i === idx ? { ...x, mode: e.target.value } : x)))
+                      }
+                      placeholder="0644"
+                      className="w-16 px-2 py-1 text-xs font-mono border border-slate-300 rounded"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setConfigFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      className="text-red-600 p-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={cf.content}
+                    onChange={(e) =>
+                      setConfigFiles((prev) => prev.map((x, i) => (i === idx ? { ...x, content: e.target.value } : x)))
+                    }
+                    placeholder="File contents..."
+                    className="w-full px-2 py-1 text-xs font-mono border border-slate-300 rounded"
+                  />
+                </div>
+              ))}
             </div>
 
             {canOperate ? (

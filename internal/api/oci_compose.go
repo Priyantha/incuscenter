@@ -147,6 +147,10 @@ func (s *Server) handleOCIDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	task, _ := s.tasks.Create(r.Context(), hostID, actor, "oci.deploy", spec.Project, "instance", spec.Name)
+	wantStartAfterConfig := spec.StartNow && len(spec.ConfigFiles) > 0
+	if wantStartAfterConfig {
+		spec.StartNow = false
+	}
 	op, err := conn.CreateOCIInstance(r.Context(), spec)
 	if err != nil {
 		if task != nil {
@@ -155,6 +159,25 @@ func (s *Server) handleOCIDeploy(w http.ResponseWriter, r *http.Request) {
 		s.authSvc.RecordAudit(r.Context(), actor, "oci.deploy", "instance", hostID+"/"+spec.Project+"/"+spec.Name, "failed", map[string]any{"error": err.Error()})
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+
+	if len(spec.ConfigFiles) > 0 {
+		if op != nil && op.ID != "" {
+			_, _ = conn.WaitOperation(r.Context(), op.ID)
+		}
+		for _, cf := range spec.ConfigFiles {
+			if strings.TrimSpace(cf.Path) == "" {
+				continue
+			}
+			mode := cf.Mode
+			if mode == "" {
+				mode = "0644"
+			}
+			_ = conn.WriteInstanceFile(r.Context(), spec.Project, spec.Name, strings.TrimSpace(cf.Path), []byte(cf.Content), mode)
+		}
+		if wantStartAfterConfig {
+			_, _ = conn.UpdateInstanceState(r.Context(), spec.Project, spec.Name, "start", false, 30)
+		}
 	}
 
 	opID := ""

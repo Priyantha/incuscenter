@@ -354,6 +354,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/backups/protect-all", s.authSvc.RequireRole(auth.RoleOperator, s.handleBulkProtectInstances))
 	mux.HandleFunc("GET /api/v1/ops/code-capture", s.authSvc.RequireRole(auth.RoleViewer, s.handleCodeCapture))
 
+	// Phase 19: OCI App Group LB Publish (DN09), HTTP Reverse Proxy & TLS Routes (DN10), Log Forwarding (BE04), OCI Crash-Loop Diagnostics (BE06)
+	mux.HandleFunc("POST /api/v1/oci/groups/{id}/publish-lb", s.authSvc.RequireRole(auth.RoleOperator, s.handlePublishOCIAppGroupLB))
+	mux.HandleFunc("GET /api/v1/oci/http-routes", s.authSvc.RequireRole(auth.RoleViewer, s.handleListHTTPRoutes))
+	mux.HandleFunc("POST /api/v1/oci/http-routes", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateHTTPRoute))
+	mux.HandleFunc("DELETE /api/v1/oci/http-routes/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteHTTPRoute))
+	mux.HandleFunc("GET /api/v1/oci/http-routes/config", s.authSvc.RequireRole(auth.RoleViewer, s.handleGenerateHTTPRouteConfig))
+	mux.HandleFunc("POST /api/v1/oci/http-routes/deploy", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeployHTTPRouteConfig))
+	mux.HandleFunc("GET /api/v1/ops/log-forwarders", s.authSvc.RequireRole(auth.RoleViewer, s.handleListLogForwarders))
+	mux.HandleFunc("POST /api/v1/ops/log-forwarders", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateLogForwarder))
+	mux.HandleFunc("DELETE /api/v1/ops/log-forwarders/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteLogForwarder))
+	mux.HandleFunc("POST /api/v1/ops/log-forwarders/{id}/apply", s.authSvc.RequireRole(auth.RoleAdmin, s.handleApplyLogForwarder))
+	mux.HandleFunc("GET /api/v1/oci/health-diagnostics", s.authSvc.RequireRole(auth.RoleViewer, s.handleOCIHealthDiagnostics))
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})

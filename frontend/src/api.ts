@@ -1517,6 +1517,98 @@ export const api = {
     }),
 
   codeCapture: () => request<{ count: number; shell_script: string }>('/api/v1/ops/code-capture'),
+
+  // Phase 19: OCI App Group LB Publish, HTTP Reverse Proxy & TLS Routes, Log Forwarding, OCI Crash-Loop Diagnostics
+  publishOCIAppGroupLB: (
+    id: string,
+    payload: { listen_address: string; listen_port: number; target_port: number; protocol?: 'tcp' | 'udp' }
+  ) =>
+    request<{ method: string; network: string; listen_address: string; backends: string[] }>(
+      `/api/v1/oci/groups/${encodeURIComponent(id)}/publish-lb`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  listHTTPRoutes: () =>
+    request<{
+      routes: Array<{
+        id: string;
+        name: string;
+        domain: string;
+        target_host_id: string;
+        target_project: string;
+        target_instance: string;
+        target_port: number;
+        enable_tls: boolean;
+        proxy_type: 'caddy' | 'nginx' | 'traefik';
+        notes: string;
+        resolved_ip?: string;
+      }>;
+    }>('/api/v1/oci/http-routes'),
+  createHTTPRoute: (payload: {
+    name?: string;
+    domain: string;
+    target_host_id: string;
+    target_project?: string;
+    target_instance: string;
+    target_port: number;
+    enable_tls: boolean;
+    proxy_type?: 'caddy' | 'nginx' | 'traefik';
+    notes?: string;
+  }) => request<{ id: string }>('/api/v1/oci/http-routes', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteHTTPRoute: (id: string) =>
+    request<{ status: string }>(`/api/v1/oci/http-routes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  generateHTTPRouteConfig: (format: 'caddy' | 'nginx' | 'traefik') =>
+    request<{ format: string; config: string; count: number }>(`/api/v1/oci/http-routes/config?format=${format}`),
+  deployHTTPRouteConfig: (payload: {
+    format: 'caddy' | 'nginx' | 'traefik';
+    proxy_host_id: string;
+    proxy_project?: string;
+    proxy_instance: string;
+    target_path: string;
+    reload_command?: string;
+  }) =>
+    request<{ status: string; path: string; reload_output?: string }>('/api/v1/oci/http-routes/deploy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listLogForwarders: () =>
+    request<{
+      forwarders: Array<{
+        id: string;
+        name: string;
+        target_type: 'syslog' | 'loki';
+        endpoint: string;
+        host_id: string;
+        enabled: boolean;
+        last_status: string;
+      }>;
+    }>('/api/v1/ops/log-forwarders'),
+  createLogForwarder: (payload: { name: string; target_type: 'syslog' | 'loki'; endpoint: string; host_id?: string }) =>
+    request<{ id: string }>('/api/v1/ops/log-forwarders', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteLogForwarder: (id: string) =>
+    request<{ status: string }>(`/api/v1/ops/log-forwarders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  applyLogForwarder: (id: string) =>
+    request<{ status: string; applied?: number; errors?: string[] }>(
+      `/api/v1/ops/log-forwarders/${encodeURIComponent(id)}/apply`,
+      { method: 'POST' }
+    ),
+
+  ociHealthDiagnostics: () =>
+    request<{
+      diagnostics: Array<{
+        host_id: string;
+        host_name: string;
+        project: string;
+        instance_name: string;
+        status: string;
+        health: 'healthy' | 'degraded' | 'crash_loop_risk';
+        processes: number;
+        mem_pct: number;
+        probe_status: string;
+        reasons: string[];
+      }>;
+    }>('/api/v1/oci/health-diagnostics'),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

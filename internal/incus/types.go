@@ -467,7 +467,14 @@ type OCIPortPublish struct {
 	TargetPort    int    `json:"target_port"`
 }
 
-// OCIDeploySpec defines a validated OCI application container deployment (RG05, AP01–AP06, DN01–DN07).
+// OCIConfigFile represents an inline configuration file written into an OCI container before startup (AP07).
+type OCIConfigFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	Mode    string `json:"mode,omitempty"`
+}
+
+// OCIDeploySpec defines a validated OCI application container deployment (RG05, AP01–AP07, DN01–DN07).
 type OCIDeploySpec struct {
 	Project        string            `json:"project"`
 	Name           string            `json:"name"`
@@ -479,6 +486,7 @@ type OCIDeploySpec struct {
 	Profiles       []string          `json:"profiles"`
 	Network        string            `json:"network"`
 	Entrypoint     string            `json:"entrypoint"`
+	ConfigFiles    []OCIConfigFile   `json:"config_files,omitempty"`
 	CPULimit       string            `json:"cpu_limit"`
 	MemoryLimit    string            `json:"memory_limit"`
 	Env            map[string]string `json:"env"`
