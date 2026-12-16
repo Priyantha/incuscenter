@@ -306,16 +306,76 @@ fi
 		ID          string `json:"id"`
 		Label       string `json:"label"`
 		DeleteToken string `json:"delete_token"`
+		Action      string `json:"action"`
+		Direction   string `json:"direction"`
+		Protocol    string `json:"protocol"`
+		Port        string `json:"port"`
+		SourceCIDR  string `json:"source_cidr"`
+		Name        string `json:"name"`
 	}
 	parsed := []parsedRule{}
 	if backend == "ufw" {
 		reUFW := regexp.MustCompile(`^\[\s*(\d+)\]\s+(.+)$`)
+		rePortProto := regexp.MustCompile(`^([0-9:]+)(?:/(tcp|udp))?`)
 		for _, line := range bodyLines {
 			if m := reUFW.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+				lbl := strings.TrimSpace(m[2])
+				act, dir, proto, port, src, comment := "allow", "in", "any", "", "", ""
+				if idx := strings.Index(lbl, "#"); idx >= 0 {
+					comment = strings.TrimSpace(lbl[idx+1:])
+					lblNoCmt := strings.TrimSpace(lbl[:idx])
+					if strings.Contains(strings.ToUpper(lblNoCmt), "DENY") || strings.Contains(strings.ToUpper(lblNoCmt), "REJECT") {
+						act = "deny"
+					}
+					if strings.Contains(strings.ToUpper(lblNoCmt), " OUT") {
+						dir = "out"
+					}
+					fields := strings.Fields(lblNoCmt)
+					if len(fields) > 0 {
+						if pm := rePortProto.FindStringSubmatch(fields[0]); pm != nil {
+							port = pm[1]
+							if pm[2] != "" {
+								proto = pm[2]
+							}
+						}
+					}
+					if len(fields) > 0 {
+						last := fields[len(fields)-1]
+						if last != "Anywhere" && last != "(v6)" && reSafeCIDR.MatchString(last) {
+							src = last
+						}
+					}
+				} else {
+					if strings.Contains(strings.ToUpper(lbl), "DENY") || strings.Contains(strings.ToUpper(lbl), "REJECT") {
+						act = "deny"
+					}
+					if strings.Contains(strings.ToUpper(lbl), " OUT") {
+						dir = "out"
+					}
+					fields := strings.Fields(lbl)
+					if len(fields) > 0 {
+						if pm := rePortProto.FindStringSubmatch(fields[0]); pm != nil {
+							port = pm[1]
+							if pm[2] != "" {
+								proto = pm[2]
+							}
+						}
+						last := fields[len(fields)-1]
+						if last != "Anywhere" && last != "(v6)" && reSafeCIDR.MatchString(last) {
+							src = last
+						}
+					}
+				}
 				parsed = append(parsed, parsedRule{
 					ID:          "ufw-" + m[1],
-					Label:       strings.TrimSpace(m[2]),
+					Label:       lbl,
 					DeleteToken: m[1],
+					Action:      act,
+					Direction:   dir,
+					Protocol:    proto,
+					Port:        port,
+					SourceCIDR:  src,
+					Name:        strings.TrimPrefix(comment, "IC:"),
 				})
 			}
 		}
@@ -324,6 +384,9 @@ fi
 		reTable := regexp.MustCompile(`^table\s+(\S+)\s+(\S+)\s*\{`)
 		reChain := regexp.MustCompile(`^\s*chain\s+(\S+)\s*\{`)
 		reHandle := regexp.MustCompile(`^(.+?)\s+#\s*handle\s+(\d+)\s*$`)
+		reDport := regexp.MustCompile(`\b(tcp|udp)\s+dport\s+([0-9-]+)`)
+		reSaddr := regexp.MustCompile(`\bip6?\s+saddr\s+([0-9a-fA-F.:/]+)`)
+		reCmt := regexp.MustCompile(`comment\s+"([^"]+)"`)
 		for _, line := range bodyLines {
 			if m := reTable.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
 				curFamily, curTable = m[1], m[2]
@@ -339,29 +402,79 @@ fi
 					if strings.HasPrefix(expr, "type ") || strings.HasPrefix(expr, "policy ") {
 						continue
 					}
+					act, dir, proto, port, src, cmt := "allow", "in", "any", "", "", ""
+					if strings.Contains(expr, "drop") || strings.Contains(expr, "reject") {
+						act = "deny"
+					}
+					if strings.Contains(strings.ToLower(curChain), "out") {
+						dir = "out"
+					}
+					if dm := reDport.FindStringSubmatch(expr); dm != nil {
+						proto = dm[1]
+						port = strings.ReplaceAll(dm[2], "-", ":")
+					}
+					if sm := reSaddr.FindStringSubmatch(expr); sm != nil {
+						src = sm[1]
+					}
+					if cm := reCmt.FindStringSubmatch(expr); cm != nil {
+						cmt = strings.TrimPrefix(cm[1], "IC:")
+					}
 					parsed = append(parsed, parsedRule{
 						ID:          fmt.Sprintf("nft-%s-%s-%s-%s", curFamily, curTable, curChain, m[2]),
 						Label:       fmt.Sprintf("[%s %s/%s] %s", curFamily, curTable, curChain, expr),
 						DeleteToken: fmt.Sprintf("%s|%s|%s|%s", curFamily, curTable, curChain, m[2]),
+						Action:      act,
+						Direction:   dir,
+						Protocol:    proto,
+						Port:        port,
+						SourceCIDR:  src,
+						Name:        cmt,
 					})
 				}
 			}
 		}
 	} else if backend == "firewalld" {
+		reFwdPort := regexp.MustCompile(`port="([0-9-]+)"\s+protocol="(tcp|udp)"`)
+		reFwdSrc := regexp.MustCompile(`source address="([^"]+)"`)
 		for _, line := range bodyLines {
 			t := strings.TrimSpace(line)
 			if strings.HasPrefix(t, "rule ") {
+				act, proto, port, src := "allow", "tcp", "", ""
+				if strings.Contains(t, "drop") || strings.Contains(t, "reject") {
+					act = "deny"
+				}
+				if pm := reFwdPort.FindStringSubmatch(t); pm != nil {
+					port = strings.ReplaceAll(pm[1], "-", ":")
+					proto = pm[2]
+				}
+				if sm := reFwdSrc.FindStringSubmatch(t); sm != nil {
+					src = sm[1]
+				}
 				parsed = append(parsed, parsedRule{
 					ID:          fmt.Sprintf("fwd-rich-%d", len(parsed)+1),
 					Label:       t,
 					DeleteToken: "rich:" + t,
+					Action:      act,
+					Direction:   "in",
+					Protocol:    proto,
+					Port:        port,
+					SourceCIDR:  src,
 				})
 			} else if strings.HasPrefix(t, "ports:") {
 				for _, p := range strings.Fields(strings.TrimPrefix(t, "ports:")) {
+					pp := strings.SplitN(p, "/", 2)
+					portVal, protoVal := pp[0], "tcp"
+					if len(pp) == 2 {
+						protoVal = pp[1]
+					}
 					parsed = append(parsed, parsedRule{
 						ID:          "fwd-port-" + p,
 						Label:       "allow port " + p,
 						DeleteToken: "port:" + p,
+						Action:      "allow",
+						Direction:   "in",
+						Protocol:    protoVal,
+						Port:        strings.ReplaceAll(portVal, "-", ":"),
 					})
 				}
 			}
@@ -574,6 +687,111 @@ func (s *Server) handleDeleteHostFirewallRule(w http.ResponseWriter, r *http.Req
 	}
 	s.authSvc.RecordAudit(r.Context(), actor, "host.firewall.delete", "host", hostID, "success", map[string]any{"backend": req.Backend, "token": req.DeleteToken})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "output": strings.TrimSpace(out)})
+}
+
+// handleUpdateHostFirewallRule safely replaces an existing firewall rule by adding the updated rule first,
+// then removing the old rule (preventing accidental SSH lockouts if the new rule fails to apply).
+func (s *Server) handleUpdateHostFirewallRule(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	var req struct {
+		Backend     string `json:"backend"`
+		DeleteToken string `json:"delete_token"`
+		Name        string `json:"name"`
+		Direction   string `json:"direction"`
+		Action      string `json:"action"`
+		Protocol    string `json:"protocol"`
+		Port        string `json:"port"`
+		SourceCIDR  string `json:"source_cidr"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.Direction != "out" {
+		req.Direction = "in"
+	}
+	if req.Action != "deny" {
+		req.Action = "allow"
+	}
+	if req.Protocol != "udp" && req.Protocol != "any" {
+		req.Protocol = "tcp"
+	}
+	req.Port = strings.TrimSpace(req.Port)
+	req.SourceCIDR = strings.TrimSpace(req.SourceCIDR)
+	if req.Port != "" && !reSafePort.MatchString(req.Port) {
+		writeError(w, http.StatusBadRequest, "invalid port (use e.g. 22, 443, or 8000:8100)")
+		return
+	}
+	if req.SourceCIDR != "" && !reSafeCIDR.MatchString(req.SourceCIDR) {
+		writeError(w, http.StatusBadRequest, "invalid source_cidr")
+		return
+	}
+	rule := fleetFirewallRule{
+		Name:       strings.TrimSpace(req.Name),
+		Direction:  req.Direction,
+		Action:     req.Action,
+		Protocol:   req.Protocol,
+		Port:       req.Port,
+		SourceCIDR: req.SourceCIDR,
+	}
+
+	var addCmd, delCmd string
+	switch req.Backend {
+	case "ufw":
+		if !regexp.MustCompile(`^\d{1,4}$`).MatchString(req.DeleteToken) {
+			writeError(w, http.StatusBadRequest, "invalid ufw rule number")
+			return
+		}
+		addCmd = buildUFWCommand(rule)
+		delCmd = fmt.Sprintf("sudo -n ufw --force delete %s", req.DeleteToken)
+	case "nftables":
+		parts := strings.Split(req.DeleteToken, "|")
+		if len(parts) != 4 || !regexp.MustCompile(`^[a-z0-9_-]+$`).MatchString(parts[0]) || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(parts[1]) || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(parts[2]) || !regexp.MustCompile(`^\d+$`).MatchString(parts[3]) {
+			writeError(w, http.StatusBadRequest, "invalid nftables handle token")
+			return
+		}
+		addCmd = buildNFTCommand(rule)
+		delCmd = fmt.Sprintf("sudo -n nft delete rule %s %s %s handle %s", parts[0], parts[1], parts[2], parts[3])
+	case "firewalld":
+		addCmd = buildFirewalldCommand(rule)
+		if strings.HasPrefix(req.DeleteToken, "port:") {
+			p := strings.TrimPrefix(req.DeleteToken, "port:")
+			if !regexp.MustCompile(`^[0-9-]+/(tcp|udp)$`).MatchString(p) {
+				writeError(w, http.StatusBadRequest, "invalid firewalld port token")
+				return
+			}
+			delCmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-port=%s && sudo -n firewall-cmd --reload", p)
+		} else if strings.HasPrefix(req.DeleteToken, "rich:") {
+			rr := strings.ReplaceAll(strings.TrimPrefix(req.DeleteToken, "rich:"), "'", "")
+			delCmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-rich-rule='%s' && sudo -n firewall-cmd --reload", rr)
+		} else {
+			writeError(w, http.StatusBadRequest, "unsupported firewalld delete token")
+			return
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported firewall backend")
+		return
+	}
+
+	exec, err := s.getSSHExecutor(r.Context(), hostID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	fullCmd := addCmd + " && " + delCmd
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	out, stderr, runErr := exec.ExecHostSSH(ctx, fullCmd)
+	if runErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":          strings.TrimSpace(stderr + " " + runErr.Error()),
+			"manual_command": fullCmd,
+		})
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "host.firewall.update", "host", hostID, "success", map[string]any{"backend": req.Backend, "port": req.Port, "action": req.Action})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "output": strings.TrimSpace(out)})
 }
 
 // --- HO07 Fleet-Wide Service Policies ---

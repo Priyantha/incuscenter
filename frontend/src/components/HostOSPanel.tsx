@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Server, Shield, Play, Square, RotateCw, AlertTriangle, RefreshCw, Terminal, Wrench, Plus, Trash2 } from 'lucide-react';
+import { Server, Shield, Play, Square, RotateCw, AlertTriangle, RefreshCw, Terminal, Wrench, Plus, Trash2, Pencil } from 'lucide-react';
 import { api } from '../api';
 
 interface HostOSPanelProps {
@@ -30,7 +30,21 @@ export const HostOSPanel: React.FC<HostOSPanelProps> = ({ hostId, hostName, isAd
   // Firewall
   const [fwBackend, setFwBackend] = useState('');
   const [fwRaw, setFwRaw] = useState('');
-  const [fwRules, setFwRules] = useState<Array<{ id: string; label: string; delete_token: string }>>([]);
+  const [fwRules, setFwRules] = useState<
+    Array<{
+      id: string;
+      label: string;
+      delete_token: string;
+      action?: 'allow' | 'deny';
+      direction?: 'in' | 'out';
+      protocol?: 'tcp' | 'udp' | 'any';
+      port?: string;
+      source_cidr?: string;
+      name?: string;
+    }>
+  >([]);
+  const [editingToken, setEditingToken] = useState<string | null>(null);
+  const [editingLabel, setEditingLabel] = useState('');
   const [newFwName, setNewFwName] = useState('');
   const [newFwAction, setNewFwAction] = useState<'allow' | 'deny'>('allow');
   const [newFwDir, setNewFwDir] = useState<'in' | 'out'>('in');
@@ -355,63 +369,102 @@ export const HostOSPanel: React.FC<HostOSPanelProps> = ({ hostId, hostName, isAd
                 setMsg('');
                 setManualCmd('');
                 try {
-                  const res = await api.addHostFirewallRule(hostId, {
-                    backend: fwBackend,
-                    name: newFwName.trim(),
-                    direction: newFwDir,
-                    action: newFwAction,
-                    protocol: newFwProto,
-                    port: newFwPort.trim(),
-                    source_cidr: newFwCIDR.trim(),
-                  });
-                  if (res.manual_command) setManualCmd(res.manual_command);
+                  if (editingToken) {
+                    const res = await api.updateHostFirewallRule(hostId, {
+                      backend: fwBackend,
+                      delete_token: editingToken,
+                      name: newFwName.trim(),
+                      direction: newFwDir,
+                      action: newFwAction,
+                      protocol: newFwProto,
+                      port: newFwPort.trim(),
+                      source_cidr: newFwCIDR.trim(),
+                    });
+                    if (res.manual_command) setManualCmd(res.manual_command);
+                    setEditingToken(null);
+                    setEditingLabel('');
+                    setMsg(`Firewall rule safely updated via ${fwBackend} (added new rule before removing old).`);
+                  } else {
+                    const res = await api.addHostFirewallRule(hostId, {
+                      backend: fwBackend,
+                      name: newFwName.trim(),
+                      direction: newFwDir,
+                      action: newFwAction,
+                      protocol: newFwProto,
+                      port: newFwPort.trim(),
+                      source_cidr: newFwCIDR.trim(),
+                    });
+                    if (res.manual_command) setManualCmd(res.manual_command);
+                    setMsg(`Firewall rule applied via ${fwBackend}.`);
+                  }
                   setNewFwName('');
                   setNewFwPort('');
                   setNewFwCIDR('');
-                  setMsg(`Firewall rule applied via ${fwBackend}.`);
                   load();
                 } catch (err) {
-                  setMsg(err instanceof Error ? err.message : 'Failed to add firewall rule');
+                  setMsg(err instanceof Error ? err.message : 'Failed to save firewall rule');
                 }
               }}
-              className="grid grid-cols-1 md:grid-cols-7 gap-2 items-end bg-slate-50 border border-slate-200 rounded p-3"
+              className={`space-y-2 bg-slate-50 border rounded p-3 ${editingToken ? 'border-teal-500 ring-1 ring-teal-500/30' : 'border-slate-200'}`}
             >
-              <div>
-                <label className="block font-semibold text-slate-600 mb-1">Action / Dir</label>
-                <div className="flex gap-1">
-                  <select value={newFwAction} onChange={(e) => setNewFwAction(e.target.value as 'allow' | 'deny')} className="w-1/2 px-1.5 py-1.5 border border-slate-300 rounded bg-white">
-                    <option value="allow">Allow</option>
-                    <option value="deny">Deny</option>
-                  </select>
-                  <select value={newFwDir} onChange={(e) => setNewFwDir(e.target.value as 'in' | 'out')} className="w-1/2 px-1.5 py-1.5 border border-slate-300 rounded bg-white">
-                    <option value="in">In</option>
-                    <option value="out">Out</option>
+              {editingToken && (
+                <div className="flex items-center justify-between text-[11px] bg-teal-50 border border-teal-200 text-teal-900 px-2.5 py-1 rounded">
+                  <span className="truncate">
+                    Editing existing rule: <code className="font-mono font-bold">{editingLabel}</code>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingToken(null);
+                      setEditingLabel('');
+                      setNewFwName('');
+                      setNewFwPort('');
+                      setNewFwCIDR('');
+                    }}
+                    className="font-semibold underline ml-2 shrink-0 cursor-pointer"
+                  >
+                    Cancel Edit
+                  </button>
+                </div>
+              )}
+              <div className="grid grid-cols-1 md:grid-cols-7 gap-2 items-end">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Action / Dir</label>
+                  <div className="flex gap-1">
+                    <select value={newFwAction} onChange={(e) => setNewFwAction(e.target.value as 'allow' | 'deny')} className="w-1/2 px-1.5 py-1.5 border border-slate-300 rounded bg-white">
+                      <option value="allow">Allow</option>
+                      <option value="deny">Deny</option>
+                    </select>
+                    <select value={newFwDir} onChange={(e) => setNewFwDir(e.target.value as 'in' | 'out')} className="w-1/2 px-1.5 py-1.5 border border-slate-300 rounded bg-white">
+                      <option value="in">In</option>
+                      <option value="out">Out</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Protocol</label>
+                  <select value={newFwProto} onChange={(e) => setNewFwProto(e.target.value as 'tcp' | 'udp' | 'any')} className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white">
+                    <option value="tcp">TCP</option>
+                    <option value="udp">UDP</option>
+                    <option value="any">Any</option>
                   </select>
                 </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Port / Range</label>
+                  <input value={newFwPort} onChange={(e) => setNewFwPort(e.target.value)} placeholder="443 or 8000:8100" className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono bg-white" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Source CIDR</label>
+                  <input value={newFwCIDR} onChange={(e) => setNewFwCIDR(e.target.value)} placeholder="Any or 10.0.0.0/8" className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono bg-white" />
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block font-semibold text-slate-600 mb-1">Comment / Label</label>
+                  <input value={newFwName} onChange={(e) => setNewFwName(e.target.value)} placeholder="Allow HTTPS" className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white" />
+                </div>
+                <button type="submit" className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] text-white font-semibold cursor-pointer">
+                  <Plus className="w-3.5 h-3.5" /> {editingToken ? 'Save Rule' : 'Add Rule'}
+                </button>
               </div>
-              <div>
-                <label className="block font-semibold text-slate-600 mb-1">Protocol</label>
-                <select value={newFwProto} onChange={(e) => setNewFwProto(e.target.value as 'tcp' | 'udp' | 'any')} className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white">
-                  <option value="tcp">TCP</option>
-                  <option value="udp">UDP</option>
-                  <option value="any">Any</option>
-                </select>
-              </div>
-              <div>
-                <label className="block font-semibold text-slate-600 mb-1">Port / Range</label>
-                <input value={newFwPort} onChange={(e) => setNewFwPort(e.target.value)} placeholder="443 or 8000:8100" className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono bg-white" />
-              </div>
-              <div>
-                <label className="block font-semibold text-slate-600 mb-1">Source CIDR</label>
-                <input value={newFwCIDR} onChange={(e) => setNewFwCIDR(e.target.value)} placeholder="Any or 10.0.0.0/8" className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono bg-white" />
-              </div>
-              <div className="md:col-span-2">
-                <label className="block font-semibold text-slate-600 mb-1">Comment / Label</label>
-                <input value={newFwName} onChange={(e) => setNewFwName(e.target.value)} placeholder="Allow HTTPS" className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white" />
-              </div>
-              <button type="submit" className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] text-white font-semibold cursor-pointer">
-                <Plus className="w-3.5 h-3.5" /> Add Rule
-              </button>
             </form>
           )}
 
@@ -425,26 +478,45 @@ export const HostOSPanel: React.FC<HostOSPanelProps> = ({ hostId, hostName, isAd
                   <div key={r.id} className="px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-slate-50">
                     <span className="font-mono text-[11px] text-slate-800 break-all">{r.label}</span>
                     {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          if (!window.confirm(`Delete firewall rule "${r.label}" on ${hostName}?`)) return;
-                          setMsg('');
-                          setManualCmd('');
-                          try {
-                            const res = await api.deleteHostFirewallRule(hostId, fwBackend, r.delete_token);
-                            if (res.manual_command) setManualCmd(res.manual_command);
-                            setMsg('Firewall rule deleted.');
-                            load();
-                          } catch (err) {
-                            setMsg(err instanceof Error ? err.message : 'Failed to delete rule');
-                          }
-                        }}
-                        className="text-red-600 hover:text-red-800 p-1 shrink-0 cursor-pointer"
-                        title="Delete rule"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingToken(r.delete_token);
+                            setEditingLabel(r.label);
+                            setNewFwAction(r.action || 'allow');
+                            setNewFwDir(r.direction || 'in');
+                            setNewFwProto(r.protocol || 'tcp');
+                            setNewFwPort(r.port || '');
+                            setNewFwCIDR(r.source_cidr || '');
+                            setNewFwName(r.name || '');
+                          }}
+                          className="text-teal-700 hover:text-teal-900 p-1 cursor-pointer"
+                          title="Edit rule"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!window.confirm(`Delete firewall rule "${r.label}" on ${hostName}?`)) return;
+                            setMsg('');
+                            setManualCmd('');
+                            try {
+                              const res = await api.deleteHostFirewallRule(hostId, fwBackend, r.delete_token);
+                              if (res.manual_command) setManualCmd(res.manual_command);
+                              setMsg('Firewall rule deleted.');
+                              load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Failed to delete rule');
+                            }
+                          }}
+                          className="text-red-600 hover:text-red-800 p-1 cursor-pointer"
+                          title="Delete rule"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     )}
                   </div>
                 ))}

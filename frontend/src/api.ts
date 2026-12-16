@@ -1199,7 +1199,17 @@ export const api = {
     request<{
       backend: string;
       raw: string;
-      rules: Array<{ id: string; label: string; delete_token: string }>;
+      rules: Array<{
+        id: string;
+        label: string;
+        delete_token: string;
+        action?: 'allow' | 'deny';
+        direction?: 'in' | 'out';
+        protocol?: 'tcp' | 'udp' | 'any';
+        port?: string;
+        source_cidr?: string;
+        name?: string;
+      }>;
     }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/os-firewall`),
   addHostFirewallRule: (
     hostId: string,
@@ -1216,6 +1226,23 @@ export const api = {
     request<{ status: string; output?: string; error?: string; manual_command?: string }>(
       `/api/v1/hosts/${encodeURIComponent(hostId)}/os-firewall/rules`,
       { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  updateHostFirewallRule: (
+    hostId: string,
+    payload: {
+      backend: string;
+      delete_token: string;
+      name?: string;
+      direction: 'in' | 'out';
+      action: 'allow' | 'deny';
+      protocol: 'tcp' | 'udp' | 'any';
+      port?: string;
+      source_cidr?: string;
+    }
+  ) =>
+    request<{ status: string; output?: string; error?: string; manual_command?: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/os-firewall/rules`,
+      { method: 'PUT', body: JSON.stringify(payload) }
     ),
   deleteHostFirewallRule: (hostId: string, backend: string, deleteToken: string) =>
     request<{ status: string; output?: string; error?: string; manual_command?: string }>(
