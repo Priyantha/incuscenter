@@ -48,10 +48,18 @@ type Event struct {
 
 // Evaluator runs periodically against collected host snapshots.
 type Evaluator struct {
-	db     *sql.DB
-	http   *http.Client
-	mu     sync.Mutex
-	breach map[string]time.Time // "ruleID|hostID|target" -> first breached timestamp
+	db      *sql.DB
+	http    *http.Client
+	mu      sync.Mutex
+	breach  map[string]time.Time // "ruleID|hostID|target" -> first breached timestamp
+	onAlert func(ctx context.Context, ev Event)
+}
+
+// SetOnAlert registers a callback invoked whenever an alert fires or resolves.
+func (e *Evaluator) SetOnAlert(fn func(ctx context.Context, ev Event)) {
+	e.mu.Lock()
+	e.onAlert = fn
+	e.mu.Unlock()
 }
 
 // NewEvaluator creates an alert Evaluator backed by SQLite.
@@ -259,10 +267,30 @@ func (e *Evaluator) processSignal(ctx context.Context, rule Rule, hostID, target
 
 	if !breached {
 		// Auto-resolve any open incident for this (rule, host, target).
-		_, _ = e.db.ExecContext(ctx, `
+		res, _ := e.db.ExecContext(ctx, `
 			UPDATE alert_events SET status = 'resolved', resolved_at = ?
 			WHERE rule_id = ? AND host_id = ? AND target_name = ? AND status IN ('firing', 'acknowledged')
 		`, now, rule.ID, hostID, target)
+		if res != nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				e.mu.Lock()
+				cb := e.onAlert
+				e.mu.Unlock()
+				if cb != nil {
+					go cb(context.Background(), Event{
+						RuleID:     rule.ID,
+						RuleName:   rule.Name,
+						HostID:     hostID,
+						TargetName: target,
+						Severity:   "info",
+						Status:     "resolved",
+						Message:    fmt.Sprintf("Resolved: %s (%s)", rule.Name, target),
+						ValueStr:   valueStr,
+						FiredAt:    now,
+					})
+				}
+			}
+		}
 		return
 	}
 
@@ -289,19 +317,28 @@ func (e *Evaluator) processSignal(ctx context.Context, rule Rule, hostID, target
 		INSERT INTO alert_events (id, rule_id, host_id, target_name, severity, status, message, value_str, fired_at)
 		VALUES (?, ?, ?, ?, ?, 'firing', ?, ?, ?)
 	`, evID, rule.ID, hostID, target, rule.Severity, message, valueStr, now)
+	ev := Event{
+		ID:         evID,
+		RuleID:     rule.ID,
+		RuleName:   rule.Name,
+		HostID:     hostID,
+		TargetName: target,
+		Severity:   rule.Severity,
+		Status:     "firing",
+		Message:    message,
+		ValueStr:   valueStr,
+		FiredAt:    now,
+	}
 	if err == nil && rule.WebhookURL != "" {
-		go e.sendWebhook(rule.WebhookURL, Event{
-			ID:         evID,
-			RuleID:     rule.ID,
-			RuleName:   rule.Name,
-			HostID:     hostID,
-			TargetName: target,
-			Severity:   rule.Severity,
-			Status:     "firing",
-			Message:    message,
-			ValueStr:   valueStr,
-			FiredAt:    now,
-		})
+		go e.sendWebhook(rule.WebhookURL, ev)
+	}
+	if err == nil {
+		e.mu.Lock()
+		cb := e.onAlert
+		e.mu.Unlock()
+		if cb != nil {
+			go cb(context.Background(), ev)
+		}
 	}
 }
 

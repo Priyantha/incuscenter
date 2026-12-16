@@ -19,6 +19,7 @@ import (
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/db"
 	"incuscenter/internal/migrate"
+	"incuscenter/internal/notifications"
 	"incuscenter/internal/sysbackup"
 	"incuscenter/web"
 )
@@ -110,6 +111,30 @@ func main() {
 	go sysBackupMgr.Start(ctx)
 
 	apiSrv := api.NewServer(sqlDB, vault, authSvc, col, alertEval, replSched, sysBackupMgr, cfg.StaticDevOrigin, web.DistFS())
+	notifEng := apiSrv.NotifEngine()
+	go notifEng.Start(ctx)
+	alertEval.SetOnAlert(func(cbCtx context.Context, ev alerts.Event) {
+		cat := "alerts"
+		if ev.RuleID == "rule-host-down" {
+			cat = "host_health"
+		}
+		title := ev.RuleName
+		if title == "" {
+			title = "Alert " + ev.Status
+		}
+		if ev.Status == "resolved" {
+			title = "Resolved: " + title
+		}
+		_ = notifEng.Notify(cbCtx, notifications.EventInput{
+			Category:     cat,
+			Severity:     ev.Severity,
+			Title:        title,
+			Message:      ev.Message,
+			HostID:       ev.HostID,
+			ResourceType: "alert",
+			ResourceName: ev.TargetName,
+		})
+	})
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           apiSrv.Handler(),

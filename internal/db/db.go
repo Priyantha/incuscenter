@@ -593,6 +593,63 @@ CREATE TABLE IF NOT EXISTS totp_challenges (
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_totp_challenges_expires ON totp_challenges(expires_at);
+
+CREATE TABLE IF NOT EXISTS notification_channels (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	channel_type TEXT NOT NULL CHECK(channel_type IN (
+		'smtp', 'webhook', 'discord', 'slack', 'teams',
+		'telegram', 'matrix', 'rocketchat', 'gotify', 'ntfy', 'pushover'
+	)),
+	config_enc TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	rate_limit_per_min INTEGER NOT NULL DEFAULT 20,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS notification_subscriptions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	category TEXT NOT NULL,
+	min_severity TEXT NOT NULL DEFAULT 'info',
+	channel_ids_json TEXT NOT NULL DEFAULT '[]',
+	quiet_hours_start TEXT NOT NULL DEFAULT '',
+	quiet_hours_end TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(user_id, category)
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+	id TEXT PRIMARY KEY,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	category TEXT NOT NULL,
+	severity TEXT NOT NULL DEFAULT 'info',
+	title TEXT NOT NULL,
+	message TEXT NOT NULL,
+	host_id TEXT NOT NULL DEFAULT '',
+	resource_type TEXT NOT NULL DEFAULT '',
+	resource_name TEXT NOT NULL DEFAULT '',
+	is_read INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications(user_id, is_read);
+
+CREATE TABLE IF NOT EXISTS notification_outbox (
+	id TEXT PRIMARY KEY,
+	channel_id TEXT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+	notification_id TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'sent', 'failed')),
+	attempts INTEGER NOT NULL DEFAULT 0,
+	next_retry_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	sent_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_notification_outbox_pending ON notification_outbox(status, next_retry_at);
 `
 
 func migrate(conn *sql.DB) error {

@@ -88,6 +88,11 @@ export function App() {
   const [expandedHosts, setExpandedHosts] = useState<Record<string, boolean>>({});
   const [cmdOpen, setCmdOpen] = useState(false);
   const [totpOpen, setTotpOpen] = useState(false);
+  const [unreadNotifs, setUnreadNotifs] = useState(0);
+  const [bellOpen, setBellOpen] = useState(false);
+  const [recentNotifs, setRecentNotifs] = useState<
+    Array<{ id: string; severity: string; title: string; message: string; is_read: boolean; created_at: string }>
+  >([]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -114,11 +119,18 @@ export function App() {
 
   const loadData = async () => {
     try {
-      const [inv, tRes, aRes] = await Promise.all([api.inventory(), api.tasks(40), api.alertEvents()]);
+      const [inv, tRes, aRes, nRes] = await Promise.all([
+        api.inventory(),
+        api.tasks(40),
+        api.alertEvents(),
+        api.notificationInbox({ limit: 6 }).catch(() => ({ notifications: [], unread_count: 0 })),
+      ]);
       setSnapshots(inv.hosts || []);
       setGeneratedAt(inv.generated_at);
       setTasks(tRes.tasks || []);
       setAlertEvents(aRes.events || []);
+      setUnreadNotifs(nRes.unread_count || 0);
+      setRecentNotifs(nRes.notifications || []);
       setExpandedHosts((prev) => {
         const next = { ...prev };
         for (const s of inv.hosts || []) {
@@ -298,6 +310,61 @@ export function App() {
           <span className="hidden md:inline text-slate-400">
             Inventory: {formatRelativeTime(generatedAt)}
           </span>
+          <div className="relative">
+            <button
+              onClick={() => setBellOpen((b) => !b)}
+              title="Notifications Inbox"
+              className="relative p-1.5 rounded hover:bg-[#173347] text-slate-300 hover:text-white cursor-pointer"
+            >
+              <Bell className="w-3.5 h-3.5" />
+              {unreadNotifs > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 px-1 min-w-[14px] h-[14px] text-[9px] font-bold bg-amber-500 text-slate-950 rounded-full flex items-center justify-center">
+                  {unreadNotifs > 99 ? '99+' : unreadNotifs}
+                </span>
+              )}
+            </button>
+            {bellOpen && (
+              <div className="absolute right-0 mt-2 w-80 bg-white border border-slate-200 rounded-lg shadow-2xl z-50 overflow-hidden text-slate-800">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <span className="font-bold text-xs">Notifications ({unreadNotifs} unread)</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.markAllNotificationsRead();
+                      setUnreadNotifs(0);
+                      setRecentNotifs((prev) => prev.map((x) => ({ ...x, is_read: true })));
+                    }}
+                    className="text-[11px] text-teal-700 hover:underline cursor-pointer"
+                  >
+                    Mark all read
+                  </button>
+                </div>
+                <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                  {recentNotifs.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-slate-400">No notifications yet.</div>
+                  ) : (
+                    recentNotifs.map((n) => (
+                      <div key={n.id} className={`px-3 py-2 text-xs ${!n.is_read ? 'bg-teal-50/40' : ''}`}>
+                        <div className="font-semibold text-slate-900 truncate">{n.title}</div>
+                        <div className="text-[11px] text-slate-600 line-clamp-2">{n.message}</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">{formatRelativeTime(n.created_at)}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBellOpen(false);
+                    setRoute({ kind: 'alerts' });
+                  }}
+                  className="w-full py-2 text-center text-xs font-semibold text-teal-700 bg-slate-50 hover:bg-slate-100 border-t border-slate-200 cursor-pointer"
+                >
+                  Open Full Inbox & Delivery Channels →
+                </button>
+              </div>
+            )}
+          </div>
           <button
             onClick={() => setDarkMode((d) => !d)}
             title={darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
@@ -785,7 +852,9 @@ export function App() {
 
           {route.kind === 'integrations' && <IntegrationsView snapshots={snapshots} userRole={user.role} />}
 
-          {route.kind === 'alerts' && <AlertsView userRole={user.role} />}
+          {route.kind === 'alerts' && (
+            <AlertsView userRole={user.role} onUnreadChanged={(c) => setUnreadNotifs(c)} />
+          )}
 
           {route.kind === 'host' && activeHostSnap && (
             <HostDetail

@@ -2,12 +2,14 @@ import React, { useEffect, useState } from 'react';
 import { Bell, CheckCircle2, AlertTriangle, Plus, Trash2, RefreshCw } from 'lucide-react';
 import { api, formatRelativeTime } from '../api';
 import type { AlertEvent, AlertRule, Role } from '../types';
+import { NotificationsPanel } from './NotificationsPanel';
 
 interface AlertsViewProps {
   userRole: Role;
+  onUnreadChanged?: (count: number) => void;
 }
 
-export const AlertsView: React.FC<AlertsViewProps> = ({ userRole }) => {
+export const AlertsView: React.FC<AlertsViewProps> = ({ userRole, onUnreadChanged }) => {
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [events, setEvents] = useState<AlertEvent[]>([]);
   const [name, setName] = useState('');
@@ -244,6 +246,9 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ userRole }) => {
           </table>
         </div>
       </div>
+
+      {/* Phase 25: In-App Inbox, Subscriptions & 11-Channel Delivery Engine */}
+      <NotificationsPanel userRole={userRole} onUnreadChanged={onUnreadChanged} />
     </div>
   );
 };

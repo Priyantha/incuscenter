@@ -1818,6 +1818,107 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // Phase 25: 11-Channel Notification Engine & In-App Inbox
+  notificationInbox: (params?: { category?: string; severity?: string; unread_only?: boolean; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set('category', params.category);
+    if (params?.severity) qs.set('severity', params.severity);
+    if (params?.unread_only) qs.set('unread_only', 'true');
+    if (params?.limit) qs.set('limit', String(params.limit));
+    return request<{
+      notifications: Array<{
+        id: string;
+        user_id: number;
+        category: string;
+        severity: string;
+        title: string;
+        message: string;
+        host_id?: string;
+        resource_type?: string;
+        resource_name?: string;
+        is_read: boolean;
+        created_at: string;
+      }>;
+      unread_count: number;
+      categories: string[];
+    }>(`/api/v1/notifications/inbox?${qs.toString()}`);
+  },
+  markNotificationRead: (id: string, is_read = true) =>
+    request<{ id: string; is_read: boolean }>(`/api/v1/notifications/inbox/${encodeURIComponent(id)}/read`, {
+      method: 'POST',
+      body: JSON.stringify({ is_read }),
+    }),
+  markAllNotificationsRead: () =>
+    request<{ status: string }>('/api/v1/notifications/inbox/read-all', { method: 'POST' }),
+  notificationSubscriptions: () =>
+    request<{
+      subscriptions: Array<{
+        id: number;
+        user_id: number;
+        category: string;
+        min_severity: string;
+        channel_ids: string[];
+        quiet_hours_start: string;
+        quiet_hours_end: string;
+        enabled: boolean;
+      }>;
+      categories: string[];
+    }>('/api/v1/notifications/subscriptions'),
+  saveNotificationSubscription: (payload: {
+    category: string;
+    min_severity: string;
+    channel_ids: string[];
+    quiet_hours_start: string;
+    quiet_hours_end: string;
+    enabled: boolean;
+  }) =>
+    request<{ status: string }>('/api/v1/notifications/subscriptions', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  notificationChannels: () =>
+    request<{
+      channels: Array<{
+        id: string;
+        name: string;
+        channel_type: string;
+        config?: Record<string, string>;
+        enabled: boolean;
+        rate_limit_per_min: number;
+        created_at: string;
+        updated_at: string;
+      }>;
+    }>('/api/v1/notifications/channels'),
+  saveNotificationChannel: (payload: {
+    id?: string;
+    name: string;
+    channel_type: string;
+    config: Record<string, string>;
+    enabled: boolean;
+    rate_limit_per_min: number;
+  }) =>
+    request<{ channel: { id: string; name: string; channel_type: string } }>('/api/v1/notifications/channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteNotificationChannel: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/notifications/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testNotificationChannel: (id: string) =>
+    request<{ status: string }>(`/api/v1/notifications/channels/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  notificationOutbox: () =>
+    request<{
+      outbox: Array<{
+        id: string;
+        channel_id: string;
+        notification_id: string;
+        status: string;
+        attempts: number;
+        last_error?: string;
+        created_at: string;
+        sent_at?: string;
+      }>;
+    }>('/api/v1/notifications/outbox'),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {
