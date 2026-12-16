@@ -36,6 +36,9 @@ func (c *HTTPConnector) ListInstanceDirectory(ctx context.Context, project, name
 		return nil, false, fmt.Errorf("incus list dir HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	ftype := strings.ToLower(resp.Header.Get("X-Incus-type"))
+	if ftype == "" {
+		ftype = strings.ToLower(resp.Header.Get("X-LXD-type"))
+	}
 	if ftype != "directory" {
 		return nil, false, nil
 	}
@@ -155,11 +158,22 @@ func (c *HTTPConnector) ImportInstanceBackupStream(ctx context.Context, project,
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	isLXD := strings.Contains(strings.ToLower(c.host.SocketPath), "lxd")
 	if strings.TrimSpace(targetName) != "" {
-		req.Header.Set("X-Incus-name", strings.TrimSpace(targetName))
+		if isLXD {
+			req.Header.Set("X-LXD-name", strings.TrimSpace(targetName))
+		} else {
+			req.Header.Set("X-Incus-name", strings.TrimSpace(targetName))
+			req.Header.Set("X-LXD-name", strings.TrimSpace(targetName))
+		}
 	}
 	if strings.TrimSpace(targetPool) != "" {
-		req.Header.Set("X-Incus-pool", strings.TrimSpace(targetPool))
+		if isLXD {
+			req.Header.Set("X-LXD-pool", strings.TrimSpace(targetPool))
+		} else {
+			req.Header.Set("X-Incus-pool", strings.TrimSpace(targetPool))
+			req.Header.Set("X-LXD-pool", strings.TrimSpace(targetPool))
+		}
 	}
 	longClient := &http.Client{Transport: c.client.Transport, Timeout: 0}
 	resp, err := longClient.Do(req)

@@ -442,7 +442,25 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">Remote Unix Socket</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-semibold text-slate-600">Remote Unix Socket</label>
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setSocketPath('/var/lib/incus/unix.socket')}
+                          className="px-1.5 py-0.5 text-[10px] rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-teal-800 cursor-pointer"
+                        >
+                          Incus
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSocketPath('/var/snap/lxd/common/lxd/unix.socket')}
+                          className="px-1.5 py-0.5 text-[10px] rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-amber-800 cursor-pointer"
+                        >
+                          LXD (Snap)
+                        </button>
+                      </div>
+                    </div>
                     <input
                       value={socketPath}
                       onChange={(e) => setSocketPath(e.target.value)}

@@ -157,7 +157,11 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                 {host.status}
               </span>
               <span className="px-2 py-0.5 text-xs font-mono bg-slate-100 text-slate-700 rounded border border-slate-200">
-                Incus {host.incus_version || 'Unknown'}
+                {(snapshot.server_info?.environment as { server?: string } | undefined)?.server === 'lxd' ||
+                (host.socket_path || '').toLowerCase().includes('lxd')
+                  ? 'LXD'
+                  : 'Incus'}{' '}
+                {host.incus_version || 'Unknown'}
               </span>
               <span className="px-2 py-0.5 text-xs font-mono bg-slate-100 text-slate-600 rounded">
                 {host.transport_type}

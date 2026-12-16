@@ -74,6 +74,7 @@ type ServerInfo struct {
 		KernelVersion string   `json:"kernel_version"`
 		OSName          string   `json:"os_name"`
 		OSVersion       string   `json:"os_version"`
+		Server          string   `json:"server"` // "incus" or "lxd"
 		ServerClustered bool     `json:"server_clustered"`
 		ServerName      string   `json:"server_name"`
 		ServerVersion   string   `json:"server_version"`

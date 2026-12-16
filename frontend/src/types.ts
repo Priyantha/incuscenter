@@ -410,7 +410,7 @@ export interface MigrationPreflightCheck {
 
 export interface MigrationPreflightResult {
   ready: boolean;
-  transport_path: 'cluster_native' | 'incuscenter_relay';
+  transport_path: 'cluster_native' | 'incuscenter_relay' | 'lxd_incus_archive_relay';
   storage_method: string;
   checks: MigrationPreflightCheck[];
 }

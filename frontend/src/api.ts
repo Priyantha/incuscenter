@@ -1655,6 +1655,60 @@ export const api = {
     }
     return res.json() as Promise<{ status: string; name: string; pool: string }>;
   },
+
+  // Phase 22: Direct VMware ESXi / vCenter → Incus VM Migrator
+  listVMwareSources: () =>
+    request<{
+      sources: Array<{
+        id: string;
+        name: string;
+        url: string;
+        username: string;
+        insecure_tls: boolean;
+        created_at: string;
+      }>;
+    }>('/api/v1/vmware/sources'),
+  createVMwareSource: (payload: {
+    name: string;
+    url: string;
+    username: string;
+    password: string;
+    insecure_tls: boolean;
+  }) => request<{ id: string }>('/api/v1/vmware/sources', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteVMwareSource: (id: string) =>
+    request<{ status: string }>(`/api/v1/vmware/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listVMwareVMs: (id: string) =>
+    request<{
+      vms: Array<{
+        moref: string;
+        name: string;
+        power_state: string;
+        guest_os: string;
+        num_cpu: number;
+        memory_mb: number;
+        firmware: string;
+        total_disk_gib: number;
+        annotation: string;
+      }>;
+    }>(`/api/v1/vmware/sources/${encodeURIComponent(id)}/vms`),
+  migrateVMwareVM: (
+    sourceId: string,
+    payload: {
+      vm_moref: string;
+      target_host_id: string;
+      target_project?: string;
+      target_name: string;
+      target_pool: string;
+      target_network?: string;
+      disk_bus?: 'nvme' | 'virtio-scsi' | 'virtio-blk';
+      secure_boot?: boolean;
+      start_now?: boolean;
+    }
+  ) =>
+    request<{ task: TaskRecord }>(`/api/v1/vmware/sources/${encodeURIComponent(sourceId)}/migrate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

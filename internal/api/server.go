@@ -377,6 +377,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/backup/export-custom", s.authSvc.RequireRole(auth.RoleOperator, s.handleExportInstanceBackupWithOptions))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/import-backup", s.authSvc.RequireRole(auth.RoleOperator, s.handleImportInstanceBackupArchive))
 
+	// Phase 22: Direct VMware ESXi / vCenter → Incus VM Migrator (govmomi)
+	mux.HandleFunc("GET /api/v1/vmware/sources", s.authSvc.RequireRole(auth.RoleViewer, s.handleListVMwareSources))
+	mux.HandleFunc("POST /api/v1/vmware/sources", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateVMwareSource))
+	mux.HandleFunc("DELETE /api/v1/vmware/sources/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteVMwareSource))
+	mux.HandleFunc("GET /api/v1/vmware/sources/{id}/vms", s.authSvc.RequireRole(auth.RoleViewer, s.handleListVMwareVMs))
+	mux.HandleFunc("POST /api/v1/vmware/sources/{id}/migrate", s.authSvc.RequireRole(auth.RoleOperator, s.handleMigrateVMwareVM))
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})

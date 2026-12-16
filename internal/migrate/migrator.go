@@ -161,7 +161,11 @@ func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, 
 		})
 	}
 
-	// 1. Transport path detection (Native Incus Cluster vs IncusCenter SSH/mTLS Relay)
+	// 1. Transport path detection (Native Cluster vs Cross-Engine LXD↔Incus Archive Relay vs WebSocket Relay)
+	srcEngine := detectDaemonEngine(srcSnap)
+	dstEngine := detectDaemonEngine(dstSnap)
+	crossEngine := srcEngine != dstEngine && req.SourceHostID != req.TargetHostID
+
 	if isIntraCluster(req, srcSnap) {
 		res.TransportPath = "cluster_native"
 		if req.TargetMember == srcInst.Location {
@@ -195,6 +199,14 @@ func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, 
 			}
 		} else if dstSnap.Host.Status != "online" {
 			add("VM01", "error", "Target Host Offline", fmt.Sprintf("Target host %s is currently %s.", dstSnap.Host.Name, dstSnap.Host.Status))
+		} else if crossEngine {
+			res.TransportPath = "lxd_incus_archive_relay"
+			if dstEngine == "lxd" && srcInst.WorkloadKind == incus.WorkloadOCI {
+				add("VM01", "error", "OCI Not Supported on LXD", "Incus OCI application containers cannot be migrated to Canonical LXD (LXD lacks native Incus OCI support).")
+			} else {
+				add("VM01", "ok", fmt.Sprintf("Cross-Engine Archive Relay (%s → %s)", strings.ToUpper(srcEngine), strings.ToUpper(dstEngine)),
+					fmt.Sprintf("IncusCenter will stream a portable backup archive directly from %s (%s) to %s (%s) without manual export/import.", srcSnap.Host.Name, srcEngine, dstSnap.Host.Name, dstEngine))
+			}
 		} else {
 			add("VM01", "ok", "IncusCenter SSH/mTLS Relay", fmt.Sprintf("Zero exposed ports: IncusCenter will relay migration WebSockets between %s and %s over existing %s/%s connectors.", srcSnap.Host.Name, dstSnap.Host.Name, srcSnap.Host.TransportType, dstSnap.Host.TransportType))
 		}
@@ -400,8 +412,113 @@ func (e *Engine) Execute(ctx context.Context, req Request, progress ProgressFunc
 		return e.executeIntraCluster(ctx, srcConn, srcInst, req, wasRunning, progress)
 	}
 
-	// Path B: Cross-host migration via IncusCenter WebSocket relay (SSH Unix-socket or mTLS)
+	// Path B: Cross-engine LXD ↔ Incus streaming backup archive relay
+	if pre.TransportPath == "lxd_incus_archive_relay" {
+		return e.executeArchiveRelay(ctx, srcConn, dstConn, srcHost, dstHost, srcInst, req, wasRunning, progress)
+	}
+
+	// Path C: Cross-host migration via IncusCenter WebSocket relay (SSH Unix-socket or mTLS)
 	return e.executeRelay(ctx, srcConn, dstConn, srcHost, dstHost, srcInst, req, wasRunning, progress)
+}
+
+func detectDaemonEngine(snap *collector.HostSnapshot) string {
+	if snap != nil && snap.ServerInfo != nil && snap.ServerInfo.Environment.Server != "" {
+		return strings.ToLower(snap.ServerInfo.Environment.Server)
+	}
+	if snap != nil && strings.Contains(strings.ToLower(snap.Host.SocketPath), "lxd") {
+		return "lxd"
+	}
+	return "incus"
+}
+
+func (e *Engine) executeArchiveRelay(
+	ctx context.Context,
+	srcConn, dstConn incus.Connector,
+	srcHost, dstHost *incus.HostRecord,
+	srcInst *incus.Instance,
+	req Request,
+	wasRunning bool,
+	progress ProgressFunc,
+) (*Result, error) {
+	dstHC, ok := dstConn.(*incus.HTTPConnector)
+	if !ok {
+		return nil, fmt.Errorf("target host %s does not support streaming backup import", dstHost.Name)
+	}
+	var stopStart time.Time
+	if wasRunning {
+		progress(10, fmt.Sprintf("Stopping %s on %s for clean cross-engine export", req.InstanceName, srcHost.Name))
+		stopStart = time.Now()
+		if op, err := srcConn.UpdateInstanceState(ctx, req.SourceProject, req.InstanceName, "stop", false, 30); err != nil {
+			return nil, fmt.Errorf("stop source instance: %w", err)
+		} else if op != nil && op.ID != "" {
+			_, _ = srcConn.WaitOperation(ctx, op.ID)
+		}
+	}
+
+	backupName := fmt.Sprintf("ic-mig-%d", time.Now().Unix())
+	progress(25, fmt.Sprintf("Creating portable backup archive on %s", srcHost.Name))
+	bOp, err := srcConn.CreateInstanceBackup(ctx, req.SourceProject, req.InstanceName, backupName, req.InstanceOnly, false)
+	if err != nil {
+		return nil, fmt.Errorf("create source backup: %w", err)
+	}
+	if bOp != nil && bOp.ID != "" {
+		if _, wErr := srcConn.WaitOperation(ctx, bOp.ID); wErr != nil {
+			return nil, fmt.Errorf("wait source backup: %w", wErr)
+		}
+	}
+	defer func() {
+		cCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = srcConn.DeleteInstanceBackup(cCtx, req.SourceProject, req.InstanceName, backupName)
+	}()
+
+	progress(50, fmt.Sprintf("Streaming archive from %s → %s", srcHost.Name, dstHost.Name))
+	rc, err := srcConn.DownloadInstanceBackup(ctx, req.SourceProject, req.InstanceName, backupName)
+	if err != nil {
+		return nil, fmt.Errorf("download source backup stream: %w", err)
+	}
+	defer rc.Close()
+
+	impOp, err := dstHC.ImportInstanceBackupStream(ctx, req.TargetProject, req.TargetName, req.TargetPool, rc)
+	if err != nil {
+		return nil, fmt.Errorf("import backup stream on %s: %w", dstHost.Name, err)
+	}
+	if impOp != nil && impOp.ID != "" {
+		progress(75, fmt.Sprintf("Unpacking %s on %s", req.TargetName, dstHost.Name))
+		if _, wErr := dstConn.WaitOperation(ctx, impOp.ID); wErr != nil {
+			return nil, fmt.Errorf("wait target import: %w", wErr)
+		}
+	}
+
+	var downtimeMs int64
+	if wasRunning && req.StartTarget {
+		progress(88, fmt.Sprintf("Starting %s on %s", req.TargetName, dstHost.Name))
+		if sop, err := dstConn.UpdateInstanceState(ctx, req.TargetProject, req.TargetName, "start", false, 30); err == nil && sop != nil && sop.ID != "" {
+			_, _ = dstConn.WaitOperation(ctx, sop.ID)
+		}
+		downtimeMs = time.Since(stopStart).Milliseconds()
+	}
+
+	if req.DeleteSource {
+		progress(93, fmt.Sprintf("Removing source %s from %s", req.InstanceName, srcHost.Name))
+		if dop, err := srcConn.DeleteInstance(ctx, req.SourceProject, req.InstanceName); err == nil && dop != nil && dop.ID != "" {
+			_, _ = srcConn.WaitOperation(ctx, dop.ID)
+		}
+	}
+
+	progress(98, "Refreshing source and target host inventories")
+	e.collector.PollHost(ctx, req.SourceHostID)
+	e.collector.PollHost(ctx, req.TargetHostID)
+	progress(100, fmt.Sprintf("Cross-engine migration complete: %s → %s/%s", req.InstanceName, dstHost.Name, req.TargetName))
+
+	return &Result{
+		TransportPath: "lxd_incus_archive_relay",
+		Mode:          req.Mode,
+		DowntimeMs:    downtimeMs,
+		TargetHostID:  req.TargetHostID,
+		TargetName:    req.TargetName,
+		SourceDeleted: req.DeleteSource,
+	}, nil
 }
 
 func (e *Engine) executeIntraCluster(

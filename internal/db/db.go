@@ -563,6 +563,16 @@ CREATE TABLE IF NOT EXISTS log_forwarders (
 	last_status TEXT NOT NULL DEFAULT 'never',
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS vmware_sources (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	url TEXT NOT NULL,
+	username TEXT NOT NULL,
+	password_enc TEXT NOT NULL DEFAULT '',
+	insecure_tls INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {
