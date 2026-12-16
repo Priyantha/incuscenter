@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Server, Shield, Play, Square, RotateCw, AlertTriangle, RefreshCw, Terminal, Wrench } from 'lucide-react';
+import { Server, Shield, Play, Square, RotateCw, AlertTriangle, RefreshCw, Terminal, Wrench, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
 
 interface HostOSPanelProps {
@@ -30,6 +30,13 @@ export const HostOSPanel: React.FC<HostOSPanelProps> = ({ hostId, hostName, isAd
   // Firewall
   const [fwBackend, setFwBackend] = useState('');
   const [fwRaw, setFwRaw] = useState('');
+  const [fwRules, setFwRules] = useState<Array<{ id: string; label: string; delete_token: string }>>([]);
+  const [newFwName, setNewFwName] = useState('');
+  const [newFwAction, setNewFwAction] = useState<'allow' | 'deny'>('allow');
+  const [newFwDir, setNewFwDir] = useState<'in' | 'out'>('in');
+  const [newFwProto, setNewFwProto] = useState<'tcp' | 'udp' | 'any'>('tcp');
+  const [newFwPort, setNewFwPort] = useState('');
+  const [newFwCIDR, setNewFwCIDR] = useState('');
 
   // Quorum
   const [quorum, setQuorum] = useState<{ ssh_supported: boolean; database_output?: string; runbook: string[] } | null>(null);
@@ -56,6 +63,7 @@ export const HostOSPanel: React.FC<HostOSPanelProps> = ({ hostId, hostName, isAd
         const res = await api.getHostFirewall(hostId);
         setFwBackend(res.backend || 'unknown');
         setFwRaw(res.raw || '');
+        setFwRules(res.rules || []);
       } else if (sub === 'quorum' && isAdmin) {
         const res = await api.clusterQuorumStatus(hostId);
         setQuorum(res);
@@ -325,21 +333,131 @@ export const HostOSPanel: React.FC<HostOSPanelProps> = ({ hostId, hostName, isAd
       )}
 
       {sub === 'firewall' && (
-        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-          <div className="flex items-center justify-between">
+        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h4 className="font-bold text-slate-900">
-                Host Firewall Status{' '}
-                <span className="ml-1.5 px-2 py-0.5 rounded bg-slate-100 font-mono text-[11px] uppercase">{fwBackend}</span>
+                Interactive Host Firewall Manager{' '}
+                <span className="ml-1.5 px-2 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200 font-mono text-[11px] uppercase">
+                  {fwBackend || 'detecting'}
+                </span>
               </h4>
               <p className="text-slate-500">
-                To enforce centralized rules across all managed hosts at once, use Operations → Governance &amp; Automation → Host OS &amp; Firewall Policies.
+                Supports <code className="font-mono">ufw</code>, <code className="font-mono">firewalld</code>, and <code className="font-mono">nftables</code> (Debian 12/13 default). Add or remove rules directly on {hostName}.
               </p>
             </div>
           </div>
-          <pre className="bg-slate-900 text-teal-200 rounded p-3 font-mono text-[11px] overflow-auto max-h-96 whitespace-pre-wrap">
-            {fwRaw || 'No firewall output returned.'}
-          </pre>
+
+          {isAdmin && fwBackend && fwBackend !== 'none' && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setMsg('');
+                setManualCmd('');
+                try {
+                  const res = await api.addHostFirewallRule(hostId, {
+                    backend: fwBackend,
+                    name: newFwName.trim(),
+                    direction: newFwDir,
+                    action: newFwAction,
+                    protocol: newFwProto,
+                    port: newFwPort.trim(),
+                    source_cidr: newFwCIDR.trim(),
+                  });
+                  if (res.manual_command) setManualCmd(res.manual_command);
+                  setNewFwName('');
+                  setNewFwPort('');
+                  setNewFwCIDR('');
+                  setMsg(`Firewall rule applied via ${fwBackend}.`);
+                  load();
+                } catch (err) {
+                  setMsg(err instanceof Error ? err.message : 'Failed to add firewall rule');
+                }
+              }}
+              className="grid grid-cols-1 md:grid-cols-7 gap-2 items-end bg-slate-50 border border-slate-200 rounded p-3"
+            >
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Action / Dir</label>
+                <div className="flex gap-1">
+                  <select value={newFwAction} onChange={(e) => setNewFwAction(e.target.value as 'allow' | 'deny')} className="w-1/2 px-1.5 py-1.5 border border-slate-300 rounded bg-white">
+                    <option value="allow">Allow</option>
+                    <option value="deny">Deny</option>
+                  </select>
+                  <select value={newFwDir} onChange={(e) => setNewFwDir(e.target.value as 'in' | 'out')} className="w-1/2 px-1.5 py-1.5 border border-slate-300 rounded bg-white">
+                    <option value="in">In</option>
+                    <option value="out">Out</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Protocol</label>
+                <select value={newFwProto} onChange={(e) => setNewFwProto(e.target.value as 'tcp' | 'udp' | 'any')} className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white">
+                  <option value="tcp">TCP</option>
+                  <option value="udp">UDP</option>
+                  <option value="any">Any</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Port / Range</label>
+                <input value={newFwPort} onChange={(e) => setNewFwPort(e.target.value)} placeholder="443 or 8000:8100" className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono bg-white" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Source CIDR</label>
+                <input value={newFwCIDR} onChange={(e) => setNewFwCIDR(e.target.value)} placeholder="Any or 10.0.0.0/8" className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono bg-white" />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block font-semibold text-slate-600 mb-1">Comment / Label</label>
+                <input value={newFwName} onChange={(e) => setNewFwName(e.target.value)} placeholder="Allow HTTPS" className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white" />
+              </div>
+              <button type="submit" className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] text-white font-semibold cursor-pointer">
+                <Plus className="w-3.5 h-3.5" /> Add Rule
+              </button>
+            </form>
+          )}
+
+          {fwRules.length > 0 && (
+            <div className="border border-slate-200 rounded overflow-hidden">
+              <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 font-bold text-slate-700">
+                Active Rules ({fwRules.length})
+              </div>
+              <div className="divide-y divide-slate-100 max-h-64 overflow-auto">
+                {fwRules.map((r) => (
+                  <div key={r.id} className="px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-slate-50">
+                    <span className="font-mono text-[11px] text-slate-800 break-all">{r.label}</span>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!window.confirm(`Delete firewall rule "${r.label}" on ${hostName}?`)) return;
+                          setMsg('');
+                          setManualCmd('');
+                          try {
+                            const res = await api.deleteHostFirewallRule(hostId, fwBackend, r.delete_token);
+                            if (res.manual_command) setManualCmd(res.manual_command);
+                            setMsg('Firewall rule deleted.');
+                            load();
+                          } catch (err) {
+                            setMsg(err instanceof Error ? err.message : 'Failed to delete rule');
+                          }
+                        }}
+                        className="text-red-600 hover:text-red-800 p-1 shrink-0 cursor-pointer"
+                        title="Delete rule"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <div className="text-[11px] font-semibold text-slate-500 mb-1">Raw Firewall Output ({fwBackend})</div>
+            <pre className="bg-slate-900 text-teal-200 rounded p-3 font-mono text-[11px] overflow-auto max-h-80 whitespace-pre-wrap">
+              {fwRaw || 'No firewall output returned.'}
+            </pre>
+          </div>
         </div>
       )}
 

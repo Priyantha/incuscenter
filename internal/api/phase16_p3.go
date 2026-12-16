@@ -425,9 +425,9 @@ func (s *Server) handleCapacityForecast(w http.ResponseWriter, r *http.Request) 
 			var xs, ys []float64
 			var t0 time.Time
 			for rows.Next() {
-				var ts time.Time
-				var used, total int64
-				if rows.Scan(&ts, &used, &total) == nil && total > 0 {
+				var tsUnix, used, total int64
+				if rows.Scan(&tsUnix, &used, &total) == nil && total > 0 {
+					ts := time.Unix(tsUnix, 0).UTC()
 					if t0.IsZero() {
 						t0 = ts
 					}

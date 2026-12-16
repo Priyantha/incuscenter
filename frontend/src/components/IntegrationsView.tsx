@@ -55,7 +55,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ snapshots, u
       <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <Plug className="w-5 h-5 text-teal-600" /> Enterprise Integration Modules (Phase 10)
+            <Plug className="w-5 h-5 text-teal-600" /> Enterprise Integration Modules
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             Optional, standards-compliant adapters for DMTF Redfish BMC sensors &amp; power, Kubernetes

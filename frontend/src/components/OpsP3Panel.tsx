@@ -884,7 +884,7 @@ export const OpsP3Panel: React.FC<OpsP3PanelProps> = ({ snapshots, userRole, onR
       )}
 
       {/* Governance Policies */}
-      {subTab === 'fleet_os' && <FleetOSPoliciesPanel userRole={userRole} />}
+      {subTab === 'fleet_os' && <FleetOSPoliciesPanel snapshots={snapshots} userRole={userRole} />}
       {subTab === 'ha_drs' && <OpsP4Panel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
 
       {subTab === 'policies' && (

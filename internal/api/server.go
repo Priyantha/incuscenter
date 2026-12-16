@@ -308,6 +308,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/hosts/{id}/os-services", s.authSvc.RequireRole(auth.RoleViewer, s.handleListHostServices))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/os-services/{unit}/action", s.authSvc.RequireRole(auth.RoleAdmin, s.handleHostServiceAction))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/os-firewall", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetHostFirewall))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/os-firewall/rules", s.authSvc.RequireRole(auth.RoleAdmin, s.handleAddHostFirewallRule))
+	mux.HandleFunc("DELETE /api/v1/hosts/{id}/os-firewall/rules", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteHostFirewallRule))
 	mux.HandleFunc("GET /api/v1/fleet/service-policies", s.authSvc.RequireRole(auth.RoleViewer, s.handleListFleetServicePolicies))
 	mux.HandleFunc("POST /api/v1/fleet/service-policies", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateFleetServicePolicy))
 	mux.HandleFunc("DELETE /api/v1/fleet/service-policies/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteFleetServicePolicy))

@@ -269,15 +269,21 @@ func (s *Server) handleGetHostFirewall(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	script := `
-if command -v ufw >/dev/null 2>&1; then
+if command -v ufw >/dev/null 2>&1 && (sudo -n ufw status 2>/dev/null | grep -qi "Status: active"); then
   echo "BACKEND=ufw"
-  sudo -n ufw status numbered 2>&1 || ufw status 2>&1 || true
+  sudo -n ufw status numbered 2>&1 || true
+elif command -v firewall-cmd >/dev/null 2>&1 && (sudo -n firewall-cmd --state 2>/dev/null | grep -qi "running"); then
+  echo "BACKEND=firewalld"
+  sudo -n firewall-cmd --list-all 2>&1 || true
 elif command -v nft >/dev/null 2>&1; then
   echo "BACKEND=nftables"
-  sudo -n nft list ruleset 2>&1 | head -n 120 || true
+  sudo -n nft -a list ruleset 2>&1 | head -n 160 || true
+elif command -v ufw >/dev/null 2>&1; then
+  echo "BACKEND=ufw"
+  sudo -n ufw status numbered 2>&1 || ufw status 2>&1 || true
 else
   echo "BACKEND=none"
-  echo "Neither ufw nor nftables found in PATH."
+  echo "Neither ufw, firewalld, nor nftables found in PATH."
 fi
 `
 	out, stderr, err := exec.ExecHostSSH(ctx, script)
@@ -294,10 +300,280 @@ fi
 			bodyLines = append(bodyLines, line)
 		}
 	}
+	raw := strings.TrimSpace(strings.Join(bodyLines, "\n"))
+
+	type parsedRule struct {
+		ID          string `json:"id"`
+		Label       string `json:"label"`
+		DeleteToken string `json:"delete_token"`
+	}
+	parsed := []parsedRule{}
+	if backend == "ufw" {
+		reUFW := regexp.MustCompile(`^\[\s*(\d+)\]\s+(.+)$`)
+		for _, line := range bodyLines {
+			if m := reUFW.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+				parsed = append(parsed, parsedRule{
+					ID:          "ufw-" + m[1],
+					Label:       strings.TrimSpace(m[2]),
+					DeleteToken: m[1],
+				})
+			}
+		}
+	} else if backend == "nftables" {
+		var curFamily, curTable, curChain string
+		reTable := regexp.MustCompile(`^table\s+(\S+)\s+(\S+)\s*\{`)
+		reChain := regexp.MustCompile(`^\s*chain\s+(\S+)\s*\{`)
+		reHandle := regexp.MustCompile(`^(.+?)\s+#\s*handle\s+(\d+)\s*$`)
+		for _, line := range bodyLines {
+			if m := reTable.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+				curFamily, curTable = m[1], m[2]
+				continue
+			}
+			if m := reChain.FindStringSubmatch(line); m != nil {
+				curChain = m[1]
+				continue
+			}
+			if curFamily != "" && curTable != "" && curChain != "" {
+				if m := reHandle.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+					expr := strings.TrimSpace(m[1])
+					if strings.HasPrefix(expr, "type ") || strings.HasPrefix(expr, "policy ") {
+						continue
+					}
+					parsed = append(parsed, parsedRule{
+						ID:          fmt.Sprintf("nft-%s-%s-%s-%s", curFamily, curTable, curChain, m[2]),
+						Label:       fmt.Sprintf("[%s %s/%s] %s", curFamily, curTable, curChain, expr),
+						DeleteToken: fmt.Sprintf("%s|%s|%s|%s", curFamily, curTable, curChain, m[2]),
+					})
+				}
+			}
+		}
+	} else if backend == "firewalld" {
+		for _, line := range bodyLines {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "rule ") {
+				parsed = append(parsed, parsedRule{
+					ID:          fmt.Sprintf("fwd-rich-%d", len(parsed)+1),
+					Label:       t,
+					DeleteToken: "rich:" + t,
+				})
+			} else if strings.HasPrefix(t, "ports:") {
+				for _, p := range strings.Fields(strings.TrimPrefix(t, "ports:")) {
+					parsed = append(parsed, parsedRule{
+						ID:          "fwd-port-" + p,
+						Label:       "allow port " + p,
+						DeleteToken: "port:" + p,
+					})
+				}
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"backend": backend,
-		"raw":     strings.TrimSpace(strings.Join(bodyLines, "\n")),
+		"raw":     raw,
+		"rules":   parsed,
 	})
+}
+
+func buildFirewalldCommand(rule fleetFirewallRule) string {
+	act := "accept"
+	if rule.Action == "deny" {
+		act = "drop"
+	}
+	if rule.SourceCIDR == "" && rule.Action == "allow" && rule.Port != "" && (rule.Protocol == "tcp" || rule.Protocol == "udp") {
+		p := strings.ReplaceAll(rule.Port, ":", "-")
+		return fmt.Sprintf("sudo -n firewall-cmd --permanent --add-port=%s/%s && sudo -n firewall-cmd --reload", p, rule.Protocol)
+	}
+	var parts []string
+	parts = append(parts, "rule family=\"ipv4\"")
+	if rule.SourceCIDR != "" {
+		parts = append(parts, fmt.Sprintf("source address=\"%s\"", rule.SourceCIDR))
+	}
+	if rule.Port != "" {
+		proto := rule.Protocol
+		if proto == "any" {
+			proto = "tcp"
+		}
+		p := strings.ReplaceAll(rule.Port, ":", "-")
+		parts = append(parts, fmt.Sprintf("port port=\"%s\" protocol=\"%s\"", p, proto))
+	}
+	parts = append(parts, act)
+	return fmt.Sprintf("sudo -n firewall-cmd --permanent --add-rich-rule='%s' && sudo -n firewall-cmd --reload", strings.Join(parts, " "))
+}
+
+func buildNFTCommand(rule fleetFirewallRule) string {
+	chain := "input"
+	hook := "input"
+	if rule.Direction == "out" {
+		chain = "output"
+		hook = "output"
+	}
+	verdict := "accept"
+	if rule.Action == "deny" {
+		verdict = "drop"
+	}
+	var expr []string
+	if rule.SourceCIDR != "" {
+		if strings.Contains(rule.SourceCIDR, ":") {
+			expr = append(expr, "ip6 saddr "+rule.SourceCIDR)
+		} else {
+			expr = append(expr, "ip saddr "+rule.SourceCIDR)
+		}
+	}
+	if rule.Port != "" {
+		proto := rule.Protocol
+		if proto == "any" {
+			proto = "tcp"
+		}
+		p := strings.ReplaceAll(rule.Port, ":", "-")
+		expr = append(expr, fmt.Sprintf("%s dport %s", proto, p))
+	} else if rule.Protocol == "tcp" || rule.Protocol == "udp" {
+		expr = append(expr, "meta l4proto "+rule.Protocol)
+	}
+	safeComment := regexp.MustCompile(`[^a-zA-Z0-9 _.-]`).ReplaceAllString(rule.Name, "")
+	commentPart := ""
+	if safeComment != "" {
+		commentPart = fmt.Sprintf(` comment "IC:%s"`, safeComment)
+	}
+	expr = append(expr, verdict)
+	setup := fmt.Sprintf("sudo -n nft add table inet incuscenter 2>/dev/null || true; sudo -n nft 'add chain inet incuscenter %s { type filter hook %s priority 0; policy accept; }' 2>/dev/null || true", chain, hook)
+	return fmt.Sprintf("%s; sudo -n nft add rule inet incuscenter %s %s%s", setup, chain, strings.Join(expr, " "), commentPart)
+}
+
+func (s *Server) handleAddHostFirewallRule(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	var req struct {
+		Backend    string `json:"backend"` // ufw, firewalld, nftables
+		Name       string `json:"name"`
+		Direction  string `json:"direction"`
+		Action     string `json:"action"`
+		Protocol   string `json:"protocol"`
+		Port       string `json:"port"`
+		SourceCIDR string `json:"source_cidr"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.Direction != "out" {
+		req.Direction = "in"
+	}
+	if req.Action != "deny" {
+		req.Action = "allow"
+	}
+	if req.Protocol != "udp" && req.Protocol != "any" {
+		req.Protocol = "tcp"
+	}
+	req.Port = strings.TrimSpace(req.Port)
+	req.SourceCIDR = strings.TrimSpace(req.SourceCIDR)
+	if req.Port != "" && !reSafePort.MatchString(req.Port) {
+		writeError(w, http.StatusBadRequest, "invalid port (use e.g. 22, 443, or 8000:8100)")
+		return
+	}
+	if req.SourceCIDR != "" && !reSafeCIDR.MatchString(req.SourceCIDR) {
+		writeError(w, http.StatusBadRequest, "invalid source_cidr")
+		return
+	}
+	rule := fleetFirewallRule{
+		Name:       strings.TrimSpace(req.Name),
+		Direction:  req.Direction,
+		Action:     req.Action,
+		Protocol:   req.Protocol,
+		Port:       req.Port,
+		SourceCIDR: req.SourceCIDR,
+	}
+	var cmd string
+	switch req.Backend {
+	case "firewalld":
+		cmd = buildFirewalldCommand(rule)
+	case "nftables":
+		cmd = buildNFTCommand(rule)
+	default:
+		cmd = buildUFWCommand(rule)
+	}
+	exec, err := s.getSSHExecutor(r.Context(), hostID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	out, stderr, runErr := exec.ExecHostSSH(ctx, cmd)
+	if runErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":          strings.TrimSpace(stderr + " " + runErr.Error()),
+			"manual_command": cmd,
+		})
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "host.firewall.add", "host", hostID, "success", map[string]any{"backend": req.Backend, "port": req.Port, "action": req.Action})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "added", "output": strings.TrimSpace(out)})
+}
+
+func (s *Server) handleDeleteHostFirewallRule(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	var req struct {
+		Backend     string `json:"backend"`
+		DeleteToken string `json:"delete_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	var cmd string
+	switch req.Backend {
+	case "ufw":
+		if !regexp.MustCompile(`^\d{1,4}$`).MatchString(req.DeleteToken) {
+			writeError(w, http.StatusBadRequest, "invalid ufw rule number")
+			return
+		}
+		cmd = fmt.Sprintf("sudo -n ufw --force delete %s", req.DeleteToken)
+	case "nftables":
+		parts := strings.Split(req.DeleteToken, "|")
+		if len(parts) != 4 || !regexp.MustCompile(`^[a-z0-9_-]+$`).MatchString(parts[0]) || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(parts[1]) || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(parts[2]) || !regexp.MustCompile(`^\d+$`).MatchString(parts[3]) {
+			writeError(w, http.StatusBadRequest, "invalid nftables handle token")
+			return
+		}
+		cmd = fmt.Sprintf("sudo -n nft delete rule %s %s %s handle %s", parts[0], parts[1], parts[2], parts[3])
+	case "firewalld":
+		if strings.HasPrefix(req.DeleteToken, "port:") {
+			p := strings.TrimPrefix(req.DeleteToken, "port:")
+			if !regexp.MustCompile(`^[0-9-]+/(tcp|udp)$`).MatchString(p) {
+				writeError(w, http.StatusBadRequest, "invalid firewalld port token")
+				return
+			}
+			cmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-port=%s && sudo -n firewall-cmd --reload", p)
+		} else if strings.HasPrefix(req.DeleteToken, "rich:") {
+			rr := strings.ReplaceAll(strings.TrimPrefix(req.DeleteToken, "rich:"), "'", "")
+			cmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-rich-rule='%s' && sudo -n firewall-cmd --reload", rr)
+		} else {
+			writeError(w, http.StatusBadRequest, "unsupported firewalld delete token")
+			return
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported firewall backend")
+		return
+	}
+
+	exec, err := s.getSSHExecutor(r.Context(), hostID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	out, stderr, runErr := exec.ExecHostSSH(ctx, cmd)
+	if runErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":          strings.TrimSpace(stderr + " " + runErr.Error()),
+			"manual_command": cmd,
+		})
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "host.firewall.delete", "host", hostID, "success", map[string]any{"backend": req.Backend, "token": req.DeleteToken})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "output": strings.TrimSpace(out)})
 }
 
 // --- HO07 Fleet-Wide Service Policies ---
@@ -593,12 +869,22 @@ func (s *Server) handleEnforceFleetFirewall(w http.ResponseWriter, r *http.Reque
 	}
 	rows.Close()
 
-	var cmds []string
+	var ufwCmds, fwdCmds, nftCmds []string
 	for _, rule := range rules {
-		cmds = append(cmds, buildUFWCommand(rule))
+		ufwCmds = append(ufwCmds, buildUFWCommand(rule))
+		fwdCmds = append(fwdCmds, buildFirewalldCommand(rule))
+		nftCmds = append(nftCmds, buildNFTCommand(rule))
 	}
 	if req.DryRun {
-		writeJSON(w, http.StatusOK, map[string]any{"dry_run": true, "commands": cmds})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"dry_run":  true,
+			"commands": ufwCmds,
+			"by_backend": map[string][]string{
+				"ufw":       ufwCmds,
+				"firewalld": fwdCmds,
+				"nftables":  nftCmds,
+			},
+		})
 		return
 	}
 
@@ -624,12 +910,24 @@ func (s *Server) handleEnforceFleetFirewall(w http.ResponseWriter, r *http.Reque
 		if eErr != nil {
 			continue
 		}
-		if len(cmds) == 0 {
+		if len(rules) == 0 {
 			outcomes = append(outcomes, hostOutcome{HostID: sn.Host.ID, HostName: sn.Host.Name, Applied: 0, Status: "no_rules"})
 			continue
 		}
-		script := "if ! command -v ufw >/dev/null 2>&1; then echo 'ufw not installed' >&2; exit 2; fi; " + strings.Join(cmds, " && ")
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		script := fmt.Sprintf(`
+if command -v ufw >/dev/null 2>&1 && (sudo -n ufw status 2>/dev/null | grep -qi "Status: active"); then
+  %s
+elif command -v firewall-cmd >/dev/null 2>&1 && (sudo -n firewall-cmd --state 2>/dev/null | grep -qi "running"); then
+  %s
+elif command -v nft >/dev/null 2>&1; then
+  %s
+elif command -v ufw >/dev/null 2>&1; then
+  %s
+else
+  echo 'No supported firewall (ufw, firewalld, nftables) found' >&2; exit 2
+fi
+`, strings.Join(ufwCmds, " && "), strings.Join(fwdCmds, " && "), strings.Join(nftCmds, " && "), strings.Join(ufwCmds, " && "))
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		_, stderr, runErr := exec.ExecHostSSH(ctx, script)
 		cancel()
 		if runErr != nil {
@@ -644,13 +942,13 @@ func (s *Server) handleEnforceFleetFirewall(w http.ResponseWriter, r *http.Reque
 			outcomes = append(outcomes, hostOutcome{
 				HostID:   sn.Host.ID,
 				HostName: sn.Host.Name,
-				Applied:  len(cmds),
+				Applied:  len(rules),
 				Status:   "enforced",
 			})
 		}
 	}
-	s.authSvc.RecordAudit(r.Context(), actor, "fleet.firewall.enforce", "fleet", "firewall", "success", map[string]any{"hosts": len(outcomes), "rules": len(cmds)})
-	writeJSON(w, http.StatusOK, map[string]any{"outcomes": outcomes, "commands": cmds})
+	s.authSvc.RecordAudit(r.Context(), actor, "fleet.firewall.enforce", "fleet", "firewall", "success", map[string]any{"hosts": len(outcomes), "rules": len(rules)})
+	writeJSON(w, http.StatusOK, map[string]any{"outcomes": outcomes, "commands": ufwCmds})
 }
 
 // --- HO09 & HO10: Redfish Boot Override, Firmware Inventory/Update & Power History ---

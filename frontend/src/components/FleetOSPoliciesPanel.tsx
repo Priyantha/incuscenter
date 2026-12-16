@@ -1,16 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { Shield, Wrench, Plus, Trash2, CheckCircle2, AlertTriangle, Play, Eye } from 'lucide-react';
 import { api } from '../api';
-import type { Role } from '../types';
+import type { HostSnapshot, Role } from '../types';
 
 interface FleetOSPoliciesPanelProps {
+  snapshots: HostSnapshot[];
   userRole: Role;
 }
 
-export const FleetOSPoliciesPanel: React.FC<FleetOSPoliciesPanelProps> = ({ userRole }) => {
+export const FleetOSPoliciesPanel: React.FC<FleetOSPoliciesPanelProps> = ({ snapshots, userRole }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
   const [msg, setMsg] = useState('');
+  const sshHosts = snapshots.filter((s) => s.host.transport_type === 'ssh_unix');
+  const [svcSelectedHosts, setSvcSelectedHosts] = useState<string[]>(() => sshHosts.map((s) => s.host.id));
+  const [fwSelectedHosts, setFwSelectedHosts] = useState<string[]>(() => sshHosts.map((s) => s.host.id));
 
   // Service policies
   const [svcPolicies, setSvcPolicies] = useState<Awaited<ReturnType<typeof api.listFleetServicePolicies>>['policies']>([]);
@@ -64,41 +68,65 @@ export const FleetOSPoliciesPanel: React.FC<FleetOSPoliciesPanelProps> = ({ user
           {canOperate && (
             <div className="flex items-center gap-2">
               <button
+                disabled={svcSelectedHosts.length === 0}
                 onClick={async () => {
-                  setMsg('Auditing services across all SSH hosts...');
+                  setMsg(`Auditing services across ${svcSelectedHosts.length} selected host(s)...`);
                   try {
-                    const res = await api.auditFleetServices(false);
+                    const res = await api.auditFleetServices(false, svcSelectedHosts);
                     setSvcAudit(res.results || []);
                     setMsg(`Audit finished (${(res.results || []).length} check(s)).`);
                   } catch (err) {
                     setMsg(err instanceof Error ? err.message : 'Audit failed');
                   }
                 }}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 font-semibold text-slate-700 cursor-pointer"
               >
-                <Eye className="w-3.5 h-3.5" /> Audit Fleet
+                <Eye className="w-3.5 h-3.5" /> Audit Selected ({svcSelectedHosts.length})
               </button>
               {isAdmin && (
                 <button
+                  disabled={svcSelectedHosts.length === 0}
                   onClick={async () => {
-                    if (!window.confirm('Enforce all service policies (start/stop non-compliant services) across all managed SSH hosts?')) return;
-                    setMsg('Enforcing service policies across fleet...');
+                    if (!window.confirm(`Enforce all service policies on ${svcSelectedHosts.length} selected host(s)?`)) return;
+                    setMsg('Enforcing service policies across selected hosts...');
                     try {
-                      const res = await api.auditFleetServices(true);
+                      const res = await api.auditFleetServices(true, svcSelectedHosts);
                       setSvcAudit(res.results || []);
                       setMsg(`Enforcement complete (${(res.results || []).length} check(s)).`);
                     } catch (err) {
                       setMsg(err instanceof Error ? err.message : 'Enforcement failed');
                     }
                   }}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] text-white font-semibold cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] disabled:opacity-40 text-white font-semibold cursor-pointer"
                 >
-                  <Play className="w-3.5 h-3.5" /> Enforce Fleet
+                  <Play className="w-3.5 h-3.5" /> Enforce Selected ({svcSelectedHosts.length})
                 </button>
               )}
             </div>
           )}
         </div>
+
+        {sshHosts.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200 rounded px-3 py-2">
+            <span className="font-semibold text-slate-600">Target Hosts:</span>
+            {sshHosts.map((s) => (
+              <label key={s.host.id} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white border border-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={svcSelectedHosts.includes(s.host.id)}
+                  onChange={(e) =>
+                    setSvcSelectedHosts((prev) =>
+                      e.target.checked ? [...prev, s.host.id] : prev.filter((id) => id !== s.host.id)
+                    )
+                  }
+                />
+                <span className="font-mono">{s.host.name}</span>
+              </label>
+            ))}
+            <button type="button" onClick={() => setSvcSelectedHosts(sshHosts.map((s) => s.host.id))} className="text-teal-700 hover:underline font-semibold cursor-pointer ml-1">All</button>
+            <button type="button" onClick={() => setSvcSelectedHosts([])} className="text-slate-500 hover:underline cursor-pointer">None</button>
+          </div>
+        )}
 
         {isAdmin && (
           <form
@@ -237,14 +265,14 @@ export const FleetOSPoliciesPanel: React.FC<FleetOSPoliciesPanelProps> = ({ user
               <Shield className="w-4 h-4 text-teal-600" /> Centralized Host Firewall Rules
             </h3>
             <p className="text-slate-500">
-              Author standard firewall rules once and push them across all managed SSH hosts (applied idempotently via <code className="font-mono">ufw</code>).
+              Author standard firewall rules once and push them across selected SSH hosts (auto-detects <code className="font-mono">ufw</code>, <code className="font-mono">firewalld</code>, or <code className="font-mono">nftables</code> per host).
             </p>
           </div>
           {isAdmin && (
             <div className="flex items-center gap-2">
               <button
                 onClick={async () => {
-                  const res = await api.enforceFleetFirewall(true);
+                  const res = await api.enforceFleetFirewall(true, fwSelectedHosts);
                   setFwPreview(res.commands || []);
                 }}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
@@ -252,11 +280,12 @@ export const FleetOSPoliciesPanel: React.FC<FleetOSPoliciesPanelProps> = ({ user
                 <Eye className="w-3.5 h-3.5" /> Preview Commands
               </button>
               <button
+                disabled={fwSelectedHosts.length === 0}
                 onClick={async () => {
-                  if (!window.confirm('Push all enabled centralized firewall rules to all managed SSH hosts?')) return;
-                  setMsg('Enforcing centralized firewall rules across fleet...');
+                  if (!window.confirm(`Push all enabled centralized firewall rules to ${fwSelectedHosts.length} selected host(s)?`)) return;
+                  setMsg('Enforcing centralized firewall rules across selected hosts...');
                   try {
-                    const res = await api.enforceFleetFirewall(false);
+                    const res = await api.enforceFleetFirewall(false, fwSelectedHosts);
                     setFwPreview(res.commands || []);
                     setFwOutcomes(res.outcomes || []);
                     setMsg('Firewall enforcement finished.');
@@ -264,13 +293,35 @@ export const FleetOSPoliciesPanel: React.FC<FleetOSPoliciesPanelProps> = ({ user
                     setMsg(err instanceof Error ? err.message : 'Firewall enforcement failed');
                   }
                 }}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] text-white font-semibold cursor-pointer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] disabled:opacity-40 text-white font-semibold cursor-pointer"
               >
-                <Play className="w-3.5 h-3.5" /> Enforce on All Hosts
+                <Play className="w-3.5 h-3.5" /> Enforce on Selected ({fwSelectedHosts.length})
               </button>
             </div>
           )}
         </div>
+
+        {sshHosts.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200 rounded px-3 py-2">
+            <span className="font-semibold text-slate-600">Target Hosts:</span>
+            {sshHosts.map((s) => (
+              <label key={s.host.id} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white border border-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={fwSelectedHosts.includes(s.host.id)}
+                  onChange={(e) =>
+                    setFwSelectedHosts((prev) =>
+                      e.target.checked ? [...prev, s.host.id] : prev.filter((id) => id !== s.host.id)
+                    )
+                  }
+                />
+                <span className="font-mono">{s.host.name}</span>
+              </label>
+            ))}
+            <button type="button" onClick={() => setFwSelectedHosts(sshHosts.map((s) => s.host.id))} className="text-teal-700 hover:underline font-semibold cursor-pointer ml-1">All</button>
+            <button type="button" onClick={() => setFwSelectedHosts([])} className="text-slate-500 hover:underline cursor-pointer">None</button>
+          </div>
+        )}
 
         {isAdmin && (
           <form

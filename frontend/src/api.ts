@@ -1196,7 +1196,32 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ action }) }
     ),
   getHostFirewall: (hostId: string) =>
-    request<{ backend: string; raw: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/os-firewall`),
+    request<{
+      backend: string;
+      raw: string;
+      rules: Array<{ id: string; label: string; delete_token: string }>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/os-firewall`),
+  addHostFirewallRule: (
+    hostId: string,
+    payload: {
+      backend: string;
+      name?: string;
+      direction: 'in' | 'out';
+      action: 'allow' | 'deny';
+      protocol: 'tcp' | 'udp' | 'any';
+      port?: string;
+      source_cidr?: string;
+    }
+  ) =>
+    request<{ status: string; output?: string; error?: string; manual_command?: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/os-firewall/rules`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  deleteHostFirewallRule: (hostId: string, backend: string, deleteToken: string) =>
+    request<{ status: string; output?: string; error?: string; manual_command?: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/os-firewall/rules`,
+      { method: 'DELETE', body: JSON.stringify({ backend, delete_token: deleteToken }) }
+    ),
 
   listFleetServicePolicies: () =>
     request<{
