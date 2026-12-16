@@ -79,6 +79,16 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
   const [cpuCores, setCpuCores] = useState('');
   const [cpuThreads, setCpuThreads] = useState('');
   const [rootDiskBus, setRootDiskBus] = useState('');
+  const [cpuPriority, setCpuPriority] = useState('');
+  const [cpuAllowance, setCpuAllowance] = useState('');
+  const [diskPriority, setDiskPriority] = useState('');
+  const [diskMaxLimit, setDiskMaxLimit] = useState('');
+  const [memEnforce, setMemEnforce] = useState('');
+  const [nicVlan, setNicVlan] = useState('');
+  const [nicVlanTagged, setNicVlanTagged] = useState('');
+  const [nicPortIso, setNicPortIso] = useState(false);
+  const [nicIngress, setNicIngress] = useState('');
+  const [nicEgress, setNicEgress] = useState('');
   const [revealSecrets, setRevealSecrets] = useState(false);
   const [iacSnippet, setIacSnippet] = useState<{ hcl: string; cli: string } | null>(null);
   const [hwDevices, setHwDevices] = useState<{ resources?: Record<string, any>; pci_owner?: Record<string, string> } | null>(null);
@@ -99,6 +109,11 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
     setAutoRestart((item.config['boot.autorestart'] ?? item.expanded_config['boot.autorestart']) === 'true');
     setCpuNodes(item.config['limits.cpu.nodes'] ?? item.expanded_config['limits.cpu.nodes'] ?? '');
     setRootDiskBus(item.devices?.root?.['io.bus'] ?? item.expanded_devices?.root?.['io.bus'] ?? '');
+    setCpuPriority(item.config['limits.cpu.priority'] ?? item.expanded_config['limits.cpu.priority'] ?? '');
+    setCpuAllowance(item.config['limits.cpu.allowance'] ?? item.expanded_config['limits.cpu.allowance'] ?? '');
+    setDiskPriority(item.config['limits.disk.priority'] ?? item.expanded_config['limits.disk.priority'] ?? '');
+    setDiskMaxLimit(item.devices?.root?.['limits.max'] ?? item.expanded_devices?.root?.['limits.max'] ?? '');
+    setMemEnforce(item.config['limits.memory.enforce'] ?? item.expanded_config['limits.memory.enforce'] ?? '');
     const rawQemu = item.config['raw.qemu'] ?? item.expanded_config['raw.qemu'] ?? '';
     const smpMatch = rawQemu.match(/-smp\s+([^\s]+)/);
     if (smpMatch) {
@@ -266,6 +281,11 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
         network: nicNetwork,
       };
       if (nicIP.trim()) devCfg['ipv4.address'] = nicIP.trim();
+      if (nicVlan.trim()) devCfg['vlan'] = nicVlan.trim();
+      if (nicVlanTagged.trim()) devCfg['vlan.tagged'] = nicVlanTagged.trim();
+      if (nicPortIso) devCfg['security.port_isolation'] = 'true';
+      if (nicIngress.trim()) devCfg['limits.ingress'] = nicIngress.trim();
+      if (nicEgress.trim()) devCfg['limits.egress'] = nicEgress.trim();
       const res = await api.updateInstanceConfig(snapshot.host.id, inst.name, inst.project, {
         devices: { [nicDevName.trim()]: devCfg },
         etag: inst.etag,
@@ -312,6 +332,10 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
       if (cpuLimit.trim()) cfg['limits.cpu'] = cpuLimit.trim();
       if (memLimit.trim()) cfg['limits.memory'] = memLimit.trim();
       cfg['limits.cpu.nodes'] = cpuNodes.trim();
+      if (cpuPriority.trim()) cfg['limits.cpu.priority'] = cpuPriority.trim();
+      if (cpuAllowance.trim()) cfg['limits.cpu.allowance'] = cpuAllowance.trim();
+      if (diskPriority.trim()) cfg['limits.disk.priority'] = diskPriority.trim();
+      if (memEnforce) cfg['limits.memory.enforce'] = memEnforce;
 
       if (inst.type === 'virtual-machine') {
         const s = Number(cpuSockets) || 0;
@@ -334,6 +358,8 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
       else delete rootDev['limits.read'];
       if (diskWriteLimit.trim()) rootDev['limits.write'] = diskWriteLimit.trim();
       else delete rootDev['limits.write'];
+      if (diskMaxLimit.trim()) rootDev['limits.max'] = diskMaxLimit.trim();
+      else delete rootDev['limits.max'];
       if (rootQuota.trim()) rootDev.size = rootQuota.trim();
       else delete rootDev.size;
       if (inst.type === 'virtual-machine') {
@@ -866,6 +892,37 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                 )}
             </div>
 
+            {/* Resource Shares, Priority & Storage I/O Control */}
+            <div className="p-3 rounded-md bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="text-xs font-bold text-slate-700">Resource Shares, Priority &amp; Storage I/O Control</div>
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">CPU Priority (0–10)</label>
+                  <input type="number" min={0} max={10} disabled={!canOperate} value={cpuPriority} onChange={(e) => setCpuPriority(e.target.value)} placeholder="10" className="w-full px-2.5 py-1 text-xs border border-slate-300 rounded bg-white font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">CPU Allowance</label>
+                  <input type="text" disabled={!canOperate} value={cpuAllowance} onChange={(e) => setCpuAllowance(e.target.value)} placeholder="50% or 25ms/100ms" className="w-full px-2.5 py-1 text-xs border border-slate-300 rounded bg-white font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Disk I/O Priority (0–10)</label>
+                  <input type="number" min={0} max={10} disabled={!canOperate} value={diskPriority} onChange={(e) => setDiskPriority(e.target.value)} placeholder="5" className="w-full px-2.5 py-1 text-xs border border-slate-300 rounded bg-white font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Disk Max IOPS/BW</label>
+                  <input type="text" disabled={!canOperate} value={diskMaxLimit} onChange={(e) => setDiskMaxLimit(e.target.value)} placeholder="2000iops or 200MiB" className="w-full px-2.5 py-1 text-xs border border-slate-300 rounded bg-white font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Memory Enforcement</label>
+                  <select disabled={!canOperate} value={memEnforce} onChange={(e) => setMemEnforce(e.target.value)} className="w-full px-2 py-1 text-xs border border-slate-300 rounded bg-white font-mono">
+                    <option value="">Default (hard)</option>
+                    <option value="hard">hard (strict limit)</option>
+                    <option value="soft">soft (reclaimable share)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-4">
               <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
                 <input
@@ -1127,6 +1184,35 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                   placeholder="Static IP (opt)"
                   className="px-2.5 py-1.5 border border-slate-300 rounded font-mono"
                 />
+                <input
+                  value={nicVlan}
+                  onChange={(e) => setNicVlan(e.target.value)}
+                  placeholder="Access VLAN ID (opt)"
+                  className="px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+                />
+                <input
+                  value={nicVlanTagged}
+                  onChange={(e) => setNicVlanTagged(e.target.value)}
+                  placeholder="Trunk VLANs (e.g. 10,20)"
+                  className="px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+                />
+                <label className="inline-flex items-center gap-1.5 px-2 text-slate-700 cursor-pointer">
+                  <input type="checkbox" checked={nicPortIso} onChange={(e) => setNicPortIso(e.target.checked)} />
+                  Port Isolation (PVLAN)
+                </label>
+                <input
+                  value={nicIngress}
+                  onChange={(e) => setNicIngress(e.target.value)}
+                  placeholder="QoS Ingress (e.g. 100Mbit)"
+                  className="px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+                />
+                <input
+                  value={nicEgress}
+                  onChange={(e) => setNicEgress(e.target.value)}
+                  placeholder="QoS Egress (e.g. 100Mbit)"
+                  className="px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+                />
+                <div />
                 <button
                   type="submit"
                   disabled={busy || !nicNetwork}

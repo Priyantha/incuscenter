@@ -27,6 +27,10 @@ export const SnapshotsTab: React.FC<SnapshotsTabProps> = ({ hostId, instance, us
   const [schedPattern, setSchedPattern] = useState(
     instance.config['snapshots.pattern'] ?? instance.expanded_config['snapshots.pattern'] ?? 'snap-%d'
   );
+  const [fsFreeze, setFsFreeze] = useState(true);
+  const [preScript, setPreScript] = useState('');
+  const [postScript, setPostScript] = useState('');
+  const [hookMsg, setHookMsg] = useState('');
 
   const handleSaveSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,6 +79,16 @@ export const SnapshotsTab: React.FC<SnapshotsTabProps> = ({ hostId, instance, us
 
   useEffect(() => {
     load();
+    api
+      .getSnapshotHooks(hostId, instance.name, instance.project)
+      .then((res) => {
+        if (res.hooks) {
+          setFsFreeze(res.hooks.fs_freeze);
+          setPreScript(res.hooks.pre_script || '');
+          setPostScript(res.hooks.post_script || '');
+        }
+      })
+      .catch(() => {});
   }, [hostId, instance.name, instance.project]);
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -302,6 +316,75 @@ export const SnapshotsTab: React.FC<SnapshotsTabProps> = ({ hostId, instance, us
             </button>
           </div>
         </form>
+      )}
+
+      {canOperate && (
+        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-sm font-bold text-slate-800">Guest-Consistent Snapshot Hooks</h4>
+              <p className="text-slate-500">
+                Quiesce filesystems (<code className="font-mono">sync &amp;&amp; fsfreeze</code>) and run custom pre/post database flush scripts automatically around snapshots.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setHookMsg('');
+                try {
+                  const res = await api.createConsistentSnapshot(hostId, instance.name, instance.project, '', stateful);
+                  setHookMsg(`Consistent snapshot "${res.snapshot}" created. ${(res.hook_log || []).join(' · ')}`);
+                  load();
+                } catch (err) {
+                  setHookMsg(err instanceof Error ? err.message : 'Consistent snapshot failed');
+                }
+              }}
+              className="px-3 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] text-white font-semibold cursor-pointer"
+            >
+              Take Consistent Snapshot Now
+            </button>
+          </div>
+          {hookMsg && <div className="bg-teal-50 border border-teal-200 text-teal-900 px-3 py-1.5 rounded">{hookMsg}</div>}
+          <label className="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+            <input type="checkbox" checked={fsFreeze} onChange={(e) => setFsFreeze(e.target.checked)} />
+            Sync &amp; Freeze Guest Filesystem (<code className="font-mono">fsfreeze</code>) during snapshot
+          </label>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Pre-Snapshot Guest Script (optional)</label>
+              <input
+                value={preScript}
+                onChange={(e) => setPreScript(e.target.value)}
+                placeholder="e.g. pg_ctl ... or mysql -e 'FLUSH TABLES WITH READ LOCK'"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Post-Snapshot Guest Script (optional)</label>
+              <input
+                value={postScript}
+                onChange={(e) => setPostScript(e.target.value)}
+                placeholder="e.g. cleanup / unfreeze hook"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              await api.saveSnapshotHooks(hostId, instance.name, instance.project, {
+                fs_freeze: fsFreeze,
+                pre_script: preScript,
+                post_script: postScript,
+              });
+              setHookMsg('Guest consistency hooks saved.');
+            }}
+            className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
+          >
+            Save Hooks
+          </button>
+        </div>
       )}
     </div>
   );

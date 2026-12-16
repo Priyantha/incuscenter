@@ -490,6 +490,54 @@ CREATE TABLE IF NOT EXISTS metric_samples_power (
 	watts REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_metric_samples_power_int_ts ON metric_samples_power(integration_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS template_versions (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	template_name TEXT NOT NULL,
+	version_tag TEXT NOT NULL,
+	fingerprint TEXT NOT NULL,
+	source_instance TEXT NOT NULL DEFAULT '',
+	notes TEXT NOT NULL DEFAULT '',
+	approval_status TEXT NOT NULL DEFAULT 'pending', -- 'pending', 'approved', 'rejected'
+	approved_by TEXT NOT NULL DEFAULT '',
+	approved_at DATETIME,
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_hooks (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	fs_freeze INTEGER NOT NULL DEFAULT 1,
+	pre_script TEXT NOT NULL DEFAULT '',
+	post_script TEXT NOT NULL DEFAULT '',
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(host_id, project, instance_name)
+);
+
+CREATE TABLE IF NOT EXISTS placement_restrictions (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	project TEXT NOT NULL DEFAULT 'default',
+	allowed_host_ids_json TEXT NOT NULL DEFAULT '[]',
+	notes TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ha_policies (
+	host_id TEXT PRIMARY KEY,
+	enabled INTEGER NOT NULL DEFAULT 0,
+	failover_host_id TEXT NOT NULL DEFAULT '',
+	redfish_integration_id TEXT NOT NULL DEFAULT '',
+	heartbeat_timeout_sec INTEGER NOT NULL DEFAULT 120,
+	auto_fence INTEGER NOT NULL DEFAULT 0,
+	proactive_evacuate INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {

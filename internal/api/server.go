@@ -327,6 +327,33 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/hosts/{id}/hardware-profiles", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateHardwareProfile))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/hardware-profiles/{name}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteHardwareProfile))
 
+	// Phase 18: Template Versioning & Approval (IM06/IM10), Consistent Snapshot Hooks (SN06), Placement Restrictions (DR03),
+	// CPU EVC Matrix (DR04), DRS Rebalancer (DR07), HA/Fencing/Proactive/ControlPlane (HA01/02/07/08/09),
+	// Storage DRS & Compatibility (SP04/SP09), Backup Protection (BK07), Code Capture (AU03)
+	mux.HandleFunc("GET /api/v1/images/versions", s.authSvc.RequireRole(auth.RoleViewer, s.handleListTemplateVersions))
+	mux.HandleFunc("POST /api/v1/images/versions", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateTemplateVersion))
+	mux.HandleFunc("POST /api/v1/images/versions/{id}/approve", s.authSvc.RequireRole(auth.RoleAdmin, s.handleApproveTemplateVersion))
+	mux.HandleFunc("DELETE /api/v1/images/versions/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteTemplateVersion))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/snapshot-hooks", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetSnapshotHooks))
+	mux.HandleFunc("PUT /api/v1/hosts/{id}/instances/{name}/snapshot-hooks", s.authSvc.RequireRole(auth.RoleOperator, s.handleSaveSnapshotHooks))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/consistent-snapshot", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateConsistentSnapshot))
+	mux.HandleFunc("GET /api/v1/ops/placement-restrictions", s.authSvc.RequireRole(auth.RoleViewer, s.handleListPlacementRestrictions))
+	mux.HandleFunc("POST /api/v1/ops/placement-restrictions", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreatePlacementRestriction))
+	mux.HandleFunc("DELETE /api/v1/ops/placement-restrictions/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeletePlacementRestriction))
+	mux.HandleFunc("GET /api/v1/ops/cpu-evc-matrix", s.authSvc.RequireRole(auth.RoleViewer, s.handleCPUEVCMatrix))
+	mux.HandleFunc("POST /api/v1/ops/drs/rebalance", s.authSvc.RequireRole(auth.RoleOperator, s.handleDRSRebalance))
+	mux.HandleFunc("GET /api/v1/ha/policies", s.authSvc.RequireRole(auth.RoleViewer, s.handleListHAPolicies))
+	mux.HandleFunc("PUT /api/v1/ha/policies", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveHAPolicy))
+	mux.HandleFunc("POST /api/v1/ha/evaluate", s.authSvc.RequireRole(auth.RoleOperator, s.handleHAEvaluate))
+	mux.HandleFunc("POST /api/v1/ha/fence/{hostId}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleHAFenceHost))
+	mux.HandleFunc("POST /api/v1/ha/proactive-check", s.authSvc.RequireRole(auth.RoleOperator, s.handleHAProactiveCheck))
+	mux.HandleFunc("GET /api/v1/ha/control-plane", s.authSvc.RequireRole(auth.RoleViewer, s.handleControlPlaneHAStatus))
+	mux.HandleFunc("GET /api/v1/storage/drs/recommendations", s.authSvc.RequireRole(auth.RoleViewer, s.handleStorageDRSRecommendations))
+	mux.HandleFunc("GET /api/v1/storage/compatibility", s.authSvc.RequireRole(auth.RoleViewer, s.handleStorageCompatibilityMatrix))
+	mux.HandleFunc("GET /api/v1/backups/protection-overview", s.authSvc.RequireRole(auth.RoleViewer, s.handleBackupProtectionOverview))
+	mux.HandleFunc("POST /api/v1/backups/protect-all", s.authSvc.RequireRole(auth.RoleOperator, s.handleBulkProtectInstances))
+	mux.HandleFunc("GET /api/v1/ops/code-capture", s.authSvc.RequireRole(auth.RoleViewer, s.handleCodeCapture))
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})

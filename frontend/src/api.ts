@@ -1336,6 +1336,187 @@ export const api = {
       `/api/v1/hosts/${encodeURIComponent(hostId)}/hardware-profiles/${encodeURIComponent(name)}?project=${encodeURIComponent(project)}`,
       { method: 'DELETE' }
     ),
+
+  // Phase 18: Template Versioning/Approval, Consistent Snapshot Hooks, Placement Restrictions, CPU EVC, DRS Rebalancer, HA/Fencing/Proactive/ControlPlane, Storage DRS/Compat, Backup Protection, Code Capture
+  listTemplateVersions: () =>
+    request<{
+      versions: Array<{
+        id: string;
+        host_id: string;
+        project: string;
+        template_name: string;
+        version_tag: string;
+        fingerprint: string;
+        source_instance: string;
+        notes: string;
+        approval_status: 'pending' | 'approved' | 'rejected';
+        approved_by: string;
+        approved_at?: string;
+        created_by: string;
+        created_at: string;
+      }>;
+    }>('/api/v1/images/versions'),
+  createTemplateVersion: (payload: {
+    host_id: string;
+    project?: string;
+    template_name: string;
+    version_tag: string;
+    fingerprint: string;
+    source_instance?: string;
+    notes?: string;
+  }) => request<{ id: string }>('/api/v1/images/versions', { method: 'POST', body: JSON.stringify(payload) }),
+  approveTemplateVersion: (id: string, status: 'approved' | 'rejected') =>
+    request<{ status: string }>(`/api/v1/images/versions/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+  deleteTemplateVersion: (id: string) =>
+    request<{ status: string }>(`/api/v1/images/versions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  getSnapshotHooks: (hostId: string, name: string, project = 'default') =>
+    request<{ hooks: { fs_freeze: boolean; pre_script: string; post_script: string } }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/snapshot-hooks?project=${encodeURIComponent(project)}`
+    ),
+  saveSnapshotHooks: (hostId: string, name: string, project: string, hooks: { fs_freeze: boolean; pre_script: string; post_script: string }) =>
+    request<{ hooks: { fs_freeze: boolean; pre_script: string; post_script: string } }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/snapshot-hooks?project=${encodeURIComponent(project)}`,
+      { method: 'PUT', body: JSON.stringify(hooks) }
+    ),
+  createConsistentSnapshot: (hostId: string, name: string, project: string, snapshotName: string, stateful: boolean) =>
+    request<{ snapshot: string; hook_log: string[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/consistent-snapshot?project=${encodeURIComponent(project)}`,
+      { method: 'POST', body: JSON.stringify({ snapshot_name: snapshotName, stateful }) }
+    ),
+
+  listPlacementRestrictions: () =>
+    request<{
+      restrictions: Array<{
+        id: string;
+        name: string;
+        project: string;
+        allowed_host_ids: string[];
+        notes: string;
+        compliant: boolean;
+        violations: string[];
+      }>;
+    }>('/api/v1/ops/placement-restrictions'),
+  createPlacementRestriction: (payload: { name: string; project: string; allowed_host_ids: string[]; notes?: string }) =>
+    request<{ id: string }>('/api/v1/ops/placement-restrictions', { method: 'POST', body: JSON.stringify(payload) }),
+  deletePlacementRestriction: (id: string) =>
+    request<{ status: string }>(`/api/v1/ops/placement-restrictions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  cpuEVCMatrix: () =>
+    request<{
+      hosts: Array<{ host_id: string; host_name: string; architecture: string; vendor: string; model: string; total_threads: number }>;
+      recommended_baseline: string;
+      qemu_flag: string;
+      reason: string;
+    }>('/api/v1/ops/cpu-evc-matrix'),
+
+  drsRebalance: (dryRun: boolean) =>
+    request<{
+      dry_run: boolean;
+      proposals: Array<{
+        source_host_id: string;
+        source_host_name: string;
+        target_host_id: string;
+        target_host_name: string;
+        project: string;
+        instance_name: string;
+        reason: string;
+        source_mem_pct: number;
+        target_mem_pct: number;
+        task_id?: string;
+      }>;
+    }>('/api/v1/ops/drs/rebalance', { method: 'POST', body: JSON.stringify({ dry_run: dryRun }) }),
+
+  listHAPolicies: () =>
+    request<{
+      policies: Array<{
+        host_id: string;
+        enabled: boolean;
+        failover_host_id: string;
+        redfish_integration_id: string;
+        heartbeat_timeout_sec: number;
+        auto_fence: boolean;
+        proactive_evacuate: boolean;
+      }>;
+    }>('/api/v1/ha/policies'),
+  saveHAPolicy: (payload: {
+    host_id: string;
+    enabled: boolean;
+    failover_host_id: string;
+    redfish_integration_id: string;
+    heartbeat_timeout_sec: number;
+    auto_fence: boolean;
+    proactive_evacuate: boolean;
+  }) => request<{ policy: unknown }>('/api/v1/ha/policies', { method: 'PUT', body: JSON.stringify(payload) }),
+  haEvaluate: (execute: boolean) =>
+    request<{ findings: Array<{ host_id: string; host_name: string; status: string; failover_host_id: string; action: string }> }>(
+      '/api/v1/ha/evaluate',
+      { method: 'POST', body: JSON.stringify({ execute }) }
+    ),
+  haFenceHost: (hostId: string, confirmation: string) =>
+    request<{ status: string; method: string }>(`/api/v1/ha/fence/${encodeURIComponent(hostId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmation }),
+    }),
+  haProactiveCheck: () =>
+    request<{ results: Array<{ host_id: string; health: string; power_state: string; action: string }> }>(
+      '/api/v1/ha/proactive-check',
+      { method: 'POST' }
+    ),
+  controlPlaneHAStatus: () =>
+    request<{
+      sqlite_journal_mode: string;
+      offhost_replication: boolean;
+      backup_destination: string;
+      last_backup_status: string;
+      standby_ready: boolean;
+      promote_command: string;
+    }>('/api/v1/ha/control-plane'),
+
+  storageDRSRecommendations: () =>
+    request<{
+      recommendations: Array<{
+        host_id: string;
+        host_name: string;
+        source_pool: string;
+        source_used_pct: number;
+        target_pool: string;
+        target_used_pct: number;
+        suggestion: string;
+      }>;
+    }>('/api/v1/storage/drs/recommendations'),
+  storageCompatibility: () =>
+    request<{
+      pools: Array<{
+        host_name: string;
+        pool_name: string;
+        driver: string;
+        thin_provisioning: boolean;
+        snapshots: boolean;
+        live_volume_quota: boolean;
+        shared_multi_attach: boolean;
+        optimized_transfer: boolean;
+        notes: string;
+      }>;
+    }>('/api/v1/storage/compatibility'),
+
+  backupProtectionOverview: () =>
+    request<{
+      total: number;
+      protected_count: number;
+      s3_object_lock_days: string;
+      instances: Array<{ host_id: string; host_name: string; project: string; instance_name: string; protected: boolean }>;
+    }>('/api/v1/backups/protection-overview'),
+  bulkProtectInstances: (hostId: string, project: string, instances: string[], protect: boolean) =>
+    request<{ updated: number }>('/api/v1/backups/protect-all', {
+      method: 'POST',
+      body: JSON.stringify({ host_id: hostId, project, instances, protect }),
+    }),
+
+  codeCapture: () => request<{ count: number; shell_script: string }>('/api/v1/ops/code-capture'),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {
