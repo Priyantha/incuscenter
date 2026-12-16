@@ -573,9 +573,40 @@ CREATE TABLE IF NOT EXISTS vmware_sources (
 	insecure_tls INTEGER NOT NULL DEFAULT 1,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS user_recovery_codes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	code_hash TEXT NOT NULL,
+	used_at DATETIME,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON user_recovery_codes(user_id);
+
+CREATE TABLE IF NOT EXISTS totp_challenges (
+	token_hash TEXT PRIMARY KEY,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	purpose TEXT NOT NULL CHECK(purpose IN ('verify', 'enroll')),
+	pending_secret_enc TEXT NOT NULL DEFAULT '',
+	expires_at DATETIME NOT NULL,
+	ip_address TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_totp_challenges_expires ON totp_challenges(expires_at);
 `
 
 func migrate(conn *sql.DB) error {
-	_, err := conn.Exec(schemaSQL)
-	return err
+	if _, err := conn.Exec(schemaSQL); err != nil {
+		return err
+	}
+	// Idempotent column additions for existing databases.
+	alterStmts := []string{
+		`ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN totp_enrolled_at DATETIME`,
+	}
+	for _, stmt := range alterStmts {
+		_, _ = conn.Exec(stmt)
+	}
+	return nil
 }

@@ -22,6 +22,7 @@ import {
   Plug,
   Moon,
   Sun,
+  Shield,
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime } from './api';
 import type { AlertEvent, HostSnapshot, Instance, TaskRecord, User } from './types';
@@ -37,6 +38,8 @@ import { ReplicationView } from './components/ReplicationView';
 import { TagsView } from './components/TagsView';
 import { OpsCenterView } from './components/OpsCenterView';
 import { IntegrationsView } from './components/IntegrationsView';
+import { TotpSettingsModal } from './components/TotpSettingsModal';
+import { CommandPalette } from './components/CommandPalette';
 
 type SidebarView = 'hosts' | 'workloads' | 'storage' | 'networks';
 type MainRoute =
@@ -83,6 +86,19 @@ export function App() {
   const [route, setRoute] = useState<MainRoute>({ kind: 'overview' });
   const [search, setSearch] = useState('');
   const [expandedHosts, setExpandedHosts] = useState<Record<string, boolean>>({});
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [totpOpen, setTotpOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const loadAuth = async () => {
     try {
@@ -265,8 +281,16 @@ export function App() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search hosts, instances, IPs, OCI..."
-              className="w-full pl-8 pr-3 py-1 text-xs bg-[#173347] border border-slate-600 rounded text-white placeholder-slate-400 focus:outline-none focus:border-teal-400"
+              className="w-full pl-8 pr-14 py-1 text-xs bg-[#173347] border border-slate-600 rounded text-white placeholder-slate-400 focus:outline-none focus:border-teal-400"
             />
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              title="Open Command Palette (Ctrl+K)"
+              className="absolute right-1.5 top-1 px-1.5 py-0.5 text-[10px] font-mono bg-[#0f2433] border border-slate-600 rounded text-slate-300 hover:text-white hover:border-teal-400 cursor-pointer"
+            >
+              Ctrl K
+            </button>
           </div>
         </div>
 
@@ -293,6 +317,18 @@ export function App() {
             <span className="px-1.5 py-0.5 text-[10px] uppercase rounded bg-[#173347] text-slate-300 border border-slate-600">
               {user.role}
             </span>
+            <button
+              onClick={() => setTotpOpen(true)}
+              title={user.totp_enabled ? 'Two-Factor Authentication (Enabled)' : 'Configure Two-Factor Authentication (2FA)'}
+              className={`px-1.5 py-0.5 text-[10px] rounded border flex items-center gap-1 cursor-pointer ${
+                user.totp_enabled
+                  ? 'bg-emerald-900/50 text-emerald-300 border-emerald-600/60 hover:bg-emerald-800/60'
+                  : 'bg-[#173347] text-slate-300 border-slate-600 hover:text-white hover:border-teal-400'
+              }`}
+            >
+              <Shield className="w-3 h-3" />
+              2FA
+            </button>
             <button
               onClick={async () => {
                 await api.logout();
@@ -802,6 +838,26 @@ export function App() {
 
       {/* Bottom vSphere-style Recent Tasks Dock (OB01 / OB02) */}
       <TasksDock tasks={tasks} />
+
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        snapshots={snapshots}
+        userRole={user.role}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onOpenTotp={() => setTotpOpen(true)}
+        onRefresh={loadData}
+        onNavigate={(next) => setRoute(next)}
+      />
+
+      {totpOpen && (
+        <TotpSettingsModal
+          username={user.username}
+          onClose={() => setTotpOpen(false)}
+          onStatusChanged={(enabled) => setUser((prev) => (prev ? { ...prev, totp_enabled: enabled } : prev))}
+        />
+      )}
     </div>
   );
 }

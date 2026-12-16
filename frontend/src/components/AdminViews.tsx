@@ -152,22 +152,25 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
   const [backupSecret, setBackupSecret] = useState('');
   const [backupMsg, setBackupMsg] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
+  const [requireTotpLocal, setRequireTotpLocal] = useState(false);
 
   const loadUsersAndSessions = async () => {
     if (!isAdmin) return;
     try {
-      const [uRes, sRes, oRes, bRes, pRes] = await Promise.all([
+      const [uRes, sRes, oRes, bRes, pRes, tRes] = await Promise.all([
         api.users(),
         api.sessions(),
         api.getOIDCConfig(),
         api.getSystemBackupConfig(),
         api.effectivePermissions(),
+        api.getTotpPolicy(),
       ]);
       setUsers(uRes.users || []);
       setSessions(sRes.sessions || []);
       if (oRes.oidc) setOidc(oRes.oidc);
       if (bRes.config) setSysBackup(bRes.config);
       if (pRes.permissions) setEffectivePerms(pRes.permissions);
+      setRequireTotpLocal(Boolean(tRes.require_totp_local));
     } catch {
       /* ignore */
     }
@@ -1026,8 +1029,27 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
           </form>
 
           <div className="lg:col-span-2 bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 text-sm font-bold text-slate-800 flex items-center gap-2">
-              <Shield className="w-4 h-4 text-teal-600" /> Portal Accounts ({users.length})
+            <div className="px-4 py-3 border-b border-slate-200 text-sm font-bold text-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Shield className="w-4 h-4 text-teal-600" /> Portal Accounts ({users.length})
+              </div>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={requireTotpLocal}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    try {
+                      await api.updateTotpPolicy(next);
+                      setRequireTotpLocal(next);
+                      setUserMsg(next ? '2FA is now required for all local logins.' : '2FA requirement disabled.');
+                    } catch (err) {
+                      setUserMsg(err instanceof Error ? err.message : 'Failed to update 2FA policy');
+                    }
+                  }}
+                />
+                Require 2FA (TOTP) for local users
+              </label>
             </div>
             <table className="w-full text-xs">
               <thead className="bg-slate-50 text-slate-600">
@@ -1035,6 +1057,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                   <th className="text-left px-4 py-2">Username</th>
                   <th className="text-left px-4 py-2">Role</th>
                   <th className="text-left px-4 py-2">Status</th>
+                  <th className="text-left px-4 py-2">2FA</th>
                   <th className="text-left px-4 py-2">Last Login</th>
                 </tr>
               </thead>
@@ -1086,6 +1109,33 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                       >
                         {u.is_active ? 'Active' : 'Disabled'}
                       </button>
+                    </td>
+                    <td className="px-4 py-2">
+                      {u.totp_enabled ? (
+                        <div className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold text-[10px]">
+                            Enabled
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!window.confirm(`Reset 2FA for ${u.username}?`)) return;
+                              try {
+                                await api.adminResetUserTotp(u.id);
+                                setUserMsg(`2FA reset for ${u.username}.`);
+                                loadUsersAndSessions();
+                              } catch (err) {
+                                setUserMsg(err instanceof Error ? err.message : 'Failed to reset 2FA');
+                              }
+                            }}
+                            className="text-[10px] text-red-600 hover:underline cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-slate-400 text-[11px]">Off</span>
+                      )}
                     </td>
                     <td className="px-4 py-2 text-slate-500">{formatRelativeTime(u.last_login_at)}</td>
                   </tr>

@@ -66,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.authSvc.RequireRole(auth.RoleViewer, s.handleLogout))
+	s.registerPhase24Routes(mux)
 	mux.HandleFunc("GET /api/v1/auth/oidc/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleGetOIDCConfig))
 	mux.HandleFunc("PUT /api/v1/auth/oidc/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateOIDCConfig))
 	mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)
@@ -555,10 +556,46 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	user, token, _, err := s.authSvc.Authenticate(r.Context(), req.Username, req.Password, clientIP(r), r.UserAgent())
+	user, err := s.authSvc.VerifyCredentials(r.Context(), req.Username, req.Password)
 	if err != nil {
 		s.authSvc.RecordAudit(r.Context(), nil, "auth.login", "user", req.Username, "failed", map[string]string{"ip": clientIP(r)})
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	if user.TOTPEnabled {
+		challenge, err := s.createTOTPChallenge(r.Context(), user.ID, "verify", "", clientIP(r), 5*time.Minute)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"totp_required":   true,
+			"challenge_token": challenge,
+		})
+		return
+	}
+	if s.isTOTPRequiredLocal(r.Context()) {
+		secret, err := auth.GenerateTOTPSecret()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		challenge, err := s.createTOTPChallenge(r.Context(), user.ID, "enroll", secret, clientIP(r), 10*time.Minute)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"totp_enrollment_required": true,
+			"challenge_token":          challenge,
+			"secret":                   secret,
+			"otpauth_uri":              auth.BuildOTPAuthURI(auth.TOTPIssuer, user.Username, secret),
+		})
+		return
+	}
+	token, _, err := s.authSvc.IssueSession(r.Context(), user, clientIP(r), r.UserAgent())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.authSvc.SetSessionCookie(w, token)

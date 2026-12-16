@@ -10,8 +10,19 @@ export interface User {
   display_name: string;
   role: Role;
   is_active: boolean;
+  totp_enabled?: boolean;
   created_at: string;
   last_login_at?: string;
+}
+
+export interface LoginResponse {
+  user?: User;
+  totp_required?: boolean;
+  totp_enrollment_required?: boolean;
+  challenge_token?: string;
+  secret?: string;
+  otpauth_uri?: string;
+  recovery_codes?: string[];
 }
 
 export interface AuthStatus {

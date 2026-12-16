@@ -65,10 +65,54 @@ export const api = {
       body: JSON.stringify({ username, display_name, password }),
     }),
   login: (username: string, password: string) =>
-    request<{ user: User }>('/api/v1/auth/login', {
+    request<{
+      user?: User;
+      totp_required?: boolean;
+      totp_enrollment_required?: boolean;
+      challenge_token?: string;
+      secret?: string;
+      otpauth_uri?: string;
+      recovery_codes?: string[];
+    }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
+  loginTotp: (challenge_token: string, code: string) =>
+    request<{ user: User; recovery_codes?: string[] }>('/api/v1/auth/login/totp', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_token, code }),
+    }),
+  totpStatus: () =>
+    request<{ totp_enabled: boolean; recovery_codes_remaining: number; require_totp_local: boolean; enrolled_at?: string }>(
+      '/api/v1/auth/totp/status',
+    ),
+  totpEnrollStart: () =>
+    request<{ challenge_token: string; secret: string; otpauth_uri: string }>('/api/v1/auth/totp/enroll/start', {
+      method: 'POST',
+    }),
+  totpEnrollConfirm: (challenge_token: string, code: string) =>
+    request<{ totp_enabled: boolean; recovery_codes: string[] }>('/api/v1/auth/totp/enroll/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_token, code }),
+    }),
+  totpDisable: (payload: { code?: string; password?: string }) =>
+    request<{ totp_enabled: boolean }>('/api/v1/auth/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  totpRegenerateRecovery: (code: string) =>
+    request<{ recovery_codes: string[] }>('/api/v1/auth/totp/recovery-codes/regenerate', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  getTotpPolicy: () => request<{ require_totp_local: boolean }>('/api/v1/auth/totp/policy'),
+  updateTotpPolicy: (require_totp_local: boolean) =>
+    request<{ require_totp_local: boolean }>('/api/v1/auth/totp/policy', {
+      method: 'PUT',
+      body: JSON.stringify({ require_totp_local }),
+    }),
+  adminResetUserTotp: (userId: number) =>
+    request<{ status: string; user_id: number }>(`/api/v1/users/${userId}/totp/reset`, { method: 'POST' }),
   logout: () => request<{ status: string }>('/api/v1/auth/logout', { method: 'POST' }),
 
   inventory: () => request<{ hosts: HostSnapshot[]; generated_at: string }>('/api/v1/inventory'),

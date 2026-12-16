@@ -54,6 +54,7 @@ type User struct {
 	DisplayName string     `json:"display_name"`
 	Role        Role       `json:"role"`
 	IsActive    bool       `json:"is_active"`
+	TOTPEnabled bool       `json:"totp_enabled"`
 	CreatedAt   time.Time  `json:"created_at"`
 	LastLoginAt *time.Time `json:"last_login_at,omitempty"`
 }
@@ -142,16 +143,17 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, passwor
 func (s *Service) GetUser(ctx context.Context, id int64) (*User, error) {
 	var u User
 	var role string
-	var active int
+	var active, totpEnabled int
 	var lastLogin sql.NullTime
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, username, display_name, role, is_active, created_at, last_login_at FROM users WHERE id = ?`, id,
-	).Scan(&u.ID, &u.Username, &u.DisplayName, &role, &active, &u.CreatedAt, &lastLogin)
+		`SELECT id, username, display_name, role, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users WHERE id = ?`, id,
+	).Scan(&u.ID, &u.Username, &u.DisplayName, &role, &active, &totpEnabled, &u.CreatedAt, &lastLogin)
 	if err != nil {
 		return nil, err
 	}
 	u.Role = Role(role)
 	u.IsActive = active == 1
+	u.TOTPEnabled = totpEnabled == 1
 	if lastLogin.Valid {
 		t := lastLogin.Time
 		u.LastLoginAt = &t
@@ -162,7 +164,7 @@ func (s *Service) GetUser(ctx context.Context, id int64) (*User, error) {
 // ListUsers returns all users ordered by username.
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, username, display_name, role, is_active, created_at, last_login_at FROM users ORDER BY username ASC`,
+		`SELECT id, username, display_name, role, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users ORDER BY username ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -173,13 +175,14 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	for rows.Next() {
 		var u User
 		var role string
-		var active int
+		var active, totpEnabled int
 		var lastLogin sql.NullTime
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &role, &active, &u.CreatedAt, &lastLogin); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &role, &active, &totpEnabled, &u.CreatedAt, &lastLogin); err != nil {
 			return nil, err
 		}
 		u.Role = Role(role)
 		u.IsActive = active == 1
+		u.TOTPEnabled = totpEnabled == 1
 		if lastLogin.Valid {
 			t := lastLogin.Time
 			u.LastLoginAt = &t
@@ -223,6 +226,36 @@ func (s *Service) UpdateUser(ctx context.Context, id int64, displayName string, 
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id)
 	}
 	return s.GetUser(ctx, id)
+}
+
+// VerifyCredentials checks username and password without issuing a session.
+func (s *Service) VerifyCredentials(ctx context.Context, username, password string) (*User, error) {
+	username = strings.TrimSpace(strings.ToLower(username))
+	var id int64
+	var displayName, hash, role string
+	var active, totpEnabled int
+	var createdAt time.Time
+	var lastLogin sql.NullTime
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, display_name, password_hash, role, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users WHERE username = ?`, username,
+	).Scan(&id, &displayName, &hash, &role, &active, &totpEnabled, &createdAt, &lastLogin)
+	if err != nil || active != 1 || !crypto.VerifyPassword(password, hash) {
+		return nil, errors.New("invalid username or password")
+	}
+	u := &User{
+		ID:          id,
+		Username:    username,
+		DisplayName: displayName,
+		Role:        Role(role),
+		IsActive:    true,
+		TOTPEnabled: totpEnabled == 1,
+		CreatedAt:   createdAt,
+	}
+	if lastLogin.Valid {
+		t := lastLogin.Time
+		u.LastLoginAt = &t
+	}
+	return u, nil
 }
 
 // Authenticate verifies credentials and returns a newly created session token and user.
@@ -315,16 +348,16 @@ func (s *Service) ValidateSession(ctx context.Context, rawToken string) (*User, 
 	var sessionID string
 	var u User
 	var role string
-	var active int
+	var active, totpEnabled int
 	var expiresAt time.Time
 	var lastLogin sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
-		SELECT s.id, s.expires_at, u.id, u.username, u.display_name, u.role, u.is_active, u.created_at, u.last_login_at
+		SELECT s.id, s.expires_at, u.id, u.username, u.display_name, u.role, u.is_active, COALESCE(u.totp_enabled, 0), u.created_at, u.last_login_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ?
 	`, crypto.HashToken(rawToken)).Scan(
-		&sessionID, &expiresAt, &u.ID, &u.Username, &u.DisplayName, &role, &active, &u.CreatedAt, &lastLogin,
+		&sessionID, &expiresAt, &u.ID, &u.Username, &u.DisplayName, &role, &active, &totpEnabled, &u.CreatedAt, &lastLogin,
 	)
 	if err != nil {
 		return nil, "", errors.New("invalid session")
@@ -335,6 +368,7 @@ func (s *Service) ValidateSession(ctx context.Context, rawToken string) (*User, 
 	}
 	u.Role = Role(role)
 	u.IsActive = true
+	u.TOTPEnabled = totpEnabled == 1
 	if lastLogin.Valid {
 		t := lastLogin.Time
 		u.LastLoginAt = &t
