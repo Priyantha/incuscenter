@@ -631,6 +631,27 @@ export const OCIAppsView: React.FC<OCIAppsViewProps> = ({
                           </button>
                           <button
                             onClick={async () => {
+                              try {
+                                const res = await api.reconcileOCIAppGroup(g.id, {
+                                  auto_heal: true,
+                                  min_replicas: 1,
+                                  max_replicas: 10,
+                                  target_mem_pct: 75,
+                                });
+                                setGrpMsg(
+                                  `Reconciled "${g.name}": ${res.healed} stopped replica(s) restarted · ${res.running_replicas} running · avg RAM ${res.avg_mem_pct}% · HPA recommended: ${res.recommended_replicas} replica(s).`
+                                );
+                                onRefreshInventory();
+                              } catch (err) {
+                                setGrpMsg(err instanceof Error ? err.message : 'Reconcile failed');
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 font-semibold cursor-pointer"
+                          >
+                            Auto-Heal &amp; HPA Check
+                          </button>
+                          <button
+                            onClick={async () => {
                               const nextTag = window.prompt(`Rolling update "${g.name}" (${g.repository}) to new tag:`, g.tag);
                               if (!nextTag?.trim()) return;
                               await api.rollingUpdateOCIAppGroup(g.id, nextTag.trim());

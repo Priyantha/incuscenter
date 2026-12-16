@@ -4,7 +4,9 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -474,15 +476,29 @@ func SessionIDFromContext(ctx context.Context) string {
 // RequireRole wraps an http.HandlerFunc and enforces authentication and minimum RBAC role.
 func (s *Service) RequireRole(minRole Role, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie(SessionCookieName)
-		if err != nil || cookie.Value == "" {
-			writeAuthError(w, http.StatusUnauthorized, "authentication required")
-			return
-		}
-		user, sessionID, err := s.ValidateSession(r.Context(), cookie.Value)
-		if err != nil {
-			writeAuthError(w, http.StatusUnauthorized, "session invalid or expired")
-			return
+		var user *User
+		var sessionID string
+		var err error
+
+		// ID10: Support Authorization: Bearer <token> scoped API tokens alongside HttpOnly session cookies
+		if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+			rawTok := strings.TrimSpace(authHdr[7:])
+			user, sessionID, err = s.ValidateAPIToken(r.Context(), rawTok)
+			if err != nil {
+				writeAuthError(w, http.StatusUnauthorized, "API token invalid or expired")
+				return
+			}
+		} else {
+			cookie, cErr := r.Cookie(SessionCookieName)
+			if cErr != nil || cookie.Value == "" {
+				writeAuthError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+			user, sessionID, err = s.ValidateSession(r.Context(), cookie.Value)
+			if err != nil {
+				writeAuthError(w, http.StatusUnauthorized, "session invalid or expired")
+				return
+			}
 		}
 		if RoleLevel(user.Role) < RoleLevel(minRole) {
 			s.RecordAudit(r.Context(), user, "rbac.denied", "http", r.Method+" "+r.URL.Path, "denied", map[string]string{
@@ -496,6 +512,130 @@ func (s *Service) RequireRole(minRole Role, next http.HandlerFunc) http.HandlerF
 		ctx = context.WithValue(ctx, sessionCtxKey, sessionID)
 		next(w, r.WithContext(ctx))
 	}
+}
+
+// APITokenInfo describes a stored scoped API token without ever exposing its secret value (ID10).
+type APITokenInfo struct {
+	ID         string     `json:"id"`
+	UserID     int64      `json:"user_id"`
+	Username   string     `json:"username"`
+	Name       string     `json:"name"`
+	Role       Role       `json:"role"`
+	Prefix     string     `json:"token_prefix"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+func (s *Service) CreateAPIToken(ctx context.Context, owner *User, name string, role Role, expiresInDays int) (string, *APITokenInfo, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", nil, errors.New("token name is required")
+	}
+	if !ValidRole(role) {
+		return "", nil, errors.New("invalid role")
+	}
+	if RoleLevel(role) > RoleLevel(owner.Role) {
+		return "", nil, errors.New("cannot create token with higher role than your own")
+	}
+	secretHex, err := crypto.RandomHex(24)
+	if err != nil {
+		return "", nil, err
+	}
+	rawToken := "ic_" + secretHex
+	prefix := rawToken[:10]
+	hashBytes := sha256.Sum256([]byte(rawToken))
+	hash := hex.EncodeToString(hashBytes[:])
+	idHex, _ := crypto.RandomHex(6)
+	id := "tok-" + idHex
+
+	var exp *time.Time
+	if expiresInDays > 0 {
+		t := time.Now().UTC().Add(time.Duration(expiresInDays) * 24 * time.Hour)
+		exp = &t
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO api_tokens (id, user_id, name, role, token_prefix, token_hash, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, id, owner.ID, name, string(role), prefix, hash, exp)
+	if err != nil {
+		return "", nil, err
+	}
+	return rawToken, &APITokenInfo{
+		ID:        id,
+		UserID:    owner.ID,
+		Username:  owner.Username,
+		Name:      name,
+		Role:      role,
+		Prefix:    prefix,
+		ExpiresAt: exp,
+		CreatedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (s *Service) ValidateAPIToken(ctx context.Context, rawToken string) (*User, string, error) {
+	if rawToken == "" {
+		return nil, "", errors.New("empty token")
+	}
+	hashBytes := sha256.Sum256([]byte(rawToken))
+	hash := hex.EncodeToString(hashBytes[:])
+	var tokID, tokRole string
+	var exp sql.NullTime
+	var u User
+	var activeInt int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT t.id, t.role, t.expires_at, u.id, u.username, u.display_name, u.is_active
+		FROM api_tokens t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.token_hash = ?
+	`, hash).Scan(&tokID, &tokRole, &exp, &u.ID, &u.Username, &u.DisplayName, &activeInt)
+	if err != nil {
+		return nil, "", errors.New("invalid token")
+	}
+	if activeInt == 0 {
+		return nil, "", errors.New("account disabled")
+	}
+	if exp.Valid && time.Now().UTC().After(exp.Time) {
+		return nil, "", errors.New("token expired")
+	}
+	u.Role = Role(tokRole)
+	u.IsActive = true
+	_, _ = s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, tokID)
+	return &u, "token:" + tokID, nil
+}
+
+func (s *Service) ListAPITokens(ctx context.Context) ([]APITokenInfo, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT t.id, t.user_id, u.username, t.name, t.role, t.token_prefix, t.expires_at, t.last_used_at, t.created_at
+		FROM api_tokens t JOIN users u ON u.id = t.user_id
+		ORDER BY t.created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []APITokenInfo{}
+	for rows.Next() {
+		var ti APITokenInfo
+		var roleStr string
+		var exp, last sql.NullTime
+		if rows.Scan(&ti.ID, &ti.UserID, &ti.Username, &ti.Name, &roleStr, &ti.Prefix, &exp, &last, &ti.CreatedAt) == nil {
+			ti.Role = Role(roleStr)
+			if exp.Valid {
+				ti.ExpiresAt = &exp.Time
+			}
+			if last.Valid {
+				ti.LastUsedAt = &last.Time
+			}
+			out = append(out, ti)
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) RevokeAPIToken(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM api_tokens WHERE id = ?`, id)
+	return err
 }
 
 func writeAuthError(w http.ResponseWriter, status int, msg string) {

@@ -973,6 +973,200 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+
+  // Phase 16: P3 Group 1 (API Tokens, Webhooks, Tag Sync, Governance Policies, Affinity, Forecast, Showback, Leases, DR Runbooks, OCI Self-Heal/HPA, Redfish Power)
+  listAPITokens: () =>
+    request<{
+      tokens: Array<{
+        id: string;
+        user_id: string;
+        username: string;
+        name: string;
+        role: 'admin' | 'operator' | 'viewer';
+        prefix: string;
+        last_used_at?: string;
+        expires_at?: string;
+        created_at: string;
+      }>;
+    }>('/api/v1/auth/tokens'),
+  createAPIToken: (payload: { name: string; role: 'admin' | 'operator' | 'viewer'; expires_in_days?: number }) =>
+    request<{ token: string; info: { id: string; name: string; prefix: string; role: string } }>('/api/v1/auth/tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  revokeAPIToken: (id: string) =>
+    request<{ status: string }>(`/api/v1/auth/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listWebhooks: () =>
+    request<{
+      webhooks: Array<{
+        id: string;
+        name: string;
+        url: string;
+        events: string;
+        has_secret: boolean;
+        enabled: boolean;
+        last_status: string;
+        last_fired_at?: string;
+      }>;
+    }>('/api/v1/webhooks'),
+  createWebhook: (payload: { name: string; url: string; events?: string; secret?: string }) =>
+    request<{ id: string }>('/api/v1/webhooks', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteWebhook: (id: string) =>
+    request<{ status: string }>(`/api/v1/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testWebhook: (id: string) =>
+    request<{ status: string; code: number }>(`/api/v1/webhooks/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+
+  syncTagsToHosts: () =>
+    request<{ synced: number; errors?: string[] }>('/api/v1/tags/sync', { method: 'POST' }),
+
+  getGovernancePolicies: () =>
+    request<{
+      policies: {
+        block_latest_tag: boolean;
+        allowed_registries: string[];
+        denied_images: string[];
+        naming_regex: string;
+      };
+    }>('/api/v1/policies/governance'),
+  saveGovernancePolicies: (payload: {
+    block_latest_tag: boolean;
+    allowed_registries: string[];
+    denied_images: string[];
+    naming_regex: string;
+  }) =>
+    request<{ policies: unknown }>('/api/v1/policies/governance', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  listAffinityRules: () =>
+    request<{
+      rules: Array<{
+        id: string;
+        name: string;
+        rule_type: 'host_affinity' | 'anti_affinity';
+        host_id: string;
+        instances: string[];
+        enabled: boolean;
+        compliant: boolean;
+        violations: string[];
+      }>;
+    }>('/api/v1/ops/affinity-rules'),
+  createAffinityRule: (payload: {
+    name: string;
+    rule_type: 'host_affinity' | 'anti_affinity';
+    host_id?: string;
+    instances: string[];
+  }) =>
+    request<{ id: string }>('/api/v1/ops/affinity-rules', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteAffinityRule: (id: string) =>
+    request<{ status: string }>(`/api/v1/ops/affinity-rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  capacityForecast: () =>
+    request<{
+      forecasts: Array<{
+        host_id: string;
+        host_name: string;
+        current_mem_pct: number;
+        mem_daily_growth_pct: number;
+        mem_days_until_full: number | null;
+        samples_analyzed: number;
+      }>;
+    }>('/api/v1/ops/capacity-forecast'),
+
+  showbackReport: (rates?: { rate_cpu?: number; rate_ram?: number; rate_disk?: number }) => {
+    const qs = new URLSearchParams();
+    if (rates?.rate_cpu !== undefined) qs.set('rate_cpu', String(rates.rate_cpu));
+    if (rates?.rate_ram !== undefined) qs.set('rate_ram', String(rates.rate_ram));
+    if (rates?.rate_disk !== undefined) qs.set('rate_disk', String(rates.rate_disk));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      currency: string;
+      rates: { cpu: number; ram_gib: number; disk_gib: number };
+      total_cost: number;
+      workloads: Array<{
+        host_name: string;
+        project: string;
+        instance_name: string;
+        vcpus: number;
+        ram_gib: number;
+        disk_gib: number;
+        monthly_cost: number;
+      }>;
+    }>(`/api/v1/ops/showback${suffix}`);
+  },
+
+  listWorkloadLeases: () =>
+    request<{
+      leases: Array<{
+        id: string;
+        host_id: string;
+        project: string;
+        instance_name: string;
+        owner: string;
+        expires_at: string;
+        action_on_expiry: 'stop' | 'notify';
+        status: string;
+      }>;
+    }>('/api/v1/ops/leases'),
+  createWorkloadLease: (payload: {
+    host_id: string;
+    project?: string;
+    instance_name: string;
+    duration_days: number;
+    action_on_expiry: 'stop' | 'notify';
+  }) =>
+    request<{ id: string; expires_at: string }>('/api/v1/ops/leases', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteWorkloadLease: (id: string) =>
+    request<{ status: string }>(`/api/v1/ops/leases/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  enforceExpiredLeases: () =>
+    request<{ enforced: number }>('/api/v1/ops/leases/enforce', { method: 'POST' }),
+
+  listDRRunbooks: () =>
+    request<{
+      runbooks: Array<{
+        id: string;
+        name: string;
+        description: string;
+        target_host_id: string;
+        steps: Array<{ project: string; instance_name: string; delay_sec: number }>;
+        last_run_at?: string;
+        last_status: string;
+      }>;
+    }>('/api/v1/dr/runbooks'),
+  createDRRunbook: (payload: {
+    name: string;
+    description?: string;
+    target_host_id: string;
+    steps: Array<{ project: string; instance_name: string; delay_sec: number }>;
+  }) =>
+    request<{ id: string }>('/api/v1/dr/runbooks', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteDRRunbook: (id: string) =>
+    request<{ status: string }>(`/api/v1/dr/runbooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  executeDRRunbook: (id: string) =>
+    request<{ task: TaskRecord }>(`/api/v1/dr/runbooks/${encodeURIComponent(id)}/execute`, { method: 'POST' }),
+
+  reconcileOCIAppGroup: (
+    id: string,
+    payload: { auto_heal: boolean; min_replicas: number; max_replicas: number; target_mem_pct: number }
+  ) =>
+    request<{
+      healed: number;
+      running_replicas: number;
+      avg_mem_pct: number;
+      current_replicas: number;
+      recommended_replicas: number;
+    }>(`/api/v1/oci/groups/${encodeURIComponent(id)}/reconcile`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  redfishPowerAction: (id: string, resetType: 'On' | 'GracefulShutdown' | 'GracefulRestart' | 'ForceRestart' | 'ForceOff') =>
+    request<{ status: string; reset_type: string }>(`/api/v1/integrations/${encodeURIComponent(id)}/redfish/power`, {
+      method: 'POST',
+      body: JSON.stringify({ reset_type: resetType }),
+    }),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

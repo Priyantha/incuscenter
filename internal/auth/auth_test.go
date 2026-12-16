@@ -83,3 +83,62 @@ func TestAuthLifecycleAndRBAC(t *testing.T) {
 		t.Fatalf("expected rbac.denied audit, got %q", audits[0].Action)
 	}
 }
+
+func TestAPITokenBearerAuth(t *testing.T) {
+	conn, err := db.Open(filepath.Join(t.TempDir(), "tokens.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer conn.Close()
+
+	svc := NewService(conn, time.Hour, false)
+	ctx := context.Background()
+
+	admin, err := svc.CreateUser(ctx, "admin", "Administrator", "AdminPass123!", RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	raw, info, err := svc.CreateAPIToken(ctx, admin, "CI Token", RoleOperator, 30)
+	if err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	if raw == "" || info.ID == "" {
+		t.Fatalf("expected non-empty token and id")
+	}
+
+	opHandler := svc.RequireRole(RoleOperator, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	adminHandler := svc.RequireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Operator token passes operator endpoint
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	req.Header.Set("Authorization", "Bearer "+raw)
+	rec := httptest.NewRecorder()
+	opHandler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("operator token should get 200, got %d", rec.Code)
+	}
+
+	// Operator token is forbidden on admin endpoint
+	reqAdmin := httptest.NewRequest(http.MethodPost, "/api/v1/admin", nil)
+	reqAdmin.Header.Set("Authorization", "Bearer "+raw)
+	recAdmin := httptest.NewRecorder()
+	adminHandler(recAdmin, reqAdmin)
+	if recAdmin.Code != http.StatusForbidden {
+		t.Fatalf("operator token on admin endpoint should get 403, got %d", recAdmin.Code)
+	}
+
+	// Revoke token -> unauthorized
+	if err := svc.RevokeAPIToken(ctx, info.ID); err != nil {
+		t.Fatalf("RevokeAPIToken: %v", err)
+	}
+	recRevoked := httptest.NewRecorder()
+	opHandler(recRevoked, req)
+	if recRevoked.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked token should get 401, got %d", recRevoked.Code)
+	}
+}

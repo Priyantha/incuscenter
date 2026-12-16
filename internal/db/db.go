@@ -401,6 +401,65 @@ CREATE TABLE IF NOT EXISTS app_settings (
 	value TEXT NOT NULL DEFAULT '',
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+	id TEXT PRIMARY KEY,
+	user_id INTEGER NOT NULL,
+	name TEXT NOT NULL,
+	role TEXT NOT NULL,
+	token_prefix TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	expires_at DATETIME,
+	last_used_at DATETIME,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	url TEXT NOT NULL,
+	events TEXT NOT NULL DEFAULT '*',
+	secret_enc BLOB,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_status TEXT NOT NULL DEFAULT 'never',
+	last_fired_at DATETIME,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS affinity_rules (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	rule_type TEXT NOT NULL, -- 'host_affinity' or 'anti_affinity'
+	host_id TEXT NOT NULL DEFAULT '',
+	instances_json TEXT NOT NULL DEFAULT '[]',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS workload_leases (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	owner TEXT NOT NULL,
+	expires_at DATETIME NOT NULL,
+	action_on_expiry TEXT NOT NULL DEFAULT 'stop', -- 'stop' or 'notify'
+	status TEXT NOT NULL DEFAULT 'active',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(host_id, project, instance_name)
+);
+
+CREATE TABLE IF NOT EXISTS dr_runbooks (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	target_host_id TEXT NOT NULL,
+	steps_json TEXT NOT NULL DEFAULT '[]',
+	last_run_at DATETIME,
+	last_status TEXT NOT NULL DEFAULT 'never',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {

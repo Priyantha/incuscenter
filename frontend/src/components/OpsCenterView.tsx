@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Activity, Download, Mail, Play, Square, Plus, Trash2, CheckCircle2, Layers, Cpu } from 'lucide-react';
 import { api, formatBytes } from '../api';
 import { OpsP2Panel } from './OpsP2Panel';
+import { OpsP3Panel } from './OpsP3Panel';
 import type { HostSnapshot, Role } from '../types';
 
 interface OpsCenterViewProps {
@@ -13,7 +14,7 @@ interface OpsCenterViewProps {
 export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRole, onRefreshTasks }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
-  const [tab, setTab] = useState<'capacity' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
+  const [tab, setTab] = useState<'capacity' | 'governance' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
   const [drift, setDrift] = useState<Awaited<ReturnType<typeof api.complianceDrift>> | null>(null);
   const [blueprints, setBlueprints] = useState<Awaited<ReturnType<typeof api.selfServiceCatalog>>['blueprints']>([]);
   const [bpHostId, setBpHostId] = useState(snapshots[0]?.host.id || '');
@@ -89,6 +90,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
         <div className="flex gap-6 border-t border-slate-200 mt-4 pt-2 -mb-4 overflow-x-auto">
           {[
             { id: 'capacity', label: 'DRS & Capacity' },
+            { id: 'governance', label: 'Governance & Automation' },
             { id: 'drift', label: 'Fleet Drift' },
             { id: 'catalog', label: 'Self-Service Catalog' },
             { id: 'vapps', label: `vApps (${vapps.length})` },
@@ -583,6 +585,8 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
           </div>
         </form>
       )}
+
+      {tab === 'governance' && <OpsP3Panel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
 
       {tab === 'health' && <OpsP2Panel snapshots={snapshots} isAdmin={isAdmin} />}
     </div>

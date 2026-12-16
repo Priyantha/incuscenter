@@ -1290,7 +1290,35 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                     <td className="px-4 py-2.5 tabular-nums">{formatBytes(img.size)}</td>
                     <td className="px-4 py-2.5 font-mono text-slate-500">{img.fingerprint.slice(0, 12)}</td>
                     {canSync && (
-                      <td className="px-4 py-2.5 text-right">
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                        <button
+                          onClick={async () => {
+                            try {
+                              const invRes = await api.inventory();
+                              const others = (invRes.hosts || [])
+                                .map((s) => s.host)
+                                .filter((h) => h.id !== host.id && h.enabled);
+                              if (others.length === 0) {
+                                window.alert('No other enabled managed hosts available to distribute this image to.');
+                                return;
+                              }
+                              const alias = img.aliases?.[0]?.name || '';
+                              const targetNames = others.map((h) => h.name).join(', ');
+                              if (!window.confirm(`Distribute image ${alias || img.fingerprint.slice(0, 12)} to all other managed hosts (${targetNames})?`)) return;
+                              await api.distributeImage(host.id, img.fingerprint, {
+                                alias,
+                                target_host_ids: others.map((h) => h.id),
+                              });
+                              window.alert(`Image distribution started to ${others.length} host(s) (see Recent Tasks).`);
+                            } catch (err) {
+                              window.alert(err instanceof Error ? err.message : 'Image distribution failed');
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded border border-teal-300 bg-teal-50 hover:bg-teal-100 text-teal-900 font-semibold text-[11px] cursor-pointer"
+                          title="Distribute image to other managed hosts"
+                        >
+                          Distribute
+                        </button>
                         <button
                           onClick={async () => {
                             if (window.confirm(`Delete cached image ${img.fingerprint.slice(0, 12)}?`)) {

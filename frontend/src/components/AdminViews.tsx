@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime } from '../api';
 import { ScopedGrantsPanel } from './ScopedGrantsPanel';
+import { APITokensPanel } from './APITokensPanel';
 import type {
   AuditEntry,
   HostRecord,
@@ -1154,6 +1155,8 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
         </div>
 
         <ScopedGrantsPanel users={users} snapshots={snapshots} />
+
+        <APITokensPanel />
 
         {/* OIDC / SSO Authentication (ID01) */}
         <form onSubmit={handleSaveOIDC} className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">

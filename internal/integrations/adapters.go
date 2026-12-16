@@ -185,6 +185,53 @@ func QueryRedfish(ctx context.Context, cfg ClientConfig) (*RedfishTelemetry, err
 	return res, nil
 }
 
+// RedfishPowerAction sends a standard DMTF Redfish ComputerSystem.Reset action (HO08).
+// Valid resetTypes: On, ForceOff, GracefulShutdown, GracefulRestart, ForceRestart.
+func RedfishPowerAction(ctx context.Context, cfg ClientConfig, resetType string) error {
+	valid := map[string]bool{
+		"On": true, "ForceOff": true, "GracefulShutdown": true, "GracefulRestart": true, "ForceRestart": true,
+	}
+	if !valid[resetType] {
+		return fmt.Errorf("invalid Redfish ResetType %q", resetType)
+	}
+	base := strings.TrimRight(cfg.EndpointURL, "/")
+	client := newHTTPClient(cfg)
+
+	var sysCol struct {
+		Members []struct {
+			ODataID string `json:"@odata.id"`
+		} `json:"Members"`
+	}
+	if err := doGetJSON(ctx, client, base+"/redfish/v1/Systems", "", cfg.Username, cfg.Secret, &sysCol); err != nil {
+		return fmt.Errorf("redfish systems: %w", err)
+	}
+	if len(sysCol.Members) == 0 {
+		return fmt.Errorf("redfish: no computer systems found")
+	}
+
+	actionURL := base + strings.TrimRight(sysCol.Members[0].ODataID, "/") + "/Actions/ComputerSystem.Reset"
+	payload, _ := json.Marshal(map[string]string{"ResetType": resetType})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, actionURL, strings.NewReader(string(payload)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if cfg.Username != "" {
+		req.SetBasicAuth(cfg.Username, cfg.Secret)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("redfish reset HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
 // --- 2. Kubernetes REST API Adapter (KU01-KU09) ---
 
 type K8sNodeSummary struct {

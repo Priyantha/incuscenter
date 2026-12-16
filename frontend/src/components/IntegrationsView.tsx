@@ -220,6 +220,37 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ snapshots, u
                   </div>
                 </div>
 
+                {isAdmin && item.kind === 'redfish' && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100">
+                    <span className="text-[11px] font-semibold text-slate-500 mr-1">BMC Power:</span>
+                    {(
+                      [
+                        { action: 'On', label: 'Power On', cls: 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100' },
+                        { action: 'GracefulRestart', label: 'Graceful Reboot', cls: 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100' },
+                        { action: 'ForceRestart', label: 'Force Reset', cls: 'border-orange-300 bg-orange-50 text-orange-800 hover:bg-orange-100' },
+                        { action: 'GracefulShutdown', label: 'Shutdown', cls: 'border-red-300 bg-red-50 text-red-800 hover:bg-red-100' },
+                        { action: 'ForceOff', label: 'Force Off', cls: 'border-red-400 bg-red-100 text-red-900 hover:bg-red-200' },
+                      ] as const
+                    ).map((btn) => (
+                      <button
+                        key={btn.action}
+                        onClick={async () => {
+                          if (!window.confirm(`Send Redfish BMC "${btn.label}" (${btn.action}) to "${item.name}"?`)) return;
+                          try {
+                            await api.redfishPowerAction(item.id, btn.action);
+                            setMsg(`Redfish power command "${btn.action}" sent to ${item.name}.`);
+                          } catch (err) {
+                            setMsg(err instanceof Error ? err.message : 'Redfish power action failed');
+                          }
+                        }}
+                        className={`px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${btn.cls}`}
+                      >
+                        {btn.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 {live && !live.ok && (
                   <div className="p-2.5 rounded bg-red-50 border border-red-200 text-red-800 flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />

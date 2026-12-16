@@ -59,14 +59,37 @@ export const TagsView: React.FC<TagsViewProps> = ({ userRole }) => {
 
   return (
     <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-lg p-4">
-        <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-          <Tag className="w-5 h-5 text-teal-600" /> Tag Categories & Metadata
-        </h2>
-        <p className="text-xs text-slate-500 mt-0.5">
-          Organize hosts and workloads with vCenter-style tag categories. Single-cardinality categories enforce at most
-          one value per object (e.g. Environment, Cost Center, SLA Tier).
-        </p>
+      <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+            <Tag className="w-5 h-5 text-teal-600" /> Tag Categories &amp; Metadata
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Organize hosts and workloads with vCenter-style tag categories. Single-cardinality categories enforce at most
+            one value per object (e.g. Environment, Cost Center, SLA Tier).
+          </p>
+        </div>
+        {canOperate && (
+          <button
+            type="button"
+            onClick={async () => {
+              setMsg('Syncing central tags to Incus host metadata...');
+              try {
+                const res = await api.syncTagsToHosts();
+                setMsg(
+                  `Synced tags to ${res.synced} instance(s) via user.incuscenter.tags.${
+                    res.errors && res.errors.length > 0 ? ` (${res.errors.length} warning(s))` : ''
+                  }`
+                );
+              } catch (err) {
+                setMsg(err instanceof Error ? err.message : 'Tag sync failed');
+              }
+            }}
+            className="px-3 py-1.5 rounded border border-teal-300 bg-teal-50 hover:bg-teal-100 text-teal-900 text-xs font-semibold cursor-pointer"
+          >
+            Sync Tags to Incus Hosts
+          </button>
+        )}
       </div>
 
       {msg && <div className="text-xs bg-teal-50 border border-teal-200 text-teal-900 px-3.5 py-2 rounded">{msg}</div>}
