@@ -6,11 +6,17 @@ import { NotificationsPanel } from './NotificationsPanel';
 
 interface AlertsViewProps {
   userRole: Role;
+  initialTab?: 'alerts' | 'notifications';
   onUnreadChanged?: (count: number) => void;
 }
 
-export const AlertsView: React.FC<AlertsViewProps> = ({ userRole, onUnreadChanged }) => {
+export const AlertsView: React.FC<AlertsViewProps> = ({ userRole, initialTab = 'alerts', onUnreadChanged }) => {
+  const [activeTab, setActiveTab] = useState<'alerts' | 'notifications'>(initialTab);
   const [rules, setRules] = useState<AlertRule[]>([]);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
   const [events, setEvents] = useState<AlertEvent[]>([]);
   const [name, setName] = useState('');
   const [metric, setMetric] = useState<AlertRule['metric']>('storage_pool_pct');
@@ -54,19 +60,52 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ userRole, onUnreadChange
 
   return (
     <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-lg p-4 flex items-center justify-between">
+      <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <Bell className="w-5 h-5 text-amber-600" /> Alerts & Threshold Rules
+            <Bell className="w-5 h-5 text-amber-600" /> Alerts & Notifications
           </h1>
           <p className="text-xs text-slate-500">
-            Duration-filtered alert evaluation on every poll cycle with acknowledgement tracking and optional webhook notifications.
+            Threshold alert rules, active incidents, personal notification inbox, and 11-channel delivery connectors.
           </p>
         </div>
-        <button onClick={load} className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer">
-          <RefreshCw className="w-3.5 h-3.5" /> Refresh
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveTab('alerts')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+              activeTab === 'alerts'
+                ? 'bg-amber-50 text-amber-900 border border-amber-200'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            Alert Rules & Incidents ({events.filter((e) => e.status === 'firing').length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('notifications')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+              activeTab === 'notifications'
+                ? 'bg-teal-50 text-teal-900 border border-teal-200'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            Inbox, Subscriptions & Delivery Channels
+          </button>
+          <button
+            type="button"
+            onClick={load}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Refresh
+          </button>
+        </div>
       </div>
+
+      {activeTab === 'notifications' ? (
+        <NotificationsPanel userRole={userRole} onUnreadChanged={onUnreadChanged} />
+      ) : (
+        <>
 
       {/* Active & Recent Incidents */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -246,9 +285,8 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ userRole, onUnreadChange
           </table>
         </div>
       </div>
-
-      {/* Phase 25: In-App Inbox, Subscriptions & 11-Channel Delivery Engine */}
-      <NotificationsPanel userRole={userRole} onUnreadChanged={onUnreadChanged} />
+        </>
+      )}
     </div>
   );
 };

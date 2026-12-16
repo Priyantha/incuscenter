@@ -29,6 +29,7 @@ export const OpsP2Panel: React.FC<OpsP2PanelProps> = ({ snapshots, isAdmin }) =>
   const [updateInfo, setUpdateInfo] = useState<{
     current_version: string;
     latest_version: string;
+    is_dev_build?: boolean;
     update_available: boolean;
     release_url?: string;
     error?: string;
@@ -236,10 +237,18 @@ export const OpsP2Panel: React.FC<OpsP2PanelProps> = ({ snapshots, isAdmin }) =>
                 </span>
                 <span
                   className={`px-2 py-0.5 rounded-full font-semibold ${
-                    updateInfo.update_available ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'
+                    updateInfo.is_dev_build
+                      ? 'bg-indigo-100 text-indigo-800'
+                      : updateInfo.update_available
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-emerald-100 text-emerald-800'
                   }`}
                 >
-                  {updateInfo.update_available ? 'Update Available' : 'Up to Date'}
+                  {updateInfo.is_dev_build
+                    ? 'Dev / Main Build'
+                    : updateInfo.update_available
+                      ? 'Update Available'
+                      : 'Up to Date'}
                 </span>
               </div>
               {updateInfo.release_url && (

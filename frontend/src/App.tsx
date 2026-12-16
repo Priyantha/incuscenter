@@ -50,7 +50,7 @@ type MainRoute =
   | { kind: 'tags' }
   | { kind: 'ops' }
   | { kind: 'integrations' }
-  | { kind: 'alerts' }
+  | { kind: 'alerts'; tab?: 'alerts' | 'notifications' }
   | { kind: 'host'; hostId: string }
   | { kind: 'instance'; hostId: string; project: string; name: string }
   | { kind: 'admin'; section: 'hosts' | 'users' | 'audit' };
@@ -356,7 +356,7 @@ export function App() {
                   type="button"
                   onClick={() => {
                     setBellOpen(false);
-                    setRoute({ kind: 'alerts' });
+                    setRoute({ kind: 'alerts', tab: 'notifications' });
                   }}
                   className="w-full py-2 text-center text-xs font-semibold text-teal-700 bg-slate-50 hover:bg-slate-100 border-t border-slate-200 cursor-pointer"
                 >
@@ -853,7 +853,11 @@ export function App() {
           {route.kind === 'integrations' && <IntegrationsView snapshots={snapshots} userRole={user.role} />}
 
           {route.kind === 'alerts' && (
-            <AlertsView userRole={user.role} onUnreadChanged={(c) => setUnreadNotifs(c)} />
+            <AlertsView
+              userRole={user.role}
+              initialTab={route.tab || 'alerts'}
+              onUnreadChanged={(c) => setUnreadNotifs(c)}
+            />
           )}
 
           {route.kind === 'host' && activeHostSnap && (

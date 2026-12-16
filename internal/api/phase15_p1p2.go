@@ -16,7 +16,8 @@ import (
 	"incuscenter/internal/incus"
 )
 
-const currentIncusCenterVersion = "v0.1.0"
+// BuildVersion is injected at compile time via -ldflags "-X incuscenter/internal/api.BuildVersion=v0.3.0".
+var BuildVersion = "dev"
 
 // --- ID04 / ID05: Scoped Object Permissions (Per-Host / Per-Project RBAC Grants) ---
 
@@ -663,14 +664,14 @@ func (s *Server) handleUpdatePlannerCheck(w http.ResponseWriter, r *http.Request
 	client := &http.Client{Timeout: 8 * time.Second}
 	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "https://api.github.com/repos/"+repo+"/releases/latest", nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "IncusCenter/"+currentIncusCenterVersion)
+	req.Header.Set("User-Agent", "IncusCenter/"+BuildVersion)
 	resp, err := client.Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"current_version": currentIncusCenterVersion,
-			"latest_version":  currentIncusCenterVersion,
+			"current_version":  BuildVersion,
+			"latest_version":   BuildVersion,
 			"update_available": false,
-			"error":           err.Error(),
+			"error":            err.Error(),
 		})
 		return
 	}
@@ -685,12 +686,15 @@ func (s *Server) handleUpdatePlannerCheck(w http.ResponseWriter, r *http.Request
 	_ = json.NewDecoder(resp.Body).Decode(&gh)
 	latest := gh.TagName
 	if latest == "" {
-		latest = currentIncusCenterVersion
+		latest = BuildVersion
 	}
+	isDev := BuildVersion == "dev" || strings.HasPrefix(BuildVersion, "dev-") || strings.Contains(BuildVersion, "-g")
+	updateAvail := !isDev && latest != "" && latest != BuildVersion
 	writeJSON(w, http.StatusOK, map[string]any{
-		"current_version":  currentIncusCenterVersion,
+		"current_version":  BuildVersion,
 		"latest_version":   latest,
-		"update_available": latest != currentIncusCenterVersion,
+		"is_dev_build":     isDev,
+		"update_available": updateAvail,
 		"release_url":      gh.HTMLURL,
 		"published_at":     gh.PublishedAt,
 		"notes":            gh.Body,
@@ -726,7 +730,7 @@ func (s *Server) handleExportConfigBundle(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"schema_version": 1,
 		"exported_at":    time.Now().UTC().Format(time.RFC3339),
-		"version":        currentIncusCenterVersion,
+		"version":        BuildVersion,
 		"settings":       settings,
 		"alert_rules":    rules,
 	})
