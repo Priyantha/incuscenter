@@ -13,13 +13,13 @@ import (
 )
 
 func (s *Server) registerPhase25Routes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/notifications/inbox", s.authSvc.RequireRole(auth.RoleViewer, s.handleListNotificationInbox))
-	mux.HandleFunc("POST /api/v1/notifications/inbox/{id}/read", s.authSvc.RequireRole(auth.RoleViewer, s.handleMarkNotificationRead))
-	mux.HandleFunc("POST /api/v1/notifications/inbox/read-all", s.authSvc.RequireRole(auth.RoleViewer, s.handleMarkAllNotificationsRead))
-	mux.HandleFunc("GET /api/v1/notifications/inbox/export.csv", s.authSvc.RequireRole(auth.RoleViewer, s.handleExportNotificationInboxCSV))
+	mux.HandleFunc("GET /api/v1/notifications/inbox", s.authSvc.RequireAuthenticated(s.handleListNotificationInbox))
+	mux.HandleFunc("POST /api/v1/notifications/inbox/{id}/read", s.authSvc.RequireAuthenticated(s.handleMarkNotificationRead))
+	mux.HandleFunc("POST /api/v1/notifications/inbox/read-all", s.authSvc.RequireAuthenticated(s.handleMarkAllNotificationsRead))
+	mux.HandleFunc("GET /api/v1/notifications/inbox/export.csv", s.authSvc.RequireAuthenticated(s.handleExportNotificationInboxCSV))
 
-	mux.HandleFunc("GET /api/v1/notifications/subscriptions", s.authSvc.RequireRole(auth.RoleViewer, s.handleListSubscriptions))
-	mux.HandleFunc("PUT /api/v1/notifications/subscriptions", s.authSvc.RequireRole(auth.RoleViewer, s.handleSaveSubscription))
+	mux.HandleFunc("GET /api/v1/notifications/subscriptions", s.authSvc.RequireAuthenticated(s.handleListSubscriptions))
+	mux.HandleFunc("PUT /api/v1/notifications/subscriptions", s.authSvc.RequireAuthenticated(s.handleSaveSubscription))
 
 	mux.HandleFunc("GET /api/v1/notifications/channels", s.authSvc.RequireRole(auth.RoleViewer, s.handleListNotificationChannels))
 	mux.HandleFunc("POST /api/v1/notifications/channels", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveNotificationChannel))

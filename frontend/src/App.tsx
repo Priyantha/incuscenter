@@ -23,6 +23,7 @@ import {
   Moon,
   Sun,
   Shield,
+  Building2,
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime } from './api';
 import type { AlertEvent, HostSnapshot, Instance, TaskRecord, User } from './types';
@@ -40,6 +41,8 @@ import { OpsCenterView } from './components/OpsCenterView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { TotpSettingsModal } from './components/TotpSettingsModal';
 import { CommandPalette } from './components/CommandPalette';
+import { TenantsAdminView } from './components/TenantsAdminView';
+import { TenantSelfServicePortal } from './components/TenantSelfServicePortal';
 
 type SidebarView = 'hosts' | 'workloads' | 'storage' | 'networks';
 type MainRoute =
@@ -53,6 +56,7 @@ type MainRoute =
   | { kind: 'alerts'; tab?: 'alerts' | 'notifications' }
   | { kind: 'host'; hostId: string }
   | { kind: 'instance'; hostId: string; project: string; name: string }
+  | { kind: 'tenants' }
   | { kind: 'admin'; section: 'hosts' | 'users' | 'audit' };
 
 export function App() {
@@ -149,6 +153,7 @@ export function App() {
 
   useEffect(() => {
     if (!user) return;
+    if (user.role === 'tenant_admin' || user.role === 'tenant_user') return;
     loadData();
     const timer = setInterval(loadData, 15000);
 
@@ -258,6 +263,21 @@ export function App() {
         onAuthenticated={(u) => {
           setUser(u);
           setSetupRequired(false);
+        }}
+      />
+    );
+  }
+
+  if (user.role === 'tenant_admin' || user.role === 'tenant_user') {
+    return (
+      <TenantSelfServicePortal
+        user={user}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onUserUpdated={(u) => setUser(u)}
+        onLogout={async () => {
+          await api.logout();
+          setUser(null);
         }}
       />
     );
@@ -691,16 +711,28 @@ export function App() {
               <Settings className="w-3.5 h-3.5 text-slate-500" /> Hosts & Connectors
             </button>
             {user.role === 'admin' && (
-              <button
-                onClick={() => setRoute({ kind: 'admin', section: 'users' })}
-                className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded cursor-pointer ${
-                  route.kind === 'admin' && route.section === 'users'
-                    ? 'bg-teal-100 text-teal-900 font-semibold'
-                    : 'text-slate-700 hover:bg-slate-200/70'
-                }`}
-              >
-                <Users className="w-3.5 h-3.5 text-slate-500" /> Users, RBAC & Sessions
-              </button>
+              <>
+                <button
+                  onClick={() => setRoute({ kind: 'tenants' })}
+                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded cursor-pointer ${
+                    route.kind === 'tenants'
+                      ? 'bg-teal-100 text-teal-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-200/70'
+                  }`}
+                >
+                  <Building2 className="w-3.5 h-3.5 text-teal-600" /> Tenants &amp; Catalog
+                </button>
+                <button
+                  onClick={() => setRoute({ kind: 'admin', section: 'users' })}
+                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded cursor-pointer ${
+                    route.kind === 'admin' && route.section === 'users'
+                      ? 'bg-teal-100 text-teal-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-200/70'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5 text-slate-500" /> Users, RBAC & Sessions
+                </button>
+              </>
             )}
             <button
               onClick={() => setRoute({ kind: 'admin', section: 'audit' })}
@@ -897,6 +929,8 @@ export function App() {
               }
             />
           )}
+
+          {route.kind === 'tenants' && user.role === 'admin' && <TenantsAdminView snapshots={snapshots} />}
 
           {route.kind === 'admin' && (
             <AdminViews

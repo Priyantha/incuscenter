@@ -1919,6 +1919,216 @@ export const api = {
         sent_at?: string;
       }>;
     }>('/api/v1/notifications/outbox'),
+
+  // Phase 26: Multi-Tenancy, Service Catalog & Self-Service Portal
+  tenants: () =>
+    request<{
+      tenants: Array<{
+        id: number;
+        slug: string;
+        name: string;
+        status: 'active' | 'suspended';
+        contact_email: string;
+        notes: string;
+        created_at: string;
+        project_count: number;
+        user_count: number;
+        quotas?: {
+          tenant_id: number;
+          max_instances: number;
+          max_vcpu: number;
+          max_memory_mb: number;
+          max_disk_gb: number;
+          max_snapshots: number;
+          max_backups: number;
+          max_public_ips: number;
+          allow_vms: boolean;
+          allow_containers: boolean;
+          allow_oci: boolean;
+          allow_ovn: boolean;
+        };
+        usage?: { instances: number; vcpu: number; memory_mb: number; disk_gb: number };
+      }>;
+    }>('/api/v1/tenants'),
+  createTenant: (payload: { slug: string; name: string; contact_email?: string; notes?: string }) =>
+    request<{ id: number; slug: string; name: string }>('/api/v1/tenants', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTenant: (id: number, payload: { name: string; status: 'active' | 'suspended'; contact_email?: string; notes?: string }) =>
+    request<{ status: string }>(`/api/v1/tenants/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteTenant: (id: number) => request<{ deleted: number }>(`/api/v1/tenants/${id}`, { method: 'DELETE' }),
+  updateTenantQuotas: (
+    id: number,
+    payload: {
+      max_instances: number;
+      max_vcpu: number;
+      max_memory_mb: number;
+      max_disk_gb: number;
+      max_snapshots: number;
+      max_backups: number;
+      max_public_ips: number;
+      allow_vms: boolean;
+      allow_containers: boolean;
+      allow_oci: boolean;
+      allow_ovn: boolean;
+    },
+  ) => request<{ status: string }>(`/api/v1/tenants/${id}/quotas`, { method: 'PUT', body: JSON.stringify(payload) }),
+  tenantProjects: (id: number) =>
+    request<{
+      projects: Array<{
+        id: string;
+        tenant_id: number;
+        host_id: string;
+        host_name: string;
+        incus_project: string;
+        allowed_storage_pools: string[];
+        allowed_networks: string[];
+      }>;
+    }>(`/api/v1/tenants/${id}/projects`),
+  bindTenantProject: (
+    id: number,
+    payload: { host_id: string; incus_project: string; create_incus_project: boolean },
+  ) =>
+    request<{ id: string; provisioned: boolean }>(`/api/v1/tenants/${id}/projects`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  unbindTenantProject: (tenantId: number, bindingId: string) =>
+    request<{ deleted: string }>(`/api/v1/tenants/${tenantId}/projects/${encodeURIComponent(bindingId)}`, {
+      method: 'DELETE',
+    }),
+  createTenantUser: (
+    tenantId: number,
+    payload: { username: string; display_name: string; email?: string; password: string; role: 'tenant_admin' | 'tenant_user' },
+  ) =>
+    request<{ user: User }>(`/api/v1/tenants/${tenantId}/users`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  catalog: () =>
+    request<{
+      items: Array<{
+        id: string;
+        name: string;
+        category: 'iaas' | 'caas' | 'paas' | 'vps';
+        description: string;
+        workload_type: 'vm' | 'container' | 'oci' | 'compose';
+        image_source: string;
+        vcpu: number;
+        memory_mb: number;
+        disk_gb: number;
+        monthly_price_cents: number;
+        hourly_price_cents: number;
+        enabled: boolean;
+      }>;
+    }>('/api/v1/catalog'),
+  saveCatalogItem: (payload: {
+    id?: string;
+    name: string;
+    category: 'iaas' | 'caas' | 'paas' | 'vps';
+    description: string;
+    workload_type: 'vm' | 'container' | 'oci' | 'compose';
+    image_source: string;
+    vcpu: number;
+    memory_mb: number;
+    disk_gb: number;
+    monthly_price_cents: number;
+    hourly_price_cents: number;
+    enabled: boolean;
+  }) => request<{ item: { id: string } }>('/api/v1/catalog', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteCatalogItem: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/catalog/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  tenantMe: () =>
+    request<{
+      tenant: { id: number; slug: string; name: string; status: string; contact_email: string };
+      quotas: {
+        max_instances: number;
+        max_vcpu: number;
+        max_memory_mb: number;
+        max_disk_gb: number;
+        allow_vms: boolean;
+        allow_containers: boolean;
+        allow_oci: boolean;
+        allow_ovn: boolean;
+      };
+      usage: { instances: number; vcpu: number; memory_mb: number; disk_gb: number };
+      projects: Array<{ id: string; host_id: string; project: string }>;
+      instances: Array<{
+        host_id: string;
+        host_region: string;
+        project: string;
+        name: string;
+        status: string;
+        workload_kind: string;
+        type: string;
+        vcpu: number;
+        memory_mb: number;
+        disk_gb: number;
+        ip_addresses?: string[];
+        created_at: string;
+      }>;
+    }>('/api/v1/tenant/me'),
+  tenantDeploy: (payload: {
+    catalog_item_id: string;
+    host_id: string;
+    project: string;
+    name: string;
+    vcpu?: number;
+    memory_mb?: number;
+    disk_gb?: number;
+  }) =>
+    request<{ status: string; operation_id: string; name: string }>('/api/v1/tenant/deploy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  tenantInstanceState: (hostId: string, project: string, name: string, action: string, force = false) =>
+    request<{ operation_id: string }>(
+      `/api/v1/tenant/instances/${encodeURIComponent(hostId)}/${encodeURIComponent(project)}/${encodeURIComponent(name)}/state`,
+      { method: 'POST', body: JSON.stringify({ action, force }) },
+    ),
+  tenantDeleteInstance: (hostId: string, project: string, name: string) =>
+    request<{ operation_id: string }>(
+      `/api/v1/tenant/instances/${encodeURIComponent(hostId)}/${encodeURIComponent(project)}/${encodeURIComponent(name)}`,
+      { method: 'DELETE' },
+    ),
+  tenantTeam: () =>
+    request<{
+      members: Array<{ id: number; username: string; display_name: string; email: string; role: string; is_active: boolean; totp_enabled: boolean }>;
+      invitations: Array<{ id: string; email: string; role: string; invited_by: string; expires_at: string; accepted_at?: string }>;
+    }>('/api/v1/tenant/team'),
+  createTenantInvitation: (email: string, role: 'tenant_admin' | 'tenant_user') =>
+    request<{ id: string; invite_token: string; invite_url: string; expires_at: string }>('/api/v1/tenant/invitations', {
+      method: 'POST',
+      body: JSON.stringify({ email, role }),
+    }),
+  deleteTenantInvitation: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/tenant/invitations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  tenantOIDC: () =>
+    request<{
+      providers: Array<{ id: string; name: string; issuer_url: string; client_id: string; scopes: string; default_role: string; enabled: boolean }>;
+    }>('/api/v1/tenant/oidc'),
+  saveTenantOIDC: (payload: {
+    id?: string;
+    name: string;
+    issuer_url: string;
+    client_id: string;
+    client_secret?: string;
+    scopes?: string;
+    default_role: 'tenant_admin' | 'tenant_user';
+    enabled: boolean;
+  }) => request<{ id: string }>('/api/v1/tenant/oidc', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTenantOIDC: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/tenant/oidc/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  previewInvite: (token: string) =>
+    request<{ email: string; role: string; tenant_name: string; expires_at: string }>(
+      `/api/v1/auth/invite/${encodeURIComponent(token)}`,
+    ),
+  acceptInvite: (token: string, payload: { username: string; display_name: string; password: string }) =>
+    request<{ user: User }>(`/api/v1/auth/invite/${encodeURIComponent(token)}/accept`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

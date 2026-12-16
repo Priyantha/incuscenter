@@ -40,8 +40,13 @@ CREATE TABLE IF NOT EXISTS users (
 	username TEXT NOT NULL UNIQUE,
 	display_name TEXT NOT NULL,
 	password_hash TEXT NOT NULL,
-	role TEXT NOT NULL CHECK(role IN ('admin', 'operator', 'viewer')),
+	role TEXT NOT NULL CHECK(role IN ('admin', 'operator', 'viewer', 'tenant_admin', 'tenant_user')),
 	is_active INTEGER NOT NULL DEFAULT 1,
+	totp_enabled INTEGER NOT NULL DEFAULT 0,
+	totp_secret_enc TEXT NOT NULL DEFAULT '',
+	totp_enrolled_at DATETIME,
+	tenant_id INTEGER,
+	email TEXT NOT NULL DEFAULT '',
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	last_login_at DATETIME
 );
@@ -650,6 +655,87 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
 	sent_at DATETIME
 );
 CREATE INDEX IF NOT EXISTS idx_notification_outbox_pending ON notification_outbox(status, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS tenants (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	slug TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+	contact_email TEXT NOT NULL DEFAULT '',
+	notes TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS tenant_projects (
+	id TEXT PRIMARY KEY,
+	tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+	host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+	incus_project TEXT NOT NULL,
+	allowed_storage_pools_json TEXT NOT NULL DEFAULT '[]',
+	allowed_networks_json TEXT NOT NULL DEFAULT '[]',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(host_id, incus_project)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_projects_tenant ON tenant_projects(tenant_id);
+
+CREATE TABLE IF NOT EXISTS tenant_quotas (
+	tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+	max_instances INTEGER NOT NULL DEFAULT 10,
+	max_vcpu INTEGER NOT NULL DEFAULT 16,
+	max_memory_mb INTEGER NOT NULL DEFAULT 32768,
+	max_disk_gb INTEGER NOT NULL DEFAULT 250,
+	max_snapshots INTEGER NOT NULL DEFAULT 50,
+	max_backups INTEGER NOT NULL DEFAULT 20,
+	max_public_ips INTEGER NOT NULL DEFAULT 4,
+	allow_vms INTEGER NOT NULL DEFAULT 1,
+	allow_containers INTEGER NOT NULL DEFAULT 1,
+	allow_oci INTEGER NOT NULL DEFAULT 1,
+	allow_ovn INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS tenant_invitations (
+	id TEXT PRIMARY KEY,
+	tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+	email TEXT NOT NULL,
+	role TEXT NOT NULL CHECK(role IN ('tenant_admin', 'tenant_user')),
+	token_hash TEXT NOT NULL UNIQUE,
+	invited_by TEXT NOT NULL DEFAULT '',
+	expires_at DATETIME NOT NULL,
+	accepted_at DATETIME,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_invitations_tenant ON tenant_invitations(tenant_id);
+
+CREATE TABLE IF NOT EXISTS tenant_oidc_providers (
+	id TEXT PRIMARY KEY,
+	tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	issuer_url TEXT NOT NULL,
+	client_id TEXT NOT NULL,
+	client_secret_enc TEXT NOT NULL DEFAULT '',
+	scopes TEXT NOT NULL DEFAULT 'openid profile email',
+	default_role TEXT NOT NULL DEFAULT 'tenant_user' CHECK(default_role IN ('tenant_admin', 'tenant_user')),
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS service_catalog_items (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	category TEXT NOT NULL DEFAULT 'iaas' CHECK(category IN ('iaas', 'caas', 'paas', 'vps')),
+	description TEXT NOT NULL DEFAULT '',
+	workload_type TEXT NOT NULL DEFAULT 'container' CHECK(workload_type IN ('vm', 'container', 'oci', 'compose')),
+	image_source TEXT NOT NULL DEFAULT 'images:ubuntu/24.04',
+	compose_yaml TEXT NOT NULL DEFAULT '',
+	vcpu INTEGER NOT NULL DEFAULT 2,
+	memory_mb INTEGER NOT NULL DEFAULT 2048,
+	disk_gb INTEGER NOT NULL DEFAULT 20,
+	monthly_price_cents INTEGER NOT NULL DEFAULT 0,
+	hourly_price_cents INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {
@@ -661,9 +747,69 @@ func migrate(conn *sql.DB) error {
 		`ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN totp_enrolled_at DATETIME`,
+		`ALTER TABLE users ADD COLUMN tenant_id INTEGER`,
+		`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alterStmts {
 		_, _ = conn.Exec(stmt)
 	}
+	// Upgrade legacy users CHECK constraint if it doesn't yet permit tenant_admin/tenant_user.
+	var tblSQL string
+	if err := conn.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`).Scan(&tblSQL); err == nil {
+		if tblSQL != "" && !containsSubstring(tblSQL, "tenant_admin") {
+			if err := upgradeUsersRoleConstraint(conn); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func containsSubstring(s, sub string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+func upgradeUsersRoleConstraint(conn *sql.DB) error {
+	_, _ = conn.Exec(`PRAGMA foreign_keys = OFF`)
+	defer func() { _, _ = conn.Exec(`PRAGMA foreign_keys = ON`) }()
+	tx, err := conn.Begin()
+	if err != nil {
+		return err
+	}
+	stmts := []string{
+		`CREATE TABLE users_new (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			username TEXT NOT NULL UNIQUE,
+			display_name TEXT NOT NULL,
+			password_hash TEXT NOT NULL,
+			role TEXT NOT NULL CHECK(role IN ('admin', 'operator', 'viewer', 'tenant_admin', 'tenant_user')),
+			is_active INTEGER NOT NULL DEFAULT 1,
+			totp_enabled INTEGER NOT NULL DEFAULT 0,
+			totp_secret_enc TEXT NOT NULL DEFAULT '',
+			totp_enrolled_at DATETIME,
+			tenant_id INTEGER,
+			email TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			last_login_at DATETIME
+		)`,
+		`INSERT INTO users_new (id, username, display_name, password_hash, role, is_active, totp_enabled, totp_secret_enc, totp_enrolled_at, tenant_id, email, created_at, last_login_at)
+		 SELECT id, username, display_name, password_hash, role, is_active, COALESCE(totp_enabled,0), COALESCE(totp_secret_enc,''), totp_enrolled_at, tenant_id, COALESCE(email,''), created_at, last_login_at FROM users`,
+		`DROP TABLE users`,
+		`ALTER TABLE users_new RENAME TO users`,
+	}
+	for _, st := range stmts {
+		if _, err := tx.Exec(st); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("upgrade users table: %w", err)
+		}
+	}
+	return tx.Commit()
 }

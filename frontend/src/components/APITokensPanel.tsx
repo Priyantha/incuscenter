@@ -30,7 +30,7 @@ export const APITokensPanel: React.FC = () => {
     setMsg('');
     setCreatedToken('');
     try {
-      const res = await api.createAPIToken({ name: name.trim(), role, expires_in_days: days });
+      const res = await api.createAPIToken({ name: name.trim(), role: role as 'admin' | 'operator' | 'viewer', expires_in_days: days });
       setCreatedToken(res.token);
       setName('');
       load();

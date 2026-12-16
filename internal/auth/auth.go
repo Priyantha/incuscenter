@@ -23,12 +23,19 @@ const SessionCookieName = "incuscenter_session"
 type Role string
 
 const (
-	RoleAdmin    Role = "admin"
-	RoleOperator Role = "operator"
-	RoleViewer   Role = "viewer"
+	RoleAdmin       Role = "admin"
+	RoleOperator    Role = "operator"
+	RoleViewer      Role = "viewer"
+	RoleTenantAdmin Role = "tenant_admin"
+	RoleTenantUser  Role = "tenant_user"
 )
 
-// RoleLevel returns the privilege rank of a role.
+// IsTenantRole reports whether the role is scoped to a single tenant (default-denied on global provider routes).
+func IsTenantRole(r Role) bool {
+	return r == RoleTenantAdmin || r == RoleTenantUser
+}
+
+// RoleLevel returns the privilege rank of a global provider role (tenant roles return 0 so they are denied by default on global routes).
 func RoleLevel(r Role) int {
 	switch r {
 	case RoleAdmin:
@@ -42,9 +49,9 @@ func RoleLevel(r Role) int {
 	}
 }
 
-// ValidRole checks whether a role string is recognized.
+// ValidRole checks whether a role string is recognized (provider or tenant).
 func ValidRole(r Role) bool {
-	return RoleLevel(r) > 0
+	return RoleLevel(r) > 0 || IsTenantRole(r)
 }
 
 // User represents a portal account (never includes password hash in JSON).
@@ -52,7 +59,9 @@ type User struct {
 	ID          int64      `json:"id"`
 	Username    string     `json:"username"`
 	DisplayName string     `json:"display_name"`
+	Email       string     `json:"email,omitempty"`
 	Role        Role       `json:"role"`
+	TenantID    *int64     `json:"tenant_id,omitempty"`
 	IsActive    bool       `json:"is_active"`
 	TOTPEnabled bool       `json:"totp_enabled"`
 	CreatedAt   time.Time  `json:"created_at"`
@@ -139,21 +148,58 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, passwor
 	return s.GetUser(ctx, id)
 }
 
+// CreateTenantUser registers a tenant-scoped account bound to tenantID.
+func (s *Service) CreateTenantUser(ctx context.Context, username, displayName, email, password string, role Role, tenantID int64) (*User, error) {
+	username = strings.TrimSpace(strings.ToLower(username))
+	displayName = strings.TrimSpace(displayName)
+	email = strings.TrimSpace(strings.ToLower(email))
+	if username == "" {
+		return nil, errors.New("username is required")
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	if !IsTenantRole(role) {
+		return nil, fmt.Errorf("invalid tenant role %q", role)
+	}
+	if tenantID <= 0 {
+		return nil, errors.New("tenant_id is required")
+	}
+	hash, err := crypto.HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO users (username, display_name, email, password_hash, role, tenant_id, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)`,
+		username, displayName, email, hash, string(role), tenantID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create tenant user: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	return s.GetUser(ctx, id)
+}
+
 // GetUser fetches a user by ID.
 func (s *Service) GetUser(ctx context.Context, id int64) (*User, error) {
 	var u User
 	var role string
 	var active, totpEnabled int
+	var tenantID sql.NullInt64
 	var lastLogin sql.NullTime
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, username, display_name, role, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users WHERE id = ?`, id,
-	).Scan(&u.ID, &u.Username, &u.DisplayName, &role, &active, &totpEnabled, &u.CreatedAt, &lastLogin)
+		`SELECT id, username, display_name, COALESCE(email, ''), role, tenant_id, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users WHERE id = ?`, id,
+	).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &role, &tenantID, &active, &totpEnabled, &u.CreatedAt, &lastLogin)
 	if err != nil {
 		return nil, err
 	}
 	u.Role = Role(role)
 	u.IsActive = active == 1
 	u.TOTPEnabled = totpEnabled == 1
+	if tenantID.Valid {
+		tid := tenantID.Int64
+		u.TenantID = &tid
+	}
 	if lastLogin.Valid {
 		t := lastLogin.Time
 		u.LastLoginAt = &t
@@ -164,7 +210,7 @@ func (s *Service) GetUser(ctx context.Context, id int64) (*User, error) {
 // ListUsers returns all users ordered by username.
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, username, display_name, role, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users ORDER BY username ASC`,
+		`SELECT id, username, display_name, COALESCE(email, ''), role, tenant_id, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users ORDER BY username ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -176,13 +222,18 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 		var u User
 		var role string
 		var active, totpEnabled int
+		var tenantID sql.NullInt64
 		var lastLogin sql.NullTime
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &role, &active, &totpEnabled, &u.CreatedAt, &lastLogin); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &role, &tenantID, &active, &totpEnabled, &u.CreatedAt, &lastLogin); err != nil {
 			return nil, err
 		}
 		u.Role = Role(role)
 		u.IsActive = active == 1
 		u.TOTPEnabled = totpEnabled == 1
+		if tenantID.Valid {
+			tid := tenantID.Int64
+			u.TenantID = &tid
+		}
 		if lastLogin.Valid {
 			t := lastLogin.Time
 			u.LastLoginAt = &t
@@ -232,13 +283,14 @@ func (s *Service) UpdateUser(ctx context.Context, id int64, displayName string, 
 func (s *Service) VerifyCredentials(ctx context.Context, username, password string) (*User, error) {
 	username = strings.TrimSpace(strings.ToLower(username))
 	var id int64
-	var displayName, hash, role string
+	var displayName, email, hash, role string
 	var active, totpEnabled int
+	var tenantID sql.NullInt64
 	var createdAt time.Time
 	var lastLogin sql.NullTime
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, display_name, password_hash, role, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users WHERE username = ?`, username,
-	).Scan(&id, &displayName, &hash, &role, &active, &totpEnabled, &createdAt, &lastLogin)
+		`SELECT id, display_name, COALESCE(email, ''), password_hash, role, tenant_id, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users WHERE username = ?`, username,
+	).Scan(&id, &displayName, &email, &hash, &role, &tenantID, &active, &totpEnabled, &createdAt, &lastLogin)
 	if err != nil || active != 1 || !crypto.VerifyPassword(password, hash) {
 		return nil, errors.New("invalid username or password")
 	}
@@ -246,10 +298,15 @@ func (s *Service) VerifyCredentials(ctx context.Context, username, password stri
 		ID:          id,
 		Username:    username,
 		DisplayName: displayName,
+		Email:       email,
 		Role:        Role(role),
 		IsActive:    true,
 		TOTPEnabled: totpEnabled == 1,
 		CreatedAt:   createdAt,
+	}
+	if tenantID.Valid {
+		tid := tenantID.Int64
+		u.TenantID = &tid
 	}
 	if lastLogin.Valid {
 		t := lastLogin.Time
@@ -349,15 +406,16 @@ func (s *Service) ValidateSession(ctx context.Context, rawToken string) (*User, 
 	var u User
 	var role string
 	var active, totpEnabled int
+	var tenantID sql.NullInt64
 	var expiresAt time.Time
 	var lastLogin sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
-		SELECT s.id, s.expires_at, u.id, u.username, u.display_name, u.role, u.is_active, COALESCE(u.totp_enabled, 0), u.created_at, u.last_login_at
+		SELECT s.id, s.expires_at, u.id, u.username, u.display_name, COALESCE(u.email, ''), u.role, u.tenant_id, u.is_active, COALESCE(u.totp_enabled, 0), u.created_at, u.last_login_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ?
 	`, crypto.HashToken(rawToken)).Scan(
-		&sessionID, &expiresAt, &u.ID, &u.Username, &u.DisplayName, &role, &active, &totpEnabled, &u.CreatedAt, &lastLogin,
+		&sessionID, &expiresAt, &u.ID, &u.Username, &u.DisplayName, &u.Email, &role, &tenantID, &active, &totpEnabled, &u.CreatedAt, &lastLogin,
 	)
 	if err != nil {
 		return nil, "", errors.New("invalid session")
@@ -369,6 +427,10 @@ func (s *Service) ValidateSession(ctx context.Context, rawToken string) (*User, 
 	u.Role = Role(role)
 	u.IsActive = true
 	u.TOTPEnabled = totpEnabled == 1
+	if tenantID.Valid {
+		tid := tenantID.Int64
+		u.TenantID = &tid
+	}
 	if lastLogin.Valid {
 		t := lastLogin.Time
 		u.LastLoginAt = &t
@@ -507,36 +569,80 @@ func SessionIDFromContext(ctx context.Context) string {
 	return id
 }
 
-// RequireRole wraps an http.HandlerFunc and enforces authentication and minimum RBAC role.
+func (s *Service) authenticateRequest(w http.ResponseWriter, r *http.Request) (*User, string, bool) {
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+		rawTok := strings.TrimSpace(authHdr[7:])
+		user, sessionID, err := s.ValidateAPIToken(r.Context(), rawTok)
+		if err != nil {
+			writeAuthError(w, http.StatusUnauthorized, "API token invalid or expired")
+			return nil, "", false
+		}
+		return user, sessionID, true
+	}
+	cookie, cErr := r.Cookie(SessionCookieName)
+	if cErr != nil || cookie.Value == "" {
+		writeAuthError(w, http.StatusUnauthorized, "authentication required")
+		return nil, "", false
+	}
+	user, sessionID, err := s.ValidateSession(r.Context(), cookie.Value)
+	if err != nil {
+		writeAuthError(w, http.StatusUnauthorized, "session invalid or expired")
+		return nil, "", false
+	}
+	return user, sessionID, true
+}
+
+// RequireAuthenticated allows any active authenticated user (provider or tenant).
+func (s *Service) RequireAuthenticated(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, sessionID, ok := s.authenticateRequest(w, r)
+		if !ok {
+			return
+		}
+		ctx := context.WithValue(r.Context(), userCtxKey, user)
+		ctx = context.WithValue(ctx, sessionCtxKey, sessionID)
+		next(w, r.WithContext(ctx))
+	}
+}
+
+// RequireRole wraps an http.HandlerFunc and enforces authentication and minimum global provider RBAC role.
+// Tenant roles are denied by default (RoleLevel == 0) to guarantee zero-leak isolation.
 func (s *Service) RequireRole(minRole Role, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var user *User
-		var sessionID string
-		var err error
-
-		// ID10: Support Authorization: Bearer <token> scoped API tokens alongside HttpOnly session cookies
-		if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
-			rawTok := strings.TrimSpace(authHdr[7:])
-			user, sessionID, err = s.ValidateAPIToken(r.Context(), rawTok)
-			if err != nil {
-				writeAuthError(w, http.StatusUnauthorized, "API token invalid or expired")
-				return
-			}
-		} else {
-			cookie, cErr := r.Cookie(SessionCookieName)
-			if cErr != nil || cookie.Value == "" {
-				writeAuthError(w, http.StatusUnauthorized, "authentication required")
-				return
-			}
-			user, sessionID, err = s.ValidateSession(r.Context(), cookie.Value)
-			if err != nil {
-				writeAuthError(w, http.StatusUnauthorized, "session invalid or expired")
-				return
-			}
+		user, sessionID, ok := s.authenticateRequest(w, r)
+		if !ok {
+			return
 		}
 		if RoleLevel(user.Role) < RoleLevel(minRole) {
 			s.RecordAudit(r.Context(), user, "rbac.denied", "http", r.Method+" "+r.URL.Path, "denied", map[string]string{
 				"required_role": string(minRole),
+				"actual_role":   string(user.Role),
+			})
+			writeAuthError(w, http.StatusForbidden, "insufficient permissions")
+			return
+		}
+		ctx := context.WithValue(r.Context(), userCtxKey, user)
+		ctx = context.WithValue(ctx, sessionCtxKey, sessionID)
+		next(w, r.WithContext(ctx))
+	}
+}
+
+// RequireTenantOrRole permits either a global role >= minGlobalRole OR a tenant role (optionally restricted to tenant_admin).
+func (s *Service) RequireTenantOrRole(minGlobalRole Role, tenantAdminOnly bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, sessionID, ok := s.authenticateRequest(w, r)
+		if !ok {
+			return
+		}
+		allowed := RoleLevel(user.Role) >= RoleLevel(minGlobalRole)
+		if !allowed && IsTenantRole(user.Role) && user.TenantID != nil && *user.TenantID > 0 {
+			if !tenantAdminOnly || user.Role == RoleTenantAdmin {
+				allowed = true
+			}
+		}
+		if !allowed {
+			s.RecordAudit(r.Context(), user, "rbac.denied", "http", r.Method+" "+r.URL.Path, "denied", map[string]string{
+				"required_role": string(minGlobalRole),
 				"actual_role":   string(user.Role),
 			})
 			writeAuthError(w, http.StatusForbidden, "insufficient permissions")

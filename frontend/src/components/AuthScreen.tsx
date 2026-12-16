@@ -34,6 +34,31 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [pendingUser, setPendingUser] = useState<User | null>(null);
   const [copiedCodes, setCopiedCodes] = useState(false);
 
+  // Tenant invitation acceptance (?invite=<token>)
+  const [inviteToken, setInviteToken] = useState<string>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('invite') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [inviteInfo, setInviteInfo] = useState<{ email: string; role: string; tenant_name: string } | null>(null);
+
+  useEffect(() => {
+    if (!inviteToken) return;
+    api
+      .previewInvite(inviteToken)
+      .then((res) => {
+        setInviteInfo(res);
+        setUsername(res.email.split('@')[0] || '');
+        setDisplayName(res.email.split('@')[0] || '');
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Invitation link is invalid or expired');
+        setInviteToken('');
+      });
+  }, [inviteToken]);
+
   useEffect(() => {
     if (!enrollUri) {
       setQrDataUrl('');
@@ -49,6 +74,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setError('');
     setBusy(true);
     try {
+      if (inviteToken && inviteInfo) {
+        const res = await api.acceptInvite(inviteToken, { username, display_name: displayName, password });
+        window.history.replaceState({}, '', '/');
+        onAuthenticated(res.user);
+        return;
+      }
       if (setupRequired) {
         const res = await api.setup(username, displayName, password);
         onAuthenticated(res.user);
@@ -127,9 +158,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 ? 'Two-Factor Authentication is required by administrator policy. Scan the QR code to continue.'
                 : totpStep === 'recovery_display'
                   ? 'Save these single-use recovery codes in a safe place before continuing.'
-                  : setupRequired
-                    ? 'Create the initial Administrator account to secure your IncusCenter server.'
-                    : 'Sign in with your IncusCenter account to manage hosts, containers, and VMs.'}
+                  : inviteInfo
+                    ? `You have been invited to join ${inviteInfo.tenant_name} (${inviteInfo.email}) as ${inviteInfo.role.replace('_', ' ')}. Create your credentials below.`
+                    : setupRequired
+                      ? 'Create the initial Administrator account to secure your IncusCenter server.'
+                      : 'Sign in with your IncusCenter account to manage hosts, containers, and VMs.'}
           </p>
         </div>
 
@@ -251,7 +284,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               />
             </div>
 
-            {setupRequired && (
+            {(setupRequired || Boolean(inviteInfo)) && (
               <div>
                 <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wide mb-1">
                   Display Name
@@ -274,10 +307,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <input
                   type="password"
                   required
-                  minLength={setupRequired ? 8 : 1}
+                  minLength={setupRequired || Boolean(inviteInfo) ? 8 : 1}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={setupRequired ? 'Minimum 8 characters' : '••••••••'}
+                  placeholder={setupRequired || Boolean(inviteInfo) ? 'Minimum 8 characters' : '••••••••'}
                   className="w-full px-3 py-2 pr-9 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500"
                 />
                 <Lock className="w-4 h-4 text-slate-400 absolute right-3 top-2.5" />
@@ -290,7 +323,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               className="w-full py-2.5 px-4 bg-[#087363] hover:bg-[#065d51] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
               <Shield className="w-4 h-4" />
-              {busy ? 'Authenticating...' : setupRequired ? 'Create Admin Account' : 'Sign In'}
+              {busy
+                ? 'Authenticating...'
+                : inviteInfo
+                  ? 'Accept Invitation & Join Tenant'
+                  : setupRequired
+                    ? 'Create Admin Account'
+                    : 'Sign In'}
             </button>
 
             {!setupRequired && oidcEnabled && (

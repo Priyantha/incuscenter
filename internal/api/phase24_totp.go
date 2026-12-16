@@ -17,11 +17,11 @@ const settingRequireTOTPLocal = "require_totp_local"
 
 func (s *Server) registerPhase24Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/login/totp", s.handleLoginTOTP)
-	mux.HandleFunc("GET /api/v1/auth/totp/status", s.authSvc.RequireRole(auth.RoleViewer, s.handleTOTPStatus))
-	mux.HandleFunc("POST /api/v1/auth/totp/enroll/start", s.authSvc.RequireRole(auth.RoleViewer, s.handleTOTPEnrollStart))
-	mux.HandleFunc("POST /api/v1/auth/totp/enroll/confirm", s.authSvc.RequireRole(auth.RoleViewer, s.handleTOTPEnrollConfirm))
-	mux.HandleFunc("POST /api/v1/auth/totp/disable", s.authSvc.RequireRole(auth.RoleViewer, s.handleTOTPDisable))
-	mux.HandleFunc("POST /api/v1/auth/totp/recovery-codes/regenerate", s.authSvc.RequireRole(auth.RoleViewer, s.handleTOTPRegenerateRecovery))
+	mux.HandleFunc("GET /api/v1/auth/totp/status", s.authSvc.RequireAuthenticated(s.handleTOTPStatus))
+	mux.HandleFunc("POST /api/v1/auth/totp/enroll/start", s.authSvc.RequireAuthenticated(s.handleTOTPEnrollStart))
+	mux.HandleFunc("POST /api/v1/auth/totp/enroll/confirm", s.authSvc.RequireAuthenticated(s.handleTOTPEnrollConfirm))
+	mux.HandleFunc("POST /api/v1/auth/totp/disable", s.authSvc.RequireAuthenticated(s.handleTOTPDisable))
+	mux.HandleFunc("POST /api/v1/auth/totp/recovery-codes/regenerate", s.authSvc.RequireAuthenticated(s.handleTOTPRegenerateRecovery))
 	mux.HandleFunc("GET /api/v1/auth/totp/policy", s.authSvc.RequireRole(auth.RoleAdmin, s.handleGetTOTPPolicy))
 	mux.HandleFunc("PUT /api/v1/auth/totp/policy", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateTOTPPolicy))
 	mux.HandleFunc("POST /api/v1/users/{id}/totp/reset", s.authSvc.RequireRole(auth.RoleAdmin, s.handleAdminResetUserTOTP))

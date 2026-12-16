@@ -1,6 +1,6 @@
 // Shared TypeScript models matching the IncusCenter Go REST API.
 
-export type Role = 'admin' | 'operator' | 'viewer';
+export type Role = 'admin' | 'operator' | 'viewer' | 'tenant_admin' | 'tenant_user';
 export type TransportType = 'ssh_unix' | 'mtls' | 'demo';
 export type WorkloadKind = 'vm' | 'container' | 'oci';
 
@@ -8,7 +8,9 @@ export interface User {
   id: number;
   username: string;
   display_name: string;
+  email?: string;
   role: Role;
+  tenant_id?: number;
   is_active: boolean;
   totp_enabled?: boolean;
   created_at: string;
