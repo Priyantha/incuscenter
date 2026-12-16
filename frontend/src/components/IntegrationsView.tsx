@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plug, Plus, Trash2, RefreshCw, Cpu, HardDrive, Layers, AlertTriangle } from 'lucide-react';
 import { api } from '../api';
+import { RedfishAdvancedPanel } from './RedfishAdvancedPanel';
 import type { HostSnapshot, Role } from '../types';
 
 interface IntegrationsViewProps {
@@ -249,6 +250,15 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ snapshots, u
                       </button>
                     ))}
                   </div>
+                )}
+
+                {item.kind === 'redfish' && (
+                  <RedfishAdvancedPanel
+                    integrationId={item.id}
+                    integrationName={item.name}
+                    isAdmin={isAdmin}
+                    onMessage={setMsg}
+                  />
                 )}
 
                 {live && !live.ok && (

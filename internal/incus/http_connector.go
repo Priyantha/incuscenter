@@ -623,13 +623,16 @@ func (c *HTTPConnector) CreateInstance(ctx context.Context, spec InstanceCreateS
 	}
 
 	devices := map[string]map[string]string{}
-	if spec.Pool != "" || spec.RootSize != "" {
+	if spec.Pool != "" || spec.RootSize != "" || (spec.Type == "virtual-machine" && spec.RootDiskBus != "") {
 		rootDev := map[string]string{"type": "disk", "path": "/"}
 		if spec.Pool != "" {
 			rootDev["pool"] = spec.Pool
 		}
 		if spec.RootSize != "" {
 			rootDev["size"] = spec.RootSize
+		}
+		if spec.Type == "virtual-machine" && (spec.RootDiskBus == "virtio-scsi" || spec.RootDiskBus == "virtio-blk" || spec.RootDiskBus == "nvme") {
+			rootDev["io.bus"] = spec.RootDiskBus
 		}
 		devices["root"] = rootDev
 	}

@@ -435,6 +435,7 @@ type InstanceCreateSpec struct {
 	Profiles          []string `json:"profiles"`
 	Pool              string   `json:"pool"`
 	RootSize          string   `json:"root_size,omitempty"`
+	RootDiskBus       string   `json:"root_disk_bus,omitempty"` // HW07: virtio-scsi, virtio-blk, or nvme (VMs)
 	Network           string   `json:"network,omitempty"`
 	StaticIPv4        string   `json:"static_ipv4,omitempty"`
 	CPULimit          string   `json:"cpu_limit,omitempty"`

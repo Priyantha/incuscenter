@@ -16,6 +16,7 @@ import {
   LifeBuoy,
 } from 'lucide-react';
 import { api, formatRelativeTime } from '../api';
+import { FleetOSPoliciesPanel } from './FleetOSPoliciesPanel';
 import type { HostSnapshot, Role } from '../types';
 
 interface OpsP3PanelProps {
@@ -27,7 +28,7 @@ interface OpsP3PanelProps {
 export const OpsP3Panel: React.FC<OpsP3PanelProps> = ({ snapshots, userRole, onRefreshTasks }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
-  const [subTab, setSubTab] = useState<'forecast' | 'showback' | 'affinity' | 'leases' | 'dr' | 'webhooks' | 'policies'>('forecast');
+  const [subTab, setSubTab] = useState<'forecast' | 'showback' | 'affinity' | 'leases' | 'dr' | 'webhooks' | 'policies' | 'fleet_os'>('forecast');
   const [msg, setMsg] = useState('');
 
   // Capacity Forecast
@@ -144,6 +145,7 @@ export const OpsP3Panel: React.FC<OpsP3PanelProps> = ({ snapshots, userRole, onR
           { id: 'dr', label: 'DR Failover Runbooks', icon: LifeBuoy },
           { id: 'webhooks', label: 'Outbound Webhooks', icon: Webhook },
           { id: 'policies', label: 'Governance Policies', icon: ShieldCheck },
+          { id: 'fleet_os', label: 'Host OS & Firewall Policies', icon: ShieldCheck },
         ].map((t) => {
           const Icon = t.icon;
           return (
@@ -880,6 +882,8 @@ export const OpsP3Panel: React.FC<OpsP3PanelProps> = ({ snapshots, userRole, onR
       )}
 
       {/* Governance Policies */}
+      {subTab === 'fleet_os' && <FleetOSPoliciesPanel userRole={userRole} />}
+
       {subTab === 'policies' && (
         <form
           onSubmit={async (e) => {

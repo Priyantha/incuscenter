@@ -18,6 +18,7 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
   const [localFingerprint, setLocalFingerprint] = useState('');
   const [pool, setPool] = useState(snapshot.storage_pools[0]?.name || '');
   const [rootSize, setRootSize] = useState('20GiB');
+  const [rootDiskBus, setRootDiskBus] = useState<'virtio-scsi' | 'virtio-blk' | 'nvme'>('virtio-scsi');
   const [network, setNetwork] = useState(snapshot.networks[0]?.name || '');
   const [staticIPv4, setStaticIPv4] = useState('');
   const [cpuLimit, setCpuLimit] = useState('2');
@@ -65,6 +66,7 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
         profiles: ['default'],
         pool,
         root_size: rootSize.trim() || undefined,
+        root_disk_bus: workloadType === 'virtual-machine' ? rootDiskBus : undefined,
         network: network || undefined,
         static_ipv4: staticIPv4.trim() || undefined,
         cpu_limit: cpuLimit.trim() || undefined,
@@ -323,6 +325,23 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
               />
             </div>
           </div>
+
+          {workloadType === 'virtual-machine' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">VM Disk Controller / Bus</label>
+                <select
+                  value={rootDiskBus}
+                  onChange={(e) => setRootDiskBus(e.target.value as 'virtio-scsi' | 'virtio-blk' | 'nvme')}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white font-mono"
+                >
+                  <option value="virtio-scsi">virtio-scsi (Default, TRIM/discard, scalable)</option>
+                  <option value="virtio-blk">virtio-blk (Lowest overhead / latency)</option>
+                  <option value="nvme">nvme (PCIe NVMe — native Windows &amp; Linux driver)</option>
+                </select>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>

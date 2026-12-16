@@ -1167,6 +1167,175 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reset_type: resetType }),
     }),
+
+  // Phase 17: Host OS Config, Host Services & Firewall, Fleet Policies, Redfish Boot/Firmware/Power History, Dqlite Quorum Recovery, PCI Hardware Profiles
+  getHostOSConfig: (hostId: string) =>
+    request<{
+      hostname: string;
+      timezone: string;
+      ntp_enabled: boolean;
+      ntp_synced: boolean;
+      dns_servers: string[];
+      sysctls: Record<string, string>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/os-config`),
+  patchHostOSConfig: (
+    hostId: string,
+    payload: { hostname?: string; timezone?: string; ntp_enabled?: boolean; sysctls?: Record<string, string> }
+  ) =>
+    request<{ status: string; output?: string; error?: string; manual_command?: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/os-config`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  listHostServices: (hostId: string) =>
+    request<{
+      services: Array<{ unit: string; load: string; active: string; sub: string; description: string }>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/os-services`),
+  hostServiceAction: (hostId: string, unit: string, action: 'start' | 'stop' | 'restart' | 'reload' | 'enable' | 'disable') =>
+    request<{ status: string; output?: string; error?: string; manual_command?: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/os-services/${encodeURIComponent(unit)}/action`,
+      { method: 'POST', body: JSON.stringify({ action }) }
+    ),
+  getHostFirewall: (hostId: string) =>
+    request<{ backend: string; raw: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/os-firewall`),
+
+  listFleetServicePolicies: () =>
+    request<{
+      policies: Array<{
+        id: string;
+        service_name: string;
+        desired_state: 'active' | 'inactive';
+        desired_enabled: 'enabled' | 'disabled' | 'any';
+        description: string;
+      }>;
+    }>('/api/v1/fleet/service-policies'),
+  createFleetServicePolicy: (payload: {
+    service_name: string;
+    desired_state: 'active' | 'inactive';
+    desired_enabled?: 'enabled' | 'disabled' | 'any';
+    description?: string;
+  }) => request<{ id: string }>('/api/v1/fleet/service-policies', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteFleetServicePolicy: (id: string) =>
+    request<{ status: string }>(`/api/v1/fleet/service-policies/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  auditFleetServices: (enforce: boolean, hostIds?: string[]) =>
+    request<{
+      results: Array<{
+        host_id: string;
+        host_name: string;
+        service_name: string;
+        desired: string;
+        actual: string;
+        compliant: boolean;
+        remediated: boolean;
+        error?: string;
+      }>;
+    }>('/api/v1/fleet/service-policies/audit', {
+      method: 'POST',
+      body: JSON.stringify({ enforce, host_ids: hostIds }),
+    }),
+
+  listFleetFirewallRules: () =>
+    request<{
+      rules: Array<{
+        id: string;
+        name: string;
+        direction: 'in' | 'out';
+        action: 'allow' | 'deny';
+        protocol: 'tcp' | 'udp' | 'any';
+        port: string;
+        source_cidr: string;
+        comment: string;
+        enabled: boolean;
+      }>;
+    }>('/api/v1/fleet/firewall-rules'),
+  createFleetFirewallRule: (payload: {
+    name: string;
+    direction: 'in' | 'out';
+    action: 'allow' | 'deny';
+    protocol: 'tcp' | 'udp' | 'any';
+    port?: string;
+    source_cidr?: string;
+    comment?: string;
+  }) => request<{ id: string }>('/api/v1/fleet/firewall-rules', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteFleetFirewallRule: (id: string) =>
+    request<{ status: string }>(`/api/v1/fleet/firewall-rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  enforceFleetFirewall: (dryRun: boolean, hostIds?: string[]) =>
+    request<{
+      dry_run?: boolean;
+      commands: string[];
+      outcomes?: Array<{ host_id: string; host_name: string; applied: number; status: string; error?: string }>;
+    }>('/api/v1/fleet/firewall-rules/enforce', {
+      method: 'POST',
+      body: JSON.stringify({ dry_run: dryRun, host_ids: hostIds }),
+    }),
+
+  redfishBootOverride: (
+    id: string,
+    target: 'None' | 'Pxe' | 'Cd' | 'Usb' | 'Hdd' | 'BiosSetup',
+    enabled: 'Once' | 'Continuous' | 'Disabled'
+  ) =>
+    request<{ status: string; target: string; enabled: string }>(
+      `/api/v1/integrations/${encodeURIComponent(id)}/redfish/boot`,
+      { method: 'POST', body: JSON.stringify({ target, enabled }) }
+    ),
+  redfishFirmwareInventory: (id: string) =>
+    request<{ firmware: Array<{ id: string; name: string; version: string; updateable: boolean; health: string }> }>(
+      `/api/v1/integrations/${encodeURIComponent(id)}/redfish/firmware`
+    ),
+  redfishFirmwareUpdate: (id: string, imageURI: string) =>
+    request<{ status: string }>(`/api/v1/integrations/${encodeURIComponent(id)}/redfish/firmware-update`, {
+      method: 'POST',
+      body: JSON.stringify({ image_uri: imageURI }),
+    }),
+  redfishSamplePower: (id: string) =>
+    request<{ watts: number; ts: string }>(`/api/v1/integrations/${encodeURIComponent(id)}/redfish/power-sample`, {
+      method: 'POST',
+    }),
+  redfishPowerHistory: (id: string) =>
+    request<{
+      samples: Array<{ ts: string; watts: number }>;
+      avg_watts: number;
+      monthly_kwh: number;
+      monthly_co2_kg: number;
+      monthly_cost_eur: number;
+    }>(`/api/v1/integrations/${encodeURIComponent(id)}/redfish/power-history`),
+
+  clusterQuorumStatus: (hostId: string) =>
+    request<{ ssh_supported: boolean; database_output?: string; runbook: string[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/quorum-status`
+    ),
+  clusterQuorumRecover: (hostId: string, confirmation: string, survivingHostIds: string[]) =>
+    request<{ status: string; logs: string[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/cluster/quorum-recover`,
+      { method: 'POST', body: JSON.stringify({ confirmation, surviving_host_ids: survivingHostIds }) }
+    ),
+
+  listHardwareProfiles: (hostId: string, project = 'default') =>
+    request<{
+      profiles: Array<{
+        name: string;
+        description: string;
+        devices: Record<string, Record<string, string>>;
+        used_by: string[];
+      }>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/hardware-profiles?project=${encodeURIComponent(project)}`),
+  createHardwareProfile: (
+    hostId: string,
+    payload: {
+      project?: string;
+      name: string;
+      description?: string;
+      devices: Array<{ name: string; type: 'pci' | 'gpu'; address: string }>;
+    }
+  ) =>
+    request<{ name: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/hardware-profiles`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteHardwareProfile: (hostId: string, name: string, project = 'default') =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/hardware-profiles/${encodeURIComponent(name)}?project=${encodeURIComponent(project)}`,
+      { method: 'DELETE' }
+    ),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

@@ -448,6 +448,7 @@ export interface InstanceCreateSpec {
   profiles: string[];
   pool: string;
   root_size?: string;
+  root_disk_bus?: 'virtio-scsi' | 'virtio-blk' | 'nvme';
   network?: string;
   static_ipv4?: string;
   cpu_limit?: string;

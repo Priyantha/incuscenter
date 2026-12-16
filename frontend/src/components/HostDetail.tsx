@@ -24,6 +24,8 @@ import { ImportVMModal } from './ImportVMModal';
 import { StorageBucketsPanel } from './StorageBucketsPanel';
 import { OVNAdvancedPanel } from './OVNAdvancedPanel';
 import { HostTrafficAndLACPPanel } from './HostTrafficAndLACPPanel';
+import { HostOSPanel } from './HostOSPanel';
+import { HardwareProfilesPanel } from './HardwareProfilesPanel';
 
 interface HostDetailProps {
   snapshot: HostSnapshot;
@@ -33,7 +35,7 @@ interface HostDetailProps {
 }
 
 export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSync, onSelectInstance }) => {
-  const [tab, setTab] = useState<'summary' | 'monitor' | 'workloads' | 'storage' | 'networks' | 'images' | 'projects'>('summary');
+  const [tab, setTab] = useState<'summary' | 'monitor' | 'workloads' | 'storage' | 'networks' | 'images' | 'projects' | 'host_os'>('summary');
   const [showCreateWorkload, setShowCreateWorkload] = useState(false);
   const [showImportVM, setShowImportVM] = useState(false);
   const [selectedInsts, setSelectedInsts] = useState<string[]>([]);
@@ -214,6 +216,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             { id: 'networks', label: `Networks (${snapshot.networks.length})` },
             { id: 'images', label: 'Images' },
             { id: 'projects', label: `Projects & Profiles (${snapshot.projects.length})` },
+            { id: 'host_os', label: 'Host OS & Firewall' },
           ].map((t) => (
             <button
               key={t.id}
@@ -1342,6 +1345,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
       )}
 
       {tab === 'projects' && (
+        <>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
           {/* Projects & Quotas (OR07, OR08) */}
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
@@ -1462,6 +1466,19 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             )}
           </div>
         </div>
+        <div className="mt-4">
+          <HardwareProfilesPanel hostId={host.id} isAdmin={canSync} onSync={onSync} />
+        </div>
+        </>
+      )}
+
+      {tab === 'host_os' && (
+        <HostOSPanel
+          hostId={host.id}
+          hostName={host.name}
+          isAdmin={canSync}
+          isClustered={Boolean(snapshot.server_info?.environment?.server_clustered)}
+        />
       )}
 
       {showCreateWorkload && (

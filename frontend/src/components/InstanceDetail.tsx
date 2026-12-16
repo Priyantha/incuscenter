@@ -74,6 +74,11 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
   const [deleteProt, setDeleteProt] = useState(false);
   const [autoStart, setAutoStart] = useState(false);
   const [autoRestart, setAutoRestart] = useState(false);
+  const [cpuNodes, setCpuNodes] = useState('');
+  const [cpuSockets, setCpuSockets] = useState('');
+  const [cpuCores, setCpuCores] = useState('');
+  const [cpuThreads, setCpuThreads] = useState('');
+  const [rootDiskBus, setRootDiskBus] = useState('');
   const [revealSecrets, setRevealSecrets] = useState(false);
   const [iacSnippet, setIacSnippet] = useState<{ hcl: string; cli: string } | null>(null);
   const [hwDevices, setHwDevices] = useState<{ resources?: Record<string, any>; pci_owner?: Record<string, string> } | null>(null);
@@ -92,6 +97,20 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
     setDeleteProt(item.protected);
     setAutoStart((item.config['boot.autostart'] ?? item.expanded_config['boot.autostart']) === 'true');
     setAutoRestart((item.config['boot.autorestart'] ?? item.expanded_config['boot.autorestart']) === 'true');
+    setCpuNodes(item.config['limits.cpu.nodes'] ?? item.expanded_config['limits.cpu.nodes'] ?? '');
+    setRootDiskBus(item.devices?.root?.['io.bus'] ?? item.expanded_devices?.root?.['io.bus'] ?? '');
+    const rawQemu = item.config['raw.qemu'] ?? item.expanded_config['raw.qemu'] ?? '';
+    const smpMatch = rawQemu.match(/-smp\s+([^\s]+)/);
+    if (smpMatch) {
+      const parts = Object.fromEntries(smpMatch[1].split(',').map((kv) => kv.split('=')));
+      setCpuSockets(parts.sockets || '');
+      setCpuCores(parts.cores || '');
+      setCpuThreads(parts.threads || '');
+    } else {
+      setCpuSockets('');
+      setCpuCores('');
+      setCpuThreads('');
+    }
   };
 
   const objectTagID = `${snapshot.host.id}/${inst.project}/${inst.name}`;
@@ -292,6 +311,21 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
       };
       if (cpuLimit.trim()) cfg['limits.cpu'] = cpuLimit.trim();
       if (memLimit.trim()) cfg['limits.memory'] = memLimit.trim();
+      cfg['limits.cpu.nodes'] = cpuNodes.trim();
+
+      if (inst.type === 'virtual-machine') {
+        const s = Number(cpuSockets) || 0;
+        const c = Number(cpuCores) || 0;
+        const t = Number(cpuThreads) || 0;
+        const existingRaw = (inst.config['raw.qemu'] || '').replace(/-smp\s+[^\s]+/g, '').trim();
+        if (s > 0 && c > 0 && t > 0) {
+          const total = s * c * t;
+          const smpFlag = `-smp cpus=${total},sockets=${s},cores=${c},threads=${t}`;
+          cfg['raw.qemu'] = existingRaw ? `${existingRaw} ${smpFlag}` : smpFlag;
+        } else if (existingRaw !== (inst.config['raw.qemu'] || '').trim()) {
+          cfg['raw.qemu'] = existingRaw;
+        }
+      }
 
       const rootDev: Record<string, string> = {
         ...(inst.devices?.root || inst.expanded_devices?.root || { type: 'disk', path: '/' }),
@@ -302,6 +336,10 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
       else delete rootDev['limits.write'];
       if (rootQuota.trim()) rootDev.size = rootQuota.trim();
       else delete rootDev.size;
+      if (inst.type === 'virtual-machine') {
+        if (rootDiskBus) rootDev['io.bus'] = rootDiskBus;
+        else delete rootDev['io.bus'];
+      }
 
       const res = await api.updateInstanceConfig(snapshot.host.id, inst.name, inst.project, {
         description,
@@ -744,6 +782,88 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                   className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md disabled:bg-slate-100 font-mono"
                 />
               </div>
+            </div>
+
+            {/* CPU Topology, NUMA & VM Disk Bus */}
+            <div className="p-3 rounded-md bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="text-xs font-bold text-slate-700">CPU Topology, NUMA &amp; Disk Controller</div>
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
+                <div className={inst.type === 'virtual-machine' ? '' : 'col-span-2'}>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">NUMA Nodes</label>
+                  <input
+                    type="text"
+                    disabled={!canOperate}
+                    value={cpuNodes}
+                    onChange={(e) => setCpuNodes(e.target.value)}
+                    placeholder="balanced or 0,1"
+                    className="w-full px-2.5 py-1 text-xs border border-slate-300 rounded bg-white font-mono"
+                  />
+                </div>
+                {inst.type === 'virtual-machine' && (
+                  <>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Sockets</label>
+                      <input
+                        type="number"
+                        min={1}
+                        disabled={!canOperate}
+                        value={cpuSockets}
+                        onChange={(e) => setCpuSockets(e.target.value)}
+                        placeholder="1"
+                        className="w-full px-2.5 py-1 text-xs border border-slate-300 rounded bg-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Cores / Socket</label>
+                      <input
+                        type="number"
+                        min={1}
+                        disabled={!canOperate}
+                        value={cpuCores}
+                        onChange={(e) => setCpuCores(e.target.value)}
+                        placeholder="2"
+                        className="w-full px-2.5 py-1 text-xs border border-slate-300 rounded bg-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Threads / Core</label>
+                      <input
+                        type="number"
+                        min={1}
+                        disabled={!canOperate}
+                        value={cpuThreads}
+                        onChange={(e) => setCpuThreads(e.target.value)}
+                        placeholder="1"
+                        className="w-full px-2.5 py-1 text-xs border border-slate-300 rounded bg-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Root Disk Bus</label>
+                      <select
+                        disabled={!canOperate}
+                        value={rootDiskBus}
+                        onChange={(e) => setRootDiskBus(e.target.value)}
+                        className="w-full px-2 py-1 text-xs border border-slate-300 rounded bg-white font-mono"
+                      >
+                        <option value="">Default (virtio-scsi)</option>
+                        <option value="virtio-scsi">virtio-scsi</option>
+                        <option value="virtio-blk">virtio-blk</option>
+                        <option value="nvme">nvme</option>
+                      </select>
+                    </div>
+                  </>
+                )}
+              </div>
+              {inst.type === 'virtual-machine' &&
+                Number(cpuSockets) > 0 &&
+                Number(cpuCores) > 0 &&
+                Number(cpuThreads) > 0 &&
+                Number(cpuLimit) > 0 &&
+                Number(cpuSockets) * Number(cpuCores) * Number(cpuThreads) !== Number(cpuLimit) && (
+                  <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded">
+                    Note: Sockets × Cores × Threads ({Number(cpuSockets) * Number(cpuCores) * Number(cpuThreads)}) differs from vCPU Limit ({cpuLimit}).
+                  </div>
+                )}
             </div>
 
             <div className="flex flex-wrap gap-4">

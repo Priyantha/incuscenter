@@ -1,0 +1,425 @@
+import React, { useEffect, useState } from 'react';
+import { Server, Shield, Play, Square, RotateCw, AlertTriangle, RefreshCw, Terminal, Wrench } from 'lucide-react';
+import { api } from '../api';
+
+interface HostOSPanelProps {
+  hostId: string;
+  hostName: string;
+  isAdmin: boolean;
+  isClustered: boolean;
+}
+
+export const HostOSPanel: React.FC<HostOSPanelProps> = ({ hostId, hostName, isAdmin, isClustered }) => {
+  const [sub, setSub] = useState<'config' | 'services' | 'firewall' | 'quorum'>('config');
+  const [msg, setMsg] = useState('');
+  const [manualCmd, setManualCmd] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  // OS Config
+  const [hostname, setHostname] = useState('');
+  const [timezone, setTimezone] = useState('');
+  const [ntpEnabled, setNtpEnabled] = useState(true);
+  const [ntpSynced, setNtpSynced] = useState(false);
+  const [dnsServers, setDnsServers] = useState<string[]>([]);
+  const [sysctls, setSysctls] = useState<Record<string, string>>({});
+
+  // Services
+  const [services, setServices] = useState<Array<{ unit: string; load: string; active: string; sub: string; description: string }>>([]);
+  const [svcFilter, setSvcFilter] = useState('');
+
+  // Firewall
+  const [fwBackend, setFwBackend] = useState('');
+  const [fwRaw, setFwRaw] = useState('');
+
+  // Quorum
+  const [quorum, setQuorum] = useState<{ ssh_supported: boolean; database_output?: string; runbook: string[] } | null>(null);
+  const [confirmText, setConfirmText] = useState('');
+  const [quorumLogs, setQuorumLogs] = useState<string[]>([]);
+
+  const load = async () => {
+    setLoading(true);
+    setMsg('');
+    setManualCmd('');
+    try {
+      if (sub === 'config') {
+        const res = await api.getHostOSConfig(hostId);
+        setHostname(res.hostname || '');
+        setTimezone(res.timezone || '');
+        setNtpEnabled(res.ntp_enabled);
+        setNtpSynced(res.ntp_synced);
+        setDnsServers(res.dns_servers || []);
+        setSysctls(res.sysctls || {});
+      } else if (sub === 'services') {
+        const res = await api.listHostServices(hostId);
+        setServices(res.services || []);
+      } else if (sub === 'firewall') {
+        const res = await api.getHostFirewall(hostId);
+        setFwBackend(res.backend || 'unknown');
+        setFwRaw(res.raw || '');
+      } else if (sub === 'quorum' && isAdmin) {
+        const res = await api.clusterQuorumStatus(hostId);
+        setQuorum(res);
+      }
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Failed to query host OS');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, [hostId, sub]);
+
+  const filteredServices = services.filter(
+    (s) =>
+      !svcFilter.trim() ||
+      s.unit.toLowerCase().includes(svcFilter.toLowerCase()) ||
+      s.description.toLowerCase().includes(svcFilter.toLowerCase())
+  );
+
+  return (
+    <div className="space-y-4 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-lg p-2.5">
+        <div className="flex flex-wrap gap-2">
+          {[
+            { id: 'config', label: 'OS Config, NTP & Sysctl', icon: Server },
+            { id: 'services', label: 'Systemd Services', icon: Wrench },
+            { id: 'firewall', label: 'Host Firewall', icon: Shield },
+            ...(isAdmin ? [{ id: 'quorum', label: 'Cluster Quorum Recovery', icon: AlertTriangle }] : []),
+          ].map((t) => {
+            const Icon = t.icon;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setSub(t.id as typeof sub)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold cursor-pointer ${
+                  sub === t.id
+                    ? 'bg-[#087363] text-white'
+                    : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" /> {t.label}
+              </button>
+            );
+          })}
+        </div>
+        <button
+          onClick={load}
+          disabled={loading}
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+        </button>
+      </div>
+
+      {msg && <div className="bg-amber-50 border border-amber-200 text-amber-900 px-3.5 py-2 rounded">{msg}</div>}
+      {manualCmd && (
+        <div className="bg-slate-900 text-teal-200 rounded p-3 font-mono text-[11px] space-y-1">
+          <div className="text-slate-400">Passwordless sudo not granted — run manually on {hostName}:</div>
+          <div className="break-all">{manualCmd}</div>
+        </div>
+      )}
+
+      {sub === 'config' && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setMsg('');
+            setManualCmd('');
+            try {
+              const res = await api.patchHostOSConfig(hostId, {
+                hostname: hostname.trim(),
+                timezone: timezone.trim(),
+                ntp_enabled: ntpEnabled,
+                sysctls,
+              });
+              if (res.manual_command) setManualCmd(res.manual_command);
+              setMsg('Host OS configuration updated.');
+              load();
+            } catch (err) {
+              setMsg(err instanceof Error ? err.message : 'Update failed');
+            }
+          }}
+          className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"
+        >
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Host FQDN / Hostname</label>
+              <input
+                disabled={!isAdmin}
+                value={hostname}
+                onChange={(e) => setHostname(e.target.value)}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Timezone</label>
+              <input
+                disabled={!isAdmin}
+                value={timezone}
+                onChange={(e) => setTimezone(e.target.value)}
+                placeholder="Europe/Amsterdam or UTC"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+              />
+            </div>
+            <div className="flex flex-col justify-end pb-1">
+              <label className="inline-flex items-center gap-2 font-semibold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!isAdmin}
+                  checked={ntpEnabled}
+                  onChange={(e) => setNtpEnabled(e.target.checked)}
+                />
+                NTP Time Synchronization{' '}
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                    ntpSynced ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {ntpSynced ? 'SYNCED' : 'UNSYNCED'}
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <div className="font-semibold text-slate-600 mb-1">Configured DNS Resolvers (/etc/resolv.conf)</div>
+            <div className="flex flex-wrap gap-1.5">
+              {dnsServers.length === 0 ? (
+                <span className="text-slate-400">None detected</span>
+              ) : (
+                dnsServers.map((d) => (
+                  <span key={d} className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800">
+                    {d}
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="border-t border-slate-200 pt-3">
+            <h4 className="font-bold text-slate-800 mb-2">Kernel Sysctl Tuning (persisted to /etc/sysctl.d/99-incuscenter.conf)</h4>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {Object.entries(sysctls).map(([k, v]) => (
+                <div key={k}>
+                  <label className="block font-mono text-[11px] font-semibold text-slate-600 mb-1">{k}</label>
+                  <input
+                    disabled={!isAdmin}
+                    value={v}
+                    onChange={(e) => setSysctls((prev) => ({ ...prev, [k]: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {isAdmin && (
+            <button
+              type="submit"
+              className="px-4 py-1.5 rounded bg-[#087363] hover:bg-[#065d51] text-white font-semibold cursor-pointer"
+            >
+              Apply Host OS Configuration
+            </button>
+          )}
+        </form>
+      )}
+
+      {sub === 'services' && (
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-3">
+            <span className="font-bold text-slate-800">Host Systemd Services ({filteredServices.length})</span>
+            <input
+              value={svcFilter}
+              onChange={(e) => setSvcFilter(e.target.value)}
+              placeholder="Filter services (e.g. incus, ssh, ufw)..."
+              className="w-64 px-2.5 py-1 border border-slate-300 rounded"
+            />
+          </div>
+          <div className="max-h-[460px] overflow-auto">
+            <table className="w-full">
+              <thead className="bg-slate-50 text-slate-600 border-b border-slate-200 sticky top-0">
+                <tr>
+                  <th className="text-left px-4 py-2">Unit</th>
+                  <th className="text-left px-4 py-2">State</th>
+                  <th className="text-left px-4 py-2">Description</th>
+                  {isAdmin && <th className="text-right px-4 py-2">Controls</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredServices.map((s) => (
+                  <tr key={s.unit} className="hover:bg-slate-50">
+                    <td className="px-4 py-2 font-mono font-semibold text-slate-900">{s.unit}</td>
+                    <td className="px-4 py-2">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          s.active === 'active'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : s.active === 'failed'
+                            ? 'bg-red-100 text-red-800'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {s.active} ({s.sub})
+                      </span>
+                    </td>
+                    <td className="px-4 py-2 text-slate-600 truncate max-w-md">{s.description}</td>
+                    {isAdmin && (
+                      <td className="px-4 py-2 text-right whitespace-nowrap space-x-1">
+                        <button
+                          onClick={async () => {
+                            try {
+                              await api.hostServiceAction(hostId, s.unit, 'start');
+                              setMsg(`Started ${s.unit}`);
+                              load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Action failed');
+                            }
+                          }}
+                          className="p-1 text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
+                          title="Start"
+                        >
+                          <Play className="w-3.5 h-3.5 inline" />
+                        </button>
+                        <button
+                          onClick={async () => {
+                            if (!window.confirm(`Restart service ${s.unit} on ${hostName}?`)) return;
+                            try {
+                              await api.hostServiceAction(hostId, s.unit, 'restart');
+                              setMsg(`Restarted ${s.unit}`);
+                              load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Action failed');
+                            }
+                          }}
+                          className="p-1 text-amber-700 hover:bg-amber-50 rounded cursor-pointer"
+                          title="Restart"
+                        >
+                          <RotateCw className="w-3.5 h-3.5 inline" />
+                        </button>
+                        <button
+                          onClick={async () => {
+                            if (!window.confirm(`Stop service ${s.unit} on ${hostName}?`)) return;
+                            try {
+                              await api.hostServiceAction(hostId, s.unit, 'stop');
+                              setMsg(`Stopped ${s.unit}`);
+                              load();
+                            } catch (err) {
+                              setMsg(err instanceof Error ? err.message : 'Action failed');
+                            }
+                          }}
+                          className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                          title="Stop"
+                        >
+                          <Square className="w-3.5 h-3.5 inline" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {sub === 'firewall' && (
+        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h4 className="font-bold text-slate-900">
+                Host Firewall Status{' '}
+                <span className="ml-1.5 px-2 py-0.5 rounded bg-slate-100 font-mono text-[11px] uppercase">{fwBackend}</span>
+              </h4>
+              <p className="text-slate-500">
+                To enforce centralized rules across all managed hosts at once, use Operations → Governance &amp; Automation → Host OS &amp; Firewall Policies.
+              </p>
+            </div>
+          </div>
+          <pre className="bg-slate-900 text-teal-200 rounded p-3 font-mono text-[11px] overflow-auto max-h-96 whitespace-pre-wrap">
+            {fwRaw || 'No firewall output returned.'}
+          </pre>
+        </div>
+      )}
+
+      {sub === 'quorum' && isAdmin && (
+        <div className="bg-white border border-red-200 rounded-lg p-5 space-y-4">
+          <div className="flex items-start gap-2.5 text-red-900 bg-red-50 border border-red-200 rounded p-3">
+            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-red-600" />
+            <div>
+              <div className="font-bold">Dqlite Cluster Quorum Loss Emergency Recovery</div>
+              <p className="text-[11px] mt-0.5">
+                Only execute this procedure if a majority of cluster database members are permanently lost and will never rejoin.
+                {!isClustered && ' Note: This host is currently reporting standalone (non-clustered) mode.'}
+              </p>
+            </div>
+          </div>
+
+          {quorum?.database_output && (
+            <div>
+              <div className="font-semibold text-slate-700 mb-1 flex items-center gap-1">
+                <Terminal className="w-3.5 h-3.5" /> Live Cluster Database Members (`incus admin cluster list-database`)
+              </div>
+              <pre className="bg-slate-900 text-teal-200 rounded p-3 font-mono text-[11px] overflow-auto max-h-40">
+                {quorum.database_output}
+              </pre>
+            </div>
+          )}
+
+          {quorum?.runbook && (
+            <div className="bg-slate-50 border border-slate-200 rounded p-3 space-y-1">
+              <div className="font-bold text-slate-800">Official 5-Step Recovery Procedure:</div>
+              {quorum.runbook.map((step, i) => (
+                <div key={i} className="font-mono text-[11px] text-slate-700">
+                  {step}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {quorum?.ssh_supported && (
+            <div className="border-t border-slate-200 pt-3 space-y-2.5">
+              <label className="block font-semibold text-slate-700">
+                Type <code className="font-mono bg-red-100 text-red-800 px-1 rounded">RECOVER-QUORUM</code> to run automated SSH recovery with{' '}
+                <span className="font-mono">{hostName}</span> as the surviving leader:
+              </label>
+              <div className="flex gap-2">
+                <input
+                  value={confirmText}
+                  onChange={(e) => setConfirmText(e.target.value)}
+                  placeholder="RECOVER-QUORUM"
+                  className="w-64 px-2.5 py-1.5 border border-red-300 rounded font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={confirmText !== 'RECOVER-QUORUM'}
+                  onClick={async () => {
+                    setMsg('');
+                    setQuorumLogs([]);
+                    try {
+                      const res = await api.clusterQuorumRecover(hostId, confirmText, [hostId]);
+                      setQuorumLogs(res.logs || []);
+                      setMsg('Quorum recovery command finished — verify cluster members.');
+                      setConfirmText('');
+                    } catch (err) {
+                      setMsg(err instanceof Error ? err.message : 'Quorum recovery failed');
+                    }
+                  }}
+                  className="px-4 py-1.5 rounded bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white font-semibold cursor-pointer"
+                >
+                  Execute Quorum Recovery
+                </button>
+              </div>
+              {quorumLogs.length > 0 && (
+                <pre className="bg-slate-900 text-amber-200 rounded p-3 font-mono text-[11px] overflow-auto max-h-48">
+                  {quorumLogs.join('\n')}
+                </pre>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

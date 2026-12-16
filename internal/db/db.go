@@ -460,6 +460,36 @@ CREATE TABLE IF NOT EXISTS dr_runbooks (
 	last_status TEXT NOT NULL DEFAULT 'never',
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS fleet_service_policies (
+	id TEXT PRIMARY KEY,
+	service_name TEXT NOT NULL UNIQUE,
+	desired_state TEXT NOT NULL DEFAULT 'active', -- 'active' or 'inactive'
+	desired_enabled TEXT NOT NULL DEFAULT 'any',  -- 'enabled', 'disabled', or 'any'
+	description TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS fleet_firewall_rules (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	direction TEXT NOT NULL DEFAULT 'in',   -- 'in' or 'out'
+	action TEXT NOT NULL DEFAULT 'allow',   -- 'allow' or 'deny'
+	protocol TEXT NOT NULL DEFAULT 'tcp',   -- 'tcp', 'udp', 'any'
+	port TEXT NOT NULL DEFAULT '',          -- e.g. '22', '443', '8000:8100'
+	source_cidr TEXT NOT NULL DEFAULT '',   -- e.g. '10.0.0.0/8' or empty for any
+	comment TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS metric_samples_power (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	integration_id TEXT NOT NULL,
+	ts DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	watts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_metric_samples_power_int_ts ON metric_samples_power(integration_id, ts DESC);
 `
 
 func migrate(conn *sql.DB) error {
