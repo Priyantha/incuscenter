@@ -71,7 +71,7 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
           width: 230,
           borderRadius: 10,
           border: net.managed ? '2px solid #0d9488' : '2px dashed #d97706',
-          background: '#ffffff',
+          background: 'var(--topo-node-bg, #ffffff)',
           padding: 10,
           boxShadow: '0 1px 3px rgba(15, 23, 42, 0.08)',
         },
@@ -129,7 +129,7 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
             selectedInstName === inst.name
               ? `2.5px solid #f59e0b`
               : `1.5px solid ${isRunning ? borderColor : '#cbd5e1'}`,
-          background: isRunning ? '#ffffff' : '#f8fafc',
+          background: isRunning ? 'var(--topo-node-bg, #ffffff)' : 'var(--topo-node-stopped-bg, #f8fafc)',
           padding: 10,
           cursor: 'pointer',
           boxShadow: selectedInstName === inst.name ? '0 0 0 3px rgba(245,158,11,0.2)' : '0 1px 3px rgba(15,23,42,0.08)',
@@ -213,7 +213,7 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
           width: 245,
           borderRadius: 10,
           border: '1.5px solid #3b82f6',
-          background: '#ffffff',
+          background: 'var(--topo-node-bg, #ffffff)',
           padding: 10,
           boxShadow: '0 1px 3px rgba(15, 23, 42, 0.08)',
         },
@@ -318,21 +318,27 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
             <span className="font-semibold text-blue-700">Custom ZFS Volumes</span>
           </div>
           <ReactFlow
-            className="light bg-slate-50"
+            className="topo-flow"
             nodes={nodes}
             edges={edges}
             fitView
             nodesDraggable={true}
-            style={{ background: '#f8fafc' }}
+            style={{ background: 'var(--topo-canvas, #f8fafc)' }}
             onNodeClick={(_, node) => {
               if (node.id.startsWith('inst:')) {
                 setSelectedInstName(node.id.replace('inst:', ''));
               }
             }}
           >
-            <Background color="#cbd5e1" bgColor="#f8fafc" gap={18} />
+            <Background color="var(--topo-grid, #cbd5e1)" bgColor="var(--topo-canvas, #f8fafc)" gap={18} />
             <Controls />
-            <MiniMap bgColor="#ffffff" maskColor="rgba(241, 245, 249, 0.7)" zoomable pannable />
+            <MiniMap
+              bgColor="var(--topo-minimap-bg, #ffffff)"
+              nodeColor="var(--topo-minimap-node, #94a3b8)"
+              maskColor="var(--topo-minimap-mask, rgba(241, 245, 249, 0.7))"
+              zoomable
+              pannable
+            />
           </ReactFlow>
         </div>
 
