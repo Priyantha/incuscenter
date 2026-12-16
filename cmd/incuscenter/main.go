@@ -113,6 +113,7 @@ func main() {
 	apiSrv := api.NewServer(sqlDB, vault, authSvc, col, alertEval, replSched, sysBackupMgr, cfg.StaticDevOrigin, web.DistFS())
 	notifEng := apiSrv.NotifEngine()
 	go notifEng.Start(ctx)
+	go apiSrv.BillingEngine().Start(ctx, col.GetAllSnapshots)
 	alertEval.SetOnAlert(func(cbCtx context.Context, ev alerts.Event) {
 		cat := "alerts"
 		if ev.RuleID == "rule-host-down" {

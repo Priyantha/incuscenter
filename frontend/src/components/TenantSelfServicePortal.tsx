@@ -16,6 +16,8 @@ import {
   Copy,
   Check,
   KeyRound,
+  Receipt,
+  Printer,
 } from 'lucide-react';
 import { api } from '../api';
 import type { User } from '../types';
@@ -37,11 +39,14 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
   onLogout,
 }) => {
   const isTenantAdmin = user.role === 'tenant_admin';
-  const [tab, setTab] = useState<'workloads' | 'catalog' | 'team'>('workloads');
+  const [tab, setTab] = useState<'workloads' | 'catalog' | 'team' | 'billing'>('workloads');
   const [totpOpen, setTotpOpen] = useState(false);
   const [msg, setMsg] = useState('');
   const [data, setData] = useState<Awaited<ReturnType<typeof api.tenantMe>> | null>(null);
   const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof api.catalog>>['items']>([]);
+  const [invoices, setInvoices] = useState<Awaited<ReturnType<typeof api.billingInvoices>>['invoices']>([]);
+  const [usageTotal, setUsageTotal] = useState(0);
+  const [currency, setCurrency] = useState('EUR');
 
   // Deploy modal state
   const [deployItem, setDeployItem] = useState<Awaited<ReturnType<typeof api.catalog>>['items'][number] | null>(null);
@@ -68,9 +73,17 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
       setData(me);
       setCatalog(cat.items || []);
       if (isTenantAdmin) {
-        const [tRes, oRes] = await Promise.all([api.tenantTeam(), api.tenantOIDC()]);
+        const [tRes, oRes, iRes, uRes] = await Promise.all([
+          api.tenantTeam(),
+          api.tenantOIDC(),
+          api.billingInvoices().catch(() => ({ invoices: [] })),
+          api.billingUsage({ limit: 50 }).catch(() => ({ records: [], total_cents: 0, currency: 'EUR' })),
+        ]);
         setTeam(tRes);
         setOidcProviders(oRes.providers || []);
+        setInvoices(iRes.invoices || []);
+        setUsageTotal(uRes.total_cents || 0);
+        setCurrency(uRes.currency || 'EUR');
       }
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Failed to load portal data');
@@ -213,14 +226,24 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
             <Package className="w-3.5 h-3.5" /> Deploy from Catalog ({catalog.length})
           </button>
           {isTenantAdmin && (
-            <button
-              onClick={() => setTab('team')}
-              className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer ${
-                tab === 'team' ? 'bg-teal-50 text-teal-900 border border-teal-200' : 'text-slate-600 hover:bg-white'
-              }`}
-            >
-              <Users className="w-3.5 h-3.5" /> Team, Invitations &amp; SSO
-            </button>
+            <>
+              <button
+                onClick={() => setTab('team')}
+                className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer ${
+                  tab === 'team' ? 'bg-teal-50 text-teal-900 border border-teal-200' : 'text-slate-600 hover:bg-white'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" /> Team, Invitations &amp; SSO
+              </button>
+              <button
+                onClick={() => setTab('billing')}
+                className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer ${
+                  tab === 'billing' ? 'bg-teal-50 text-teal-900 border border-teal-200' : 'text-slate-600 hover:bg-white'
+                }`}
+              >
+                <Receipt className="w-3.5 h-3.5" /> Usage &amp; Invoices ({invoices.length})
+              </button>
+            </>
           )}
         </div>
 
@@ -513,6 +536,64 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
                 )}
               </div>
             </div>
+          </div>
+        )}
+        {/* Billing & Invoices Tab (tenant_admin only) */}
+        {tab === 'billing' && isTenantAdmin && (
+          <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="font-bold text-sm text-slate-900">
+                Invoices &amp; Metered Usage ({(usageTotal / 100).toFixed(2)} {currency} accrued)
+              </div>
+              <a
+                href="/api/v1/billing/usage.csv"
+                className="px-2.5 py-1 border border-slate-300 rounded hover:bg-slate-50 font-semibold"
+              >
+                Export Usage CSV
+              </a>
+            </div>
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 text-slate-600">
+                <tr>
+                  <th className="text-left px-3 py-2">Invoice #</th>
+                  <th className="text-left px-3 py-2">Period</th>
+                  <th className="text-left px-3 py-2">Status</th>
+                  <th className="text-right px-3 py-2">Total</th>
+                  <th className="text-right px-3 py-2">PDF</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {invoices.map((inv) => (
+                  <tr key={inv.id}>
+                    <td className="px-3 py-2 font-mono font-semibold text-slate-900">{inv.invoice_number}</td>
+                    <td className="px-3 py-2 font-mono text-slate-500">
+                      {inv.period_start} → {inv.period_end}
+                    </td>
+                    <td className="px-3 py-2 uppercase text-[10px] font-semibold">{inv.status}</td>
+                    <td className="px-3 py-2 text-right font-mono font-bold text-slate-900">
+                      {(inv.total_cents / 100).toFixed(2)} {inv.currency}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <a
+                        href={`/api/v1/billing/invoices/${encodeURIComponent(inv.id)}/print`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                      >
+                        <Printer className="w-3.5 h-3.5" /> Print / PDF
+                      </a>
+                    </td>
+                  </tr>
+                ))}
+                {invoices.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-3 py-6 text-center text-slate-400">
+                      No invoices issued yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
           </div>
         )}
       </main>

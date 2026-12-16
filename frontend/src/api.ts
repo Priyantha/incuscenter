@@ -2129,6 +2129,113 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // Phase 27: Hourly Usage Metering, Live Cost Estimator & Billing Engine
+  billingRateCards: () =>
+    request<{
+      rate_cards: Array<{
+        id: string;
+        name: string;
+        currency: string;
+        vcpu_per_hour_cents: number;
+        ram_gb_per_hour_cents: number;
+        disk_gb_per_month_cents: number;
+        gpu_per_hour_cents: number;
+        public_ip_per_month_cents: number;
+        backup_gb_per_month_cents: number;
+        charge_stopped_compute: boolean;
+        is_default: boolean;
+      }>;
+    }>('/api/v1/billing/rate-cards'),
+  saveBillingRateCard: (payload: {
+    id?: string;
+    name: string;
+    currency: string;
+    vcpu_per_hour_cents: number;
+    ram_gb_per_hour_cents: number;
+    disk_gb_per_month_cents: number;
+    gpu_per_hour_cents: number;
+    public_ip_per_month_cents: number;
+    backup_gb_per_month_cents: number;
+    charge_stopped_compute: boolean;
+    is_default: boolean;
+  }) => request<{ rate_card: { id: string } }>('/api/v1/billing/rate-cards', { method: 'POST', body: JSON.stringify(payload) }),
+  estimateBillingCost: (payload: { vcpu: number; memory_mb: number; disk_gb: number; gpu_count?: number; public_ips?: number }) =>
+    request<{
+      estimate: {
+        currency: string;
+        hourly_cents: number;
+        monthly_cents: number;
+        compute_hourly_cents: number;
+        ram_hourly_cents: number;
+        storage_hourly_cents: number;
+        gpu_hourly_cents: number;
+        ip_hourly_cents: number;
+      };
+      rate_card: string;
+    }>('/api/v1/billing/estimate', { method: 'POST', body: JSON.stringify(payload) }),
+  billingMeterNow: () =>
+    request<{ recorded_samples: number; period_hour: string }>('/api/v1/billing/meter-now', { method: 'POST' }),
+  billingUsage: (params?: { tenant_id?: number; from?: string; to?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.tenant_id) qs.set('tenant_id', String(params.tenant_id));
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    return request<{
+      records: Array<{
+        id: number;
+        period_hour: string;
+        tenant_id: number;
+        host_id: string;
+        project: string;
+        instance_name: string;
+        workload_type: string;
+        status: string;
+        vcpu_allocated: number;
+        ram_mb_allocated: number;
+        disk_gb_allocated: number;
+        gpu_count: number;
+        cost_cents: number;
+      }>;
+      total_cents: number;
+      currency: string;
+    }>(`/api/v1/billing/usage?${qs.toString()}`);
+  },
+  billingInvoices: (tenantId?: number) =>
+    request<{
+      invoices: Array<{
+        id: string;
+        invoice_number: string;
+        tenant_id: number;
+        tenant_name?: string;
+        period_start: string;
+        period_end: string;
+        currency: string;
+        subtotal_cents: number;
+        tax_percent: number;
+        tax_cents: number;
+        total_cents: number;
+        status: 'draft' | 'issued' | 'paid' | 'void';
+        created_at: string;
+      }>;
+    }>(`/api/v1/billing/invoices${tenantId ? `?tenant_id=${tenantId}` : ''}`),
+  generateBillingInvoice: (payload: {
+    tenant_id: number;
+    period_start: string;
+    period_end: string;
+    tax_percent: number;
+    notes?: string;
+  }) =>
+    request<{ invoice: { id: string; invoice_number: string } }>('/api/v1/billing/invoices/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateBillingInvoiceStatus: (id: string, status: 'draft' | 'issued' | 'paid' | 'void') =>
+    request<{ id: string; status: string }>(`/api/v1/billing/invoices/${encodeURIComponent(id)}/status`, {
+      method: 'PUT',
+      body: JSON.stringify({ status }),
+    }),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

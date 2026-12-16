@@ -736,6 +736,71 @@ CREATE TABLE IF NOT EXISTS service_catalog_items (
 	enabled INTEGER NOT NULL DEFAULT 1,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS billing_rate_cards (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	currency TEXT NOT NULL DEFAULT 'EUR',
+	vcpu_per_hour_cents REAL NOT NULL DEFAULT 1.0,
+	ram_gb_per_hour_cents REAL NOT NULL DEFAULT 0.5,
+	disk_gb_per_month_cents REAL NOT NULL DEFAULT 10.0,
+	gpu_per_hour_cents REAL NOT NULL DEFAULT 50.0,
+	public_ip_per_month_cents REAL NOT NULL DEFAULT 200.0,
+	backup_gb_per_month_cents REAL NOT NULL DEFAULT 5.0,
+	charge_stopped_compute INTEGER NOT NULL DEFAULT 0,
+	is_default INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS usage_ledger (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	period_hour TEXT NOT NULL,
+	tenant_id INTEGER NOT NULL DEFAULT 0,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL,
+	instance_name TEXT NOT NULL,
+	workload_type TEXT NOT NULL DEFAULT 'container',
+	status TEXT NOT NULL DEFAULT 'Running',
+	vcpu_allocated INTEGER NOT NULL DEFAULT 1,
+	ram_mb_allocated INTEGER NOT NULL DEFAULT 1024,
+	disk_gb_allocated INTEGER NOT NULL DEFAULT 10,
+	gpu_count INTEGER NOT NULL DEFAULT 0,
+	cost_cents REAL NOT NULL DEFAULT 0,
+	recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(period_hour, host_id, project, instance_name)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_tenant_hour ON usage_ledger(tenant_id, period_hour);
+
+CREATE TABLE IF NOT EXISTS invoices (
+	id TEXT PRIMARY KEY,
+	invoice_number TEXT NOT NULL UNIQUE,
+	tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+	period_start TEXT NOT NULL,
+	period_end TEXT NOT NULL,
+	currency TEXT NOT NULL DEFAULT 'EUR',
+	subtotal_cents INTEGER NOT NULL DEFAULT 0,
+	tax_percent REAL NOT NULL DEFAULT 21.0,
+	tax_cents INTEGER NOT NULL DEFAULT 0,
+	total_cents INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'issued', 'paid', 'void')),
+	issued_at DATETIME,
+	due_at DATETIME,
+	notes TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_invoices_tenant ON invoices(tenant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+	description TEXT NOT NULL,
+	resource_type TEXT NOT NULL DEFAULT 'workload',
+	quantity REAL NOT NULL DEFAULT 1,
+	unit TEXT NOT NULL DEFAULT 'hours',
+	unit_price_cents REAL NOT NULL DEFAULT 0,
+	total_cents INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_lines_invoice ON invoice_lines(invoice_id);
 `
 
 func migrate(conn *sql.DB) error {
