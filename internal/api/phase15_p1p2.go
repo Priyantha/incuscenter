@@ -731,3 +731,52 @@ func (s *Server) handleExportConfigBundle(w http.ResponseWriter, r *http.Request
 		"alert_rules":    rules,
 	})
 }
+
+// --- NW07: Incus Traffic Classes / Service Listener Separation (core.*_address) ---
+
+func (s *Server) handlePatchHostTrafficClasses(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	var req struct {
+		HTTPSAddress          *string `json:"core_https_address"`
+		MetricsAddress        *string `json:"core_metrics_address"`
+		StorageBucketsAddress *string `json:"core_storage_buckets_address"`
+		BGPAddress            *string `json:"core_bgp_address"`
+		DNSAddress            *string `json:"core_dns_address"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	hc := s.getHTTPConnector(w, r, hostID)
+	if hc == nil {
+		return
+	}
+	cfg := map[string]string{}
+	if req.HTTPSAddress != nil {
+		cfg["core.https_address"] = strings.TrimSpace(*req.HTTPSAddress)
+	}
+	if req.MetricsAddress != nil {
+		cfg["core.metrics_address"] = strings.TrimSpace(*req.MetricsAddress)
+	}
+	if req.StorageBucketsAddress != nil {
+		cfg["core.storage_buckets_address"] = strings.TrimSpace(*req.StorageBucketsAddress)
+	}
+	if req.BGPAddress != nil {
+		cfg["core.bgp_address"] = strings.TrimSpace(*req.BGPAddress)
+	}
+	if req.DNSAddress != nil {
+		cfg["core.dns_address"] = strings.TrimSpace(*req.DNSAddress)
+	}
+	if len(cfg) == 0 {
+		writeError(w, http.StatusBadRequest, "no traffic class listener fields provided")
+		return
+	}
+	if err := hc.PatchServerBGP(r.Context(), cfg); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.collector.PollHost(r.Context(), hostID)
+	s.authSvc.RecordAudit(r.Context(), actor, "host.traffic_classes.update", "host", hostID, "success", map[string]any{"keys": cfg})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}

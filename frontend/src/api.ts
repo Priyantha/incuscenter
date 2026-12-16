@@ -959,6 +959,20 @@ export const api = {
       error?: string;
     }>('/api/v1/ops/update-check'),
   exportConfigBundle: () => request<Record<string, unknown>>('/api/v1/ops/config-bundle'),
+  patchHostTrafficClasses: (
+    hostId: string,
+    payload: {
+      core_https_address?: string;
+      core_metrics_address?: string;
+      core_storage_buckets_address?: string;
+      core_bgp_address?: string;
+      core_dns_address?: string;
+    }
+  ) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/traffic-classes`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

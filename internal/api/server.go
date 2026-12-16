@@ -273,6 +273,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/ops/settings", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveAppSettings))
 	mux.HandleFunc("GET /api/v1/ops/update-check", s.authSvc.RequireRole(auth.RoleViewer, s.handleUpdatePlannerCheck))
 	mux.HandleFunc("GET /api/v1/ops/config-bundle", s.authSvc.RequireRole(auth.RoleAdmin, s.handleExportConfigBundle))
+	mux.HandleFunc("PATCH /api/v1/hosts/{id}/traffic-classes", s.authSvc.RequireRole(auth.RoleAdmin, s.handlePatchHostTrafficClasses))
 
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {

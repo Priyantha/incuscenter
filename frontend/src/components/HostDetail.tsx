@@ -23,6 +23,7 @@ import { CreateWorkloadModal } from './CreateWorkloadModal';
 import { ImportVMModal } from './ImportVMModal';
 import { StorageBucketsPanel } from './StorageBucketsPanel';
 import { OVNAdvancedPanel } from './OVNAdvancedPanel';
+import { HostTrafficAndLACPPanel } from './HostTrafficAndLACPPanel';
 
 interface HostDetailProps {
   snapshot: HostSnapshot;
@@ -1233,6 +1234,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             )}
           </div>
           <OVNAdvancedPanel hostId={host.id} networks={snapshot.networks} canManage={canSync} onSync={onSync} />
+          <HostTrafficAndLACPPanel snapshot={snapshot} canManage={canSync} onSync={onSync} />
         </div>
       )}
 
