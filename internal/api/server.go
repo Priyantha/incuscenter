@@ -371,6 +371,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/files/list", s.authSvc.RequireRole(auth.RoleViewer, s.handleListInstanceDir))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/instances/{name}/files", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteInstanceFile))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/files/download", s.authSvc.RequireRole(auth.RoleViewer, s.handleDownloadInstanceFile))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/files/upload", s.authSvc.RequireRole(auth.RoleOperator, s.handleUploadInstanceFile))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/logs", s.authSvc.RequireRole(auth.RoleViewer, s.handleListInstanceLogs))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/logs/{file}", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetInstanceLogFile))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/snapshots/{snap}/clone", s.authSvc.RequireRole(auth.RoleOperator, s.handleCloneFromSnapshot))

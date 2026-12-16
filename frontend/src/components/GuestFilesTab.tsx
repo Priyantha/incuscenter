@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Folder, FileText, Download, Save, ArrowUp, RefreshCw, Trash2, Plus } from 'lucide-react';
+import { Folder, FileText, Download, Save, ArrowUp, RefreshCw, Trash2, Plus, Upload } from 'lucide-react';
 import { api } from '../api';
 import { GuestUpdatesAndScripts } from './GuestUpdatesAndScripts';
 import type { Role } from '../types';
@@ -126,6 +126,31 @@ export const GuestFilesTab: React.FC<GuestFilesTabProps> = ({ hostId, project, i
           >
             <Plus className="w-3 h-3" /> New File
           </button>
+          <label className="inline-flex items-center gap-1 px-2 py-1 rounded border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-semibold cursor-pointer">
+            <Upload className="w-3 h-3" /> Upload File
+            <input
+              type="file"
+              className="hidden"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file) return;
+                const dir = kind === 'directory' ? curPath.replace(/\/+$/, '') : curPath.replace(/\/[^/]+$/, '');
+                const dest = `${dir || ''}/${file.name}`;
+                setLoading(true);
+                setMsg('');
+                try {
+                  const res = await api.uploadInstanceFile(hostId, instanceName, project, dest, file);
+                  setMsg(`Uploaded ${file.name} (${res.bytes} bytes) → ${res.path}.`);
+                  if (kind === 'directory') loadPath(curPath);
+                } catch (err) {
+                  setMsg(err instanceof Error ? err.message : 'Upload failed');
+                } finally {
+                  setLoading(false);
+                }
+              }}
+            />
+          </label>
         </div>
         {kind === 'file' && (
           <div className="flex items-center gap-2">

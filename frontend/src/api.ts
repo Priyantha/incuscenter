@@ -1616,6 +1616,19 @@ export const api = {
       `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/files?project=${encodeURIComponent(project)}&path=${encodeURIComponent(filePath)}`,
       { method: 'DELETE' }
     ),
+  uploadInstanceFile: async (hostId: string, name: string, project: string, destPath: string, file: File) => {
+    const res = await fetch(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/files/upload?project=${encodeURIComponent(project)}&path=${encodeURIComponent(destPath)}`,
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file,
+      }
+    );
+    if (!res.ok) throw new Error(await res.text());
+    return res.json() as Promise<{ status: string; path: string; bytes: number }>;
+  },
   listInstanceLogs: (hostId: string, name: string, project = 'default') =>
     request<{ logs: string[] }>(
       `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/logs?project=${encodeURIComponent(project)}`

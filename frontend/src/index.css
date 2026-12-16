@@ -21,3 +21,48 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
 }
+
+/* Optional Dark Mode theme (toggled via data-theme="dark" on <html>) */
+[data-theme="dark"] body {
+  background-color: #0b1220;
+  color: #e2e8f0;
+}
+[data-theme="dark"] .bg-slate-100 {
+  background-color: #0b1220 !important;
+}
+[data-theme="dark"] .bg-white {
+  background-color: #111b2d !important;
+}
+[data-theme="dark"] .bg-slate-50 {
+  background-color: #162236 !important;
+}
+[data-theme="dark"] .border-slate-200,
+[data-theme="dark"] .border-slate-300,
+[data-theme="dark"] .divide-slate-100 > :not(:last-child) {
+  border-color: #24344d !important;
+}
+[data-theme="dark"] .text-slate-900,
+[data-theme="dark"] .text-slate-800 {
+  color: #f1f5f9 !important;
+}
+[data-theme="dark"] .text-slate-700,
+[data-theme="dark"] .text-slate-600 {
+  color: #cbd5e1 !important;
+}
+[data-theme="dark"] .text-slate-500 {
+  color: #94a3b8 !important;
+}
+[data-theme="dark"] .hover\:bg-slate-50:hover,
+[data-theme="dark"] .hover\:bg-slate-100:hover {
+  background-color: #1c2b43 !important;
+}
+[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]),
+[data-theme="dark"] select,
+[data-theme="dark"] textarea {
+  background-color: #0f172a !important;
+  color: #f1f5f9 !important;
+  border-color: #334155 !important;
+}
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: #334155;
+}

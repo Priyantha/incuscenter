@@ -20,6 +20,8 @@ import {
   Tag,
   Activity,
   Plug,
+  Moon,
+  Sun,
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime } from './api';
 import type { AlertEvent, HostSnapshot, Instance, TaskRecord, User } from './types';
@@ -56,6 +58,22 @@ export function App() {
   const [oidcEnabled, setOidcEnabled] = useState(false);
   const [oidcProviderName, setOidcProviderName] = useState('');
   const [user, setUser] = useState<User | null>(null);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('incuscenter_theme') === 'dark';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
+    try {
+      localStorage.setItem('incuscenter_theme', darkMode ? 'dark' : 'light');
+    } catch {
+      /* ignore */
+    }
+  }, [darkMode]);
 
   const [snapshots, setSnapshots] = useState<HostSnapshot[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
@@ -105,7 +123,27 @@ export function App() {
     if (!user) return;
     loadData();
     const timer = setInterval(loadData, 15000);
-    return () => clearInterval(timer);
+
+    // Realtime SSE-driven inventory refresh (debounced 1.5s to avoid burst reloads)
+    let es: EventSource | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      es = new EventSource('/api/v1/events/stream');
+      es.onmessage = () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          loadData();
+        }, 1500);
+      };
+    } catch {
+      /* ignore if SSE unsupported */
+    }
+
+    return () => {
+      clearInterval(timer);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      es?.close();
+    };
   }, [user]);
 
   const query = search.trim().toLowerCase();
@@ -236,6 +274,13 @@ export function App() {
           <span className="hidden md:inline text-slate-400">
             Inventory: {formatRelativeTime(generatedAt)}
           </span>
+          <button
+            onClick={() => setDarkMode((d) => !d)}
+            title={darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            className="p-1.5 rounded hover:bg-[#173347] text-slate-300 hover:text-white cursor-pointer"
+          >
+            {darkMode ? <Sun className="w-3.5 h-3.5 text-amber-300" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
           <button
             onClick={loadData}
             title="Refresh inventory"

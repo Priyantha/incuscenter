@@ -97,6 +97,41 @@ func (s *Server) handleDownloadInstanceFile(w http.ResponseWriter, r *http.Reque
 	_, _ = w.Write(data)
 }
 
+func (s *Server) handleUploadInstanceFile(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	name := r.PathValue("name")
+	project := r.URL.Query().Get("project")
+	if project == "" {
+		project = "default"
+	}
+	filePath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if filePath == "" || filePath == "/" {
+		writeError(w, http.StatusBadRequest, "valid destination path is required")
+		return
+	}
+	mode := r.URL.Query().Get("mode")
+	if mode == "" {
+		mode = "0644"
+	}
+	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, 64*1024*1024))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read upload body: "+err.Error())
+		return
+	}
+	if err := conn.WriteInstanceFile(r.Context(), project, name, filePath, data, mode); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "instance.file.upload", "instance", hostID+"/"+project+"/"+name, "success", map[string]any{"path": filePath, "bytes": len(data)})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "uploaded", "path": filePath, "bytes": len(data)})
+}
+
 // --- Instance Daemon / Hypervisor Logs (lxc.log, qemu.log, etc.) ---
 
 func (s *Server) handleListInstanceLogs(w http.ResponseWriter, r *http.Request) {
