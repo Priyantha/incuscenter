@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"net/http"
 	"os"
@@ -23,9 +24,28 @@ import (
 )
 
 func main() {
+	listenFlag := flag.String("listen", "", "HTTP listen address (overrides INCUSCENTER_LISTEN, default 127.0.0.1:8080)")
+	dataDirFlag := flag.String("data-dir", "", "Directory for SQLite database and master key (overrides INCUSCENTER_DATA_DIR, default ./data)")
+	demoFlag := flag.Bool("demo", true, "Seed simulated demo hosts on startup (overrides INCUSCENTER_DEMO, default true)")
+	flag.Parse()
+
+	visited := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	if visited["data-dir"] && *dataDirFlag != "" {
+		_ = os.Setenv("INCUSCENTER_DATA_DIR", *dataDirFlag)
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("load config: %v", err)
+	}
+	if visited["listen"] && *listenFlag != "" {
+		cfg.ListenAddr = *listenFlag
+	}
+	if visited["demo"] {
+		cfg.EnableDemoSeed = *demoFlag
 	}
 
 	sqlDB, err := db.Open(cfg.DBPath)
