@@ -20,6 +20,7 @@ import (
 	"incuscenter/internal/billing"
 	"incuscenter/internal/collector"
 	"incuscenter/internal/crypto"
+	"incuscenter/internal/federation"
 	"incuscenter/internal/incus"
 	"incuscenter/internal/migrate"
 	"incuscenter/internal/oci"
@@ -40,6 +41,7 @@ type Server struct {
 	sysBackup *sysbackup.Manager
 	notif     *notifications.Engine
 	billing   *billing.Engine
+	fed       *federation.Engine
 	devOrigin string
 	staticFS  fs.FS
 }
@@ -58,6 +60,7 @@ func NewServer(db *sql.DB, vault *crypto.Vault, authSvc *auth.Service, col *coll
 		sysBackup: sysBackup,
 		notif:     notifications.NewEngine(db, vault),
 		billing:   billing.NewEngine(db),
+		fed:       federation.NewEngine(db, vault),
 		devOrigin: devOrigin,
 		staticFS:  staticFS,
 	}
@@ -73,6 +76,11 @@ func (s *Server) BillingEngine() *billing.Engine {
 	return s.billing
 }
 
+// FederationEngine returns the optional Hub/Provider federation engine.
+func (s *Server) FederationEngine() *federation.Engine {
+	return s.fed
+}
+
 // Handler returns the configured HTTP handler with CORS and security headers.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -86,6 +94,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerPhase25Routes(mux)
 	s.registerPhase26Routes(mux)
 	s.registerPhase27Routes(mux)
+	s.registerPhase28Routes(mux)
 	mux.HandleFunc("GET /api/v1/auth/oidc/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleGetOIDCConfig))
 	mux.HandleFunc("PUT /api/v1/auth/oidc/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateOIDCConfig))
 	mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)

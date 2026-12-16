@@ -801,6 +801,34 @@ CREATE TABLE IF NOT EXISTS invoice_lines (
 	total_cents INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_invoice_lines_invoice ON invoice_lines(invoice_id);
+
+CREATE TABLE IF NOT EXISTS federation_config (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	mode TEXT NOT NULL DEFAULT 'standalone' CHECK(mode IN ('standalone', 'hub', 'provider')),
+	node_id TEXT NOT NULL DEFAULT '',
+	node_name TEXT NOT NULL DEFAULT '',
+	public_url TEXT NOT NULL DEFAULT '',
+	region TEXT NOT NULL DEFAULT '',
+	hub_url TEXT NOT NULL DEFAULT '',
+	hub_public_key TEXT NOT NULL DEFAULT '',
+	hub_fee_percent REAL NOT NULL DEFAULT 3.0,
+	private_key_enc TEXT NOT NULL DEFAULT '',
+	public_key TEXT NOT NULL DEFAULT '',
+	registration_token_hash TEXT NOT NULL DEFAULT '',
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS federation_providers (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	region TEXT NOT NULL DEFAULT '',
+	endpoint_url TEXT NOT NULL,
+	public_key TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'online',
+	manifest_json TEXT NOT NULL DEFAULT '{}',
+	last_heartbeat_at DATETIME,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {

@@ -114,6 +114,7 @@ func main() {
 	notifEng := apiSrv.NotifEngine()
 	go notifEng.Start(ctx)
 	go apiSrv.BillingEngine().Start(ctx, col.GetAllSnapshots)
+	go apiSrv.FederationEngine().Start(ctx, apiSrv.BuildLocalManifest)
 	alertEval.SetOnAlert(func(cbCtx context.Context, ev alerts.Event) {
 		cat := "alerts"
 		if ev.RuleID == "rule-host-down" {

@@ -2236,6 +2236,63 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ status }),
     }),
+
+  // Phase 28: Optional Federation (Hub / Provider Mode)
+  federationConfig: () =>
+    request<{
+      config: {
+        mode: 'standalone' | 'hub' | 'provider';
+        node_id: string;
+        node_name: string;
+        public_url: string;
+        region: string;
+        hub_url: string;
+        hub_public_key?: string;
+        hub_fee_percent: number;
+        public_key: string;
+        has_registration_token: boolean;
+      };
+      manifest: {
+        region: string;
+        host_count: number;
+        total_vcpu: number;
+        total_memory_gb: number;
+        instance_count: number;
+        catalog_plans: number;
+        currency: string;
+      };
+    }>('/api/v1/federation/config'),
+  saveFederationConfig: (payload: {
+    mode: 'standalone' | 'hub' | 'provider';
+    node_name: string;
+    public_url: string;
+    region: string;
+    hub_url: string;
+    hub_fee_percent: number;
+  }) => request<{ config: unknown }>('/api/v1/federation/config', { method: 'PUT', body: JSON.stringify(payload) }),
+  rotateFederationToken: () =>
+    request<{ registration_token: string }>('/api/v1/federation/hub/rotate-token', { method: 'POST' }),
+  federationProviders: () =>
+    request<{
+      providers: Array<{
+        id: string;
+        name: string;
+        region: string;
+        endpoint_url: string;
+        status: string;
+        manifest: { host_count: number; total_vcpu: number; total_memory_gb: number; instance_count: number; catalog_plans: number; currency: string };
+        last_heartbeat_at?: string;
+      }>;
+    }>('/api/v1/federation/hub/providers'),
+  deleteFederationProvider: (id: string) =>
+    request<{ deleted: string }>(`/api/v1/federation/hub/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  federationJoinHub: (hub_url: string, registration_token: string) =>
+    request<{ status: string }>('/api/v1/federation/provider/join', {
+      method: 'POST',
+      body: JSON.stringify({ hub_url, registration_token }),
+    }),
+  federationHeartbeatNow: () =>
+    request<{ status: string }>('/api/v1/federation/provider/heartbeat', { method: 'POST' }),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {
