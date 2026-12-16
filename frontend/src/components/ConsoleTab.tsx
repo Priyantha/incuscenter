@@ -31,13 +31,16 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
   const dataDispRef = useRef<{ dispose: () => void } | null>(null);
   const spiceRef = useRef<SpiceMainConn | null>(null);
   const spiceScreenRef = useRef<HTMLDivElement | null>(null);
-  const [mode, setMode] = useState<'exec' | 'serial' | 'bootlog' | 'vga'>('exec');
+  const [mode, setMode] = useState<'exec' | 'serial' | 'bootlog' | 'instlogs' | 'vga'>('exec');
   const [shell, setShell] = useState('auto');
   const [connected, setConnected] = useState(false);
   const [vgaConnected, setVgaConnected] = useState(false);
   const [vgaStatus, setVgaStatus] = useState('');
   const [bootLog, setBootLog] = useState('');
   const [loadingLog, setLoadingLog] = useState(false);
+  const [instLogFiles, setInstLogFiles] = useState<string[]>([]);
+  const [selectedLogFile, setSelectedLogFile] = useState('');
+  const [instLogContent, setInstLogContent] = useState('');
 
   const canOperate = userRole === 'admin' || userRole === 'operator';
   const isVM = instanceType === 'virtual-machine';
@@ -296,6 +299,32 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
             >
               <FileText className="w-3 h-3" /> Boot Log
             </button>
+            <button
+              onClick={async () => {
+                disconnect();
+                setMode('instlogs');
+                setLoadingLog(true);
+                try {
+                  const res = await api.listInstanceLogs(hostId, instanceName, project);
+                  const files = res.logs || [];
+                  setInstLogFiles(files);
+                  if (files.length > 0) {
+                    setSelectedLogFile(files[0]);
+                    const fRes = await api.getInstanceLogFile(hostId, instanceName, files[0], project);
+                    setInstLogContent(fRes.content || '(empty log file)');
+                  } else {
+                    setInstLogContent('(no daemon/hypervisor log files available)');
+                  }
+                } catch (err) {
+                  setInstLogContent(err instanceof Error ? err.message : 'Failed to load logs');
+                } finally {
+                  setLoadingLog(false);
+                }
+              }}
+              className={`px-2.5 py-1 border-l border-slate-300 cursor-pointer inline-flex items-center gap-1 ${mode === 'instlogs' ? 'bg-[#087363] text-white' : 'text-slate-700 hover:bg-slate-50'}`}
+            >
+              <FileText className="w-3 h-3" /> Instance Logs
+            </button>
             {isVM && (
               <button
                 onClick={() => {
@@ -367,6 +396,48 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
         <pre className="h-[460px] overflow-auto bg-[#0b1622] text-slate-200 font-mono text-xs p-4 whitespace-pre-wrap">
           {loadingLog ? 'Loading console boot log...' : bootLog}
         </pre>
+      )}
+
+      {mode === 'instlogs' && (
+        <div className="bg-[#0b1622] text-slate-200">
+          <div className="px-4 py-2 bg-slate-900 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {instLogFiles.map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={async () => {
+                    setSelectedLogFile(f);
+                    setLoadingLog(true);
+                    try {
+                      const fRes = await api.getInstanceLogFile(hostId, instanceName, f, project);
+                      setInstLogContent(fRes.content || '(empty log file)');
+                    } catch (err) {
+                      setInstLogContent(err instanceof Error ? err.message : 'Failed to load log');
+                    } finally {
+                      setLoadingLog(false);
+                    }
+                  }}
+                  className={`px-2 py-0.5 rounded font-mono cursor-pointer ${
+                    selectedLogFile === f ? 'bg-teal-600 text-white font-semibold' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {f}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => navigator.clipboard.writeText(instLogContent)}
+              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+            >
+              Copy Log
+            </button>
+          </div>
+          <pre className="p-4 text-[11px] font-mono overflow-auto max-h-[480px] whitespace-pre-wrap">
+            {loadingLog ? 'Loading instance log...' : instLogContent}
+          </pre>
+        </div>
       )}
 
       {mode === 'vga' && (

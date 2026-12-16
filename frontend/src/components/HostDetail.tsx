@@ -186,6 +186,37 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                 >
                   <Upload className="w-3.5 h-3.5" /> Import VM
                 </button>
+                <label
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 cursor-pointer"
+                  title="Import / restore an Incus backup archive (.tar.gz / .tar.zst / .tar.xz)"
+                >
+                  <Upload className="w-3.5 h-3.5" /> Import Backup
+                  <input
+                    type="file"
+                    accept=".tar,.gz,.tgz,.zst,.xz,.bz2"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      const defaultName = file.name.replace(/\.(tar\.(gz|zst|xz|bz2)|tgz|tar)$/i, '').replace(/[^a-zA-Z0-9-]/g, '-');
+                      const targetName = window.prompt('Target instance name (leave blank to use name inside archive):', defaultName) ?? '';
+                      const defaultPool = snapshot.storage_pools[0]?.name || 'default';
+                      const targetPool = window.prompt('Target storage pool:', defaultPool) ?? defaultPool;
+                      try {
+                        await api.importInstanceBackupArchive(host.id, file, {
+                          project: 'default',
+                          name: targetName.trim() || undefined,
+                          pool: targetPool.trim() || undefined,
+                        });
+                        window.alert(`Backup archive "${file.name}" imported successfully.`);
+                        onSync();
+                      } catch (err) {
+                        window.alert(err instanceof Error ? err.message : 'Backup archive import failed');
+                      }
+                    }}
+                  />
+                </label>
                 <button
                   onClick={onSync}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"

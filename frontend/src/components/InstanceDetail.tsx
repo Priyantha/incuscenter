@@ -37,6 +37,7 @@ interface InstanceDetailProps {
   userRole: Role;
   onRefresh: () => void;
   onBackToHost: () => void;
+  onSelectInstance?: (inst: Instance) => void;
 }
 
 export const InstanceDetail: React.FC<InstanceDetailProps> = ({
@@ -46,6 +47,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
   userRole,
   onRefresh,
   onBackToHost,
+  onSelectInstance,
 }) => {
   const [tab, setTab] = useState<'summary' | 'monitor' | 'snapshots' | 'console' | 'files' | 'configure'>('summary');
   const [inst, setInst] = useState<Instance>(initialInstance);
@@ -431,6 +433,26 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
               </button>
               <span>/</span>
               <span>project: {inst.project}</span>
+              {onSelectInstance && snapshot.instances.length > 1 && (
+                <>
+                  <span>/</span>
+                  <select
+                    value={`${inst.project}/${inst.name}`}
+                    onChange={(e) => {
+                      const target = snapshot.instances.find((i) => `${i.project}/${i.name}` === e.target.value);
+                      if (target) onSelectInstance(target);
+                    }}
+                    className="px-2 py-0.5 border border-slate-200 rounded bg-slate-50 text-slate-700 font-mono text-xs cursor-pointer"
+                    title="Quickly switch to another instance on this host"
+                  >
+                    {snapshot.instances.map((i) => (
+                      <option key={`${i.project}/${i.name}`} value={`${i.project}/${i.name}`}>
+                        {i.name} ({i.status})
+                      </option>
+                    ))}
+                  </select>
+                </>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2.5 mt-1">
               <h2 className="text-xl font-bold text-slate-900">{inst.name}</h2>
@@ -526,8 +548,39 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
             </button>
             <button
               disabled={!canOperate || busy}
-              onClick={handleExportBackup}
-              title="Create and download compressed Incus backup archive (.tar.gz)"
+              onClick={async () => {
+                const comp = window.prompt('Backup compression algorithm (gzip, zstd, xz, bzip2, none):', 'gzip');
+                if (comp === null) return;
+                const cleanComp = comp.trim() || 'gzip';
+                if (cleanComp === 'gzip') {
+                  handleExportBackup();
+                  return;
+                }
+                setBusy(true);
+                setNotice({ type: 'ok', text: `Exporting ${cleanComp} backup archive for ${inst.name}...` });
+                try {
+                  const resp = await fetch(
+                    `/api/v1/hosts/${encodeURIComponent(snapshot.host.id)}/instances/${encodeURIComponent(inst.name)}/backup/export-custom?project=${encodeURIComponent(inst.project)}&compression=${encodeURIComponent(cleanComp)}`,
+                    { method: 'POST', credentials: 'include' }
+                  );
+                  if (!resp.ok) throw new Error(await resp.text());
+                  const blob = await resp.blob();
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `${inst.name}-backup.${cleanComp === 'zstd' ? 'tar.zst' : cleanComp === 'xz' ? 'tar.xz' : cleanComp === 'bzip2' ? 'tar.bz2' : 'tar'}`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  URL.revokeObjectURL(url);
+                  setNotice({ type: 'ok', text: `Downloaded ${cleanComp} backup archive.` });
+                } catch (err) {
+                  setNotice({ type: 'err', text: err instanceof Error ? err.message : 'Backup export failed' });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              title="Create and download compressed Incus backup archive (gzip/zstd/xz/bzip2/none)"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" /> Export Backup

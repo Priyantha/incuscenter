@@ -254,6 +254,32 @@ export const SnapshotsTab: React.FC<SnapshotsTabProps> = ({ hostId, instance, us
                     <td className="px-4 py-2.5 text-right space-x-2">
                       <button
                         disabled={busy}
+                        onClick={async () => {
+                          const targetName = window.prompt(
+                            `Create a new instance cloned from snapshot "${s.name}":`,
+                            `${instance.name}-${s.name.replace(/[^a-zA-Z0-9-]/g, '-')}`
+                          );
+                          if (!targetName?.trim()) return;
+                          setBusy(true);
+                          setMsg(null);
+                          try {
+                            await api.cloneFromSnapshot(hostId, instance.name, s.name, instance.project, {
+                              target_name: targetName.trim(),
+                            });
+                            setMsg({ type: 'ok', text: `Cloning "${instance.name}/${s.name}" into new instance "${targetName.trim()}" (see Recent Tasks).` });
+                          } catch (err) {
+                            setMsg({ type: 'err', text: err instanceof Error ? err.message : 'Clone from snapshot failed' });
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                        title="Create a new instance from this snapshot"
+                      >
+                        Clone
+                      </button>
+                      <button
+                        disabled={busy}
                         onClick={() => handleRestore(s)}
                         className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-teal-300 bg-teal-50 text-teal-800 hover:bg-teal-100 cursor-pointer"
                       >

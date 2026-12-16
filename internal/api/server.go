@@ -367,6 +367,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/ops/log-forwarders/{id}/apply", s.authSvc.RequireRole(auth.RoleAdmin, s.handleApplyLogForwarder))
 	mux.HandleFunc("GET /api/v1/oci/health-diagnostics", s.authSvc.RequireRole(auth.RoleViewer, s.handleOCIHealthDiagnostics))
 
+	// Phase 20: Guest Directory Browser, Instance Logs Viewer, Clone from Snapshot, Backup Import & Compression Options
+	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/files/list", s.authSvc.RequireRole(auth.RoleViewer, s.handleListInstanceDir))
+	mux.HandleFunc("DELETE /api/v1/hosts/{id}/instances/{name}/files", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteInstanceFile))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/files/download", s.authSvc.RequireRole(auth.RoleViewer, s.handleDownloadInstanceFile))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/logs", s.authSvc.RequireRole(auth.RoleViewer, s.handleListInstanceLogs))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/logs/{file}", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetInstanceLogFile))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/snapshots/{snap}/clone", s.authSvc.RequireRole(auth.RoleOperator, s.handleCloneFromSnapshot))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/backup/export-custom", s.authSvc.RequireRole(auth.RoleOperator, s.handleExportInstanceBackupWithOptions))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/import-backup", s.authSvc.RequireRole(auth.RoleOperator, s.handleImportInstanceBackupArchive))
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})

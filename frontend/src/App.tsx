@@ -733,6 +733,14 @@ export function App() {
               userRole={user.role}
               onRefresh={loadData}
               onBackToHost={() => setRoute({ kind: 'host', hostId: activeHostSnap.host.id })}
+              onSelectInstance={(nextInst) =>
+                setRoute({
+                  kind: 'instance',
+                  hostId: activeHostSnap.host.id,
+                  project: nextInst.project,
+                  name: nextInst.name,
+                })
+              }
             />
           )}
 

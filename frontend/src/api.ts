@@ -1609,6 +1609,52 @@ export const api = {
         reasons: string[];
       }>;
     }>('/api/v1/oci/health-diagnostics'),
+
+  // Phase 20: Directory Browser, Instance Logs Viewer, Clone from Snapshot, Backup Import & Compression
+  deleteInstanceFile: (hostId: string, name: string, project: string, filePath: string) =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/files?project=${encodeURIComponent(project)}&path=${encodeURIComponent(filePath)}`,
+      { method: 'DELETE' }
+    ),
+  listInstanceLogs: (hostId: string, name: string, project = 'default') =>
+    request<{ logs: string[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/logs?project=${encodeURIComponent(project)}`
+    ),
+  getInstanceLogFile: (hostId: string, name: string, filename: string, project = 'default') =>
+    request<{ file: string; content: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/logs/${encodeURIComponent(filename)}?project=${encodeURIComponent(project)}`
+    ),
+  cloneFromSnapshot: (
+    hostId: string,
+    name: string,
+    snap: string,
+    project: string,
+    payload: { target_name: string; target_pool?: string }
+  ) =>
+    request<{ task: TaskRecord }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/snapshots/${encodeURIComponent(snap)}/clone?project=${encodeURIComponent(project)}`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  importInstanceBackupArchive: async (
+    hostId: string,
+    file: File,
+    opts: { project?: string; name?: string; pool?: string }
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.project) qs.set('project', opts.project);
+    if (opts.name) qs.set('name', opts.name);
+    if (opts.pool) qs.set('pool', opts.pool);
+    const res = await fetch(`/api/v1/hosts/${encodeURIComponent(hostId)}/instances/import-backup?${qs.toString()}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    if (!res.ok) {
+      throw new Error(await res.text());
+    }
+    return res.json() as Promise<{ status: string; name: string; pool: string }>;
+  },
 };
 
 export function formatBytes(bytes: number | null | undefined): string {
