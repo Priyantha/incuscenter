@@ -231,37 +231,61 @@ func RedfishPowerAction(ctx context.Context, cfg ClientConfig, resetType string)
 		return fmt.Errorf("redfish reset HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
-	// If Redfish returned 202 Accepted with a Task Monitor Location, check task completion.
+	// If Redfish returned 202 Accepted with a Task Monitor Location, poll until the async task finishes.
 	if resp.StatusCode == http.StatusAccepted {
 		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
 			monURL := loc
 			if !strings.HasPrefix(loc, "http://") && !strings.HasPrefix(loc, "https://") {
 				monURL = base + "/" + strings.TrimLeft(loc, "/")
 			}
-			var taskResp struct {
-				TaskState string `json:"TaskState"`
-			}
-			if mErr := doGetJSON(ctx, client, monURL, "", cfg.Username, cfg.Secret, &taskResp); mErr != nil {
-				return fmt.Errorf("redfish async task monitor failed: %w", mErr)
-			}
-			switch strings.ToLower(taskResp.TaskState) {
-			case "exception", "killed", "cancelled", "interrupted":
-				return fmt.Errorf("redfish async reset task ended in state %q", taskResp.TaskState)
+			for attempt := 0; attempt < 15; attempt++ {
+				var taskResp struct {
+					TaskState string `json:"TaskState"`
+				}
+				if mErr := doGetJSON(ctx, client, monURL, "", cfg.Username, cfg.Secret, &taskResp); mErr != nil {
+					return fmt.Errorf("redfish async task monitor failed: %w", mErr)
+				}
+				switch strings.ToLower(strings.TrimSpace(taskResp.TaskState)) {
+				case "completed":
+					attempt = 999 // done
+				case "exception", "killed", "cancelled", "interrupted":
+					return fmt.Errorf("redfish async reset task ended in state %q", taskResp.TaskState)
+				case "new", "starting", "running", "pending", "stopping", "suspending":
+					select {
+					case <-ctx.Done():
+						return fmt.Errorf("redfish async task monitor timed out: %w", ctx.Err())
+					case <-time.After(400 * time.Millisecond):
+					}
+				default:
+					attempt = 999
+				}
 			}
 		}
 	}
 
-	// For ForceOff fencing (or 202 Accepted ForceOff), actively verify PowerState == "Off" before returning success!
+	// For ForceOff fencing (202 Accepted), actively poll & verify PowerState == "Off" before returning success!
 	if resetType == "ForceOff" && resp.StatusCode == http.StatusAccepted {
-		var sysState struct {
-			PowerState string `json:"PowerState"`
+		var lastPowerState string
+		for attempt := 0; attempt < 10; attempt++ {
+			var sysState struct {
+				PowerState string `json:"PowerState"`
+			}
+			if err := doGetJSON(ctx, client, base+sysPath, "", cfg.Username, cfg.Secret, &sysState); err != nil {
+				return fmt.Errorf("redfish verify power-off failed: %w", err)
+			}
+			lastPowerState = strings.TrimSpace(sysState.PowerState)
+			if strings.EqualFold(lastPowerState, "Off") {
+				return nil
+			}
+			if attempt < 9 {
+				select {
+				case <-ctx.Done():
+					return fmt.Errorf("redfish ForceOff not confirmed before timeout (PowerState=%q): %w", lastPowerState, ctx.Err())
+				case <-time.After(300 * time.Millisecond):
+				}
+			}
 		}
-		if err := doGetJSON(ctx, client, base+sysPath, "", cfg.Username, cfg.Secret, &sysState); err != nil {
-			return fmt.Errorf("redfish verify power-off failed: %w", err)
-		}
-		if !strings.EqualFold(strings.TrimSpace(sysState.PowerState), "Off") {
-			return fmt.Errorf("redfish ForceOff not confirmed: system PowerState is still %q", sysState.PowerState)
-		}
+		return fmt.Errorf("redfish ForceOff not confirmed: system PowerState is still %q", lastPowerState)
 	}
 	return nil
 }
