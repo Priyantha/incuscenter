@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"incuscenter/internal/auth"
+	"incuscenter/internal/collector"
+	"incuscenter/internal/incus"
 )
 
 func TestPhase2VSphereParityE2E(t *testing.T) {
@@ -194,5 +196,82 @@ func TestPhase2VSphereParityE2E(t *testing.T) {
 	_ = srv.db.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = 'orphan-1'`).Scan(&recStatus)
 	if recStatus != "unknown" {
 		t.Fatalf("expected orphaned task to be marked 'unknown', got %q", recStatus)
+	}
+}
+
+func TestClusterScopedAdmissionAndTargetMemberEvacuation(t *testing.T) {
+	srv, _, _, cleanup := newTestAPIServer(t, "cluster_scoped_admission")
+	defer cleanup()
+	ctx := context.Background()
+
+	// Cluster A: a1 (16 GiB, running 12 GiB VM) + a2 (8 GiB, empty) -> a1 CANNOT evacuate within Cluster A.
+	// Cluster B: b1 (64 GiB, empty) + b2 (64 GiB, empty) -> plenty of capacity, MUST NOT be borrowed by Cluster A!
+	clusterAMembers := []incus.ClusterMember{
+		{ServerName: "a1", URL: "https://10.1.0.1:8443", Status: "Online"},
+		{ServerName: "a2", URL: "https://10.1.0.2:8443", Status: "Online"},
+	}
+	clusterBMembers := []incus.ClusterMember{
+		{ServerName: "b1", URL: "https://10.2.0.1:8443", Status: "Online"},
+		{ServerName: "b2", URL: "https://10.2.0.2:8443", Status: "Online"},
+	}
+	makeRes := func(cpu int, ramGiB int64) *incus.HostResources {
+		r := &incus.HostResources{}
+		r.CPU.Total = cpu
+		r.Memory.Total = ramGiB * 1024 * 1024 * 1024
+		return r
+	}
+	snaps := []collector.HostSnapshot{
+		{
+			Host:           incus.HostRecord{ID: "h-a1", Name: "a1", Endpoint: "https://10.1.0.1:8443", Status: "online"},
+			Resources:      makeRes(8, 16),
+			ClusterMembers: clusterAMembers,
+			Instances: []incus.Instance{
+				{Name: "big-vm", Status: "Running", Location: "a1", ExpandedConfig: map[string]string{"limits.cpu": "2", "limits.memory": "12GiB"}},
+			},
+		},
+		{
+			Host:           incus.HostRecord{ID: "h-a2", Name: "a2", Endpoint: "https://10.1.0.2:8443", Status: "online"},
+			Resources:      makeRes(8, 8),
+			ClusterMembers: clusterAMembers,
+			// Real Incus cluster returns all cluster instances on every member with Location set!
+			Instances: []incus.Instance{
+				{Name: "big-vm", Status: "Running", Location: "a1", ExpandedConfig: map[string]string{"limits.cpu": "2", "limits.memory": "12GiB"}},
+			},
+		},
+		{
+			Host:           incus.HostRecord{ID: "h-b1", Name: "b1", Endpoint: "https://10.2.0.1:8443", Status: "online"},
+			Resources:      makeRes(32, 64),
+			ClusterMembers: clusterBMembers,
+		},
+		{
+			Host:           incus.HostRecord{ID: "h-b2", Name: "b2", Endpoint: "https://10.2.0.2:8443", Status: "online"},
+			Resources:      makeRes(32, 64),
+			ClusterMembers: clusterBMembers,
+		},
+	}
+
+	// 1. Cluster scoping isolates Cluster A from Cluster B
+	scopedA := scopeSnapshotsForHost(snaps, "h-a2")
+	if len(scopedA) != 2 {
+		t.Fatalf("expected Cluster A scope to contain exactly 2 hosts, got %d", len(scopedA))
+	}
+	repA := srv.computeHAAdmissionReport(ctx, scopedA)
+	if repA.Compliant {
+		t.Fatalf("expected Cluster A to be non-compliant (12 GiB VM cannot fit on 8 GiB peer a2), got compliant=true")
+	}
+	var simA1, simA2 *hostFailureSim
+	for i := range repA.Simulations {
+		if repA.Simulations[i].HostID == "h-a1" {
+			simA1 = &repA.Simulations[i]
+		}
+		if repA.Simulations[i].HostID == "h-a2" {
+			simA2 = &repA.Simulations[i]
+		}
+	}
+	if simA1 == nil || simA1.CanEvacuate {
+		t.Fatalf("expected a1 evacuation to be blocked within Cluster A, got %+v", simA1)
+	}
+	if simA2 == nil || !simA2.CanEvacuate || simA2.RunningWorkloads != 0 {
+		t.Fatalf("expected a2 (0 local workloads, Location=a1 filtered out) to be evacuable, got %+v", simA2)
 	}
 }

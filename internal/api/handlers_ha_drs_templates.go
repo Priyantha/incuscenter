@@ -841,10 +841,7 @@ func (s *Server) handleHAProactiveCheck(w http.ResponseWriter, r *http.Request) 
 			if strings.EqualFold(tel.Health, "Warning") || strings.EqualFold(tel.Health, "Critical") {
 				act = "Hardware degradation detected — recommend proactive evacuation"
 				if pe != 0 {
-					// Check N+1 HA Admission Control reserve before proactive evacuation!
-					if okEvac, evacReason := s.checkAdmissionForEvacuation(r.Context(), hID); !okEvac {
-						act = "Proactive evacuation blocked by HA Admission Control: " + evacReason
-					} else if conn, hostRec, cErr := s.collector.GetConnector(r.Context(), hID); cErr == nil && hostRec != nil {
+					if conn, hostRec, cErr := s.collector.GetConnector(r.Context(), hID); cErr == nil && hostRec != nil {
 						// Use Incus's authoritative /1.0 environment.server_name strictly (never fall back to local display name on conflict).
 						targetMember := ""
 						if info, iErr := conn.GetServerInfo(r.Context()); iErr == nil && info != nil {
@@ -868,7 +865,9 @@ func (s *Server) handleHAProactiveCheck(w http.ResponseWriter, r *http.Request) 
 								}
 							}
 							if matched != "" {
-								if _, eErr := conn.SetClusterMemberState(r.Context(), matched, "evacuate"); eErr != nil {
+								if okEvac, evacReason := s.checkAdmissionForEvacuation(r.Context(), hID, matched); !okEvac {
+									act = "Proactive evacuation blocked by HA Admission Control: " + evacReason
+								} else if _, eErr := conn.SetClusterMemberState(r.Context(), matched, "evacuate"); eErr != nil {
 									act = "Proactive evacuation failed: " + eErr.Error()
 								} else {
 									act = fmt.Sprintf("Proactive evacuation triggered for explicitly matched cluster member %q", matched)

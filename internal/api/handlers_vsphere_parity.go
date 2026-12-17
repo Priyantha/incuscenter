@@ -481,10 +481,25 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 		}
 		effRAM := physRAMGiB * ratios.ram * (1.0 - float64(cfg.RAMReservePct)/100.0)
 
+		// Resolve this host's cluster member name (if clustered) so we only count instances located on THIS member.
+		localMemberName := ""
+		if len(sn.ClusterMembers) > 0 {
+			epNorm := strings.TrimRight(strings.TrimSpace(sn.Host.Endpoint), "/")
+			for _, cm := range sn.ClusterMembers {
+				if strings.EqualFold(strings.TrimRight(strings.TrimSpace(cm.URL), "/"), epNorm) || strings.EqualFold(cm.ServerName, sn.Host.Name) {
+					localMemberName = cm.ServerName
+					break
+				}
+			}
+		}
+
 		usedCPU, usedRAMMB, running := 0, 0, 0
 		var vms []vmNeed
 		for _, inst := range sn.Instances {
 			if !strings.EqualFold(inst.Status, "Running") {
+				continue
+			}
+			if localMemberName != "" && inst.Location != "" && !strings.EqualFold(inst.Location, localMemberName) {
 				continue
 			}
 			running++
@@ -716,7 +731,65 @@ func (s *Server) handleSaveHAAdmissionConfig(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "config": req})
 }
 
-func (s *Server) checkAdmissionForEvacuation(ctx context.Context, hostID string) (bool, string) {
+// scopeSnapshotsForHost isolates HA Admission Control to the target host's own cluster peers
+// (never borrowing failover capacity from an unrelated Incus cluster).
+func scopeSnapshotsForHost(snaps []collector.HostSnapshot, targetHostID string) []collector.HostSnapshot {
+	var anchor *collector.HostSnapshot
+	for i := range snaps {
+		if snaps[i].Host.ID == targetHostID {
+			anchor = &snaps[i]
+			break
+		}
+	}
+	if anchor == nil {
+		return snaps
+	}
+	// If the anchor host belongs to an Incus cluster, include ONLY snapshots that are members of the same cluster.
+	if len(anchor.ClusterMembers) > 0 {
+		memberNames := map[string]bool{}
+		memberURLs := map[string]bool{}
+		for _, cm := range anchor.ClusterMembers {
+			if n := strings.ToLower(strings.TrimSpace(cm.ServerName)); n != "" {
+				memberNames[n] = true
+			}
+			if u := strings.ToLower(strings.TrimRight(strings.TrimSpace(cm.URL), "/")); u != "" {
+				memberURLs[u] = true
+			}
+		}
+		var scoped []collector.HostSnapshot
+		for _, sn := range snaps {
+			if sn.Host.ID == anchor.Host.ID {
+				scoped = append(scoped, sn)
+				continue
+			}
+			if memberNames[strings.ToLower(strings.TrimSpace(sn.Host.Name))] ||
+				memberURLs[strings.ToLower(strings.TrimRight(strings.TrimSpace(sn.Host.Endpoint), "/"))] {
+				scoped = append(scoped, sn)
+				continue
+			}
+			// Also match if sn's own ClusterMembers overlap with anchor's cluster members.
+			for _, cm := range sn.ClusterMembers {
+				if memberNames[strings.ToLower(strings.TrimSpace(cm.ServerName))] ||
+					memberURLs[strings.ToLower(strings.TrimRight(strings.TrimSpace(cm.URL), "/"))] {
+					scoped = append(scoped, sn)
+					break
+				}
+			}
+		}
+		return scoped
+	}
+	// Standalone host: exclude hosts that belong to an explicit Incus cluster so standalone pools
+	// never borrow capacity from separate clusters.
+	var scoped []collector.HostSnapshot
+	for _, sn := range snaps {
+		if len(sn.ClusterMembers) == 0 {
+			scoped = append(scoped, sn)
+		}
+	}
+	return scoped
+}
+
+func (s *Server) checkAdmissionForEvacuation(ctx context.Context, connHostID, targetMember string) (bool, string) {
 	cfg := s.loadHAAdmissionConfig(ctx)
 	if !cfg.EnforceOnEvacuate {
 		return true, ""
@@ -725,20 +798,78 @@ func (s *Server) checkAdmissionForEvacuation(ctx context.Context, hostID string)
 	if err != nil {
 		return true, ""
 	}
-	rep := s.computeHAAdmissionReport(ctx, snaps)
+	scoped := scopeSnapshotsForHost(snaps, connHostID)
+
+	// Resolve the target host snapshot corresponding to targetMember (NOT necessarily connHostID).
+	resolvedHostID := ""
+	targetMember = strings.TrimSpace(targetMember)
+	if targetMember != "" {
+		// Look up targetMember's URL from connHostID's cluster member list if available.
+		targetURL := ""
+		for _, sn := range scoped {
+			for _, cm := range sn.ClusterMembers {
+				if strings.EqualFold(cm.ServerName, targetMember) {
+					targetURL = strings.ToLower(strings.TrimRight(strings.TrimSpace(cm.URL), "/"))
+					break
+				}
+			}
+			if targetURL != "" {
+				break
+			}
+		}
+		for _, sn := range scoped {
+			if sn.Host.ID == targetMember || strings.EqualFold(sn.Host.Name, targetMember) ||
+				(targetURL != "" && strings.ToLower(strings.TrimRight(strings.TrimSpace(sn.Host.Endpoint), "/")) == targetURL) {
+				resolvedHostID = sn.Host.ID
+				break
+			}
+		}
+		// If targetMember is a known cluster member that is NOT separately registered as a HostRecord,
+		// verify there are at least 2 online cluster members (otherwise evacuation is impossible).
+		if resolvedHostID == "" {
+			for _, sn := range scoped {
+				if sn.Host.ID == connHostID && len(sn.ClusterMembers) > 0 {
+					onlineMembers := 0
+					foundMember := false
+					for _, cm := range sn.ClusterMembers {
+						if strings.EqualFold(cm.ServerName, targetMember) {
+							foundMember = true
+						}
+						if strings.EqualFold(cm.Status, "Online") {
+							onlineMembers++
+						}
+					}
+					if foundMember && onlineMembers < 2 {
+						return false, fmt.Sprintf("Cannot evacuate cluster member %q: only %d online cluster member(s) available", targetMember, onlineMembers)
+					}
+					break
+				}
+			}
+			// Fail-closed if targetMember cannot be matched to a registered host snapshot with telemetry
+			// when multiple hosts are registered in the cluster.
+			if len(scoped) > 1 {
+				return false, fmt.Sprintf("Cannot verify N+1 evacuation capacity for cluster member %q: member host telemetry not registered", targetMember)
+			}
+			resolvedHostID = connHostID
+		}
+	} else {
+		resolvedHostID = connHostID
+	}
+
+	rep := s.computeHAAdmissionReport(ctx, scoped)
 	for _, sim := range rep.Simulations {
-		if sim.HostID == hostID {
+		if sim.HostID == resolvedHostID {
 			if !sim.CanEvacuate {
 				return false, sim.Reason
 			}
 			return true, ""
 		}
 	}
-	return true, ""
+	return false, fmt.Sprintf("Cannot verify N+1 evacuation capacity for %q: host is offline or missing from admission simulation", targetMember)
 }
 
 // checkAdmissionForNewWorkload simulates adding (addCPU, addRAMMB) onto targetHostID and checks
-// whether the cluster still satisfies N+1 HA Admission Control when enforce_on_create is enabled.
+// whether the host's cluster still satisfies N+1 HA Admission Control when enforce_on_create is enabled.
 func (s *Server) checkAdmissionForNewWorkload(ctx context.Context, targetHostID string, addCPU, addRAMMB int) (bool, string) {
 	cfg := s.loadHAAdmissionConfig(ctx)
 	if !cfg.EnforceOnCreate {
@@ -748,22 +879,24 @@ func (s *Server) checkAdmissionForNewWorkload(ctx context.Context, targetHostID 
 	if err != nil {
 		return true, ""
 	}
+	scoped := scopeSnapshotsForHost(snaps, targetHostID)
 	if addCPU <= 0 {
 		addCPU = 1
 	}
 	if addRAMMB <= 0 {
 		addRAMMB = 1024
 	}
-	// Inject a synthetic running workload onto targetHostID in the snapshot copy and run the exact N+1 simulation.
-	simSnaps := make([]collector.HostSnapshot, len(snaps))
-	for i, sn := range snaps {
+	// Inject a synthetic running workload onto targetHostID in the scoped snapshot copy and run the exact N+1 simulation.
+	simSnaps := make([]collector.HostSnapshot, len(scoped))
+	for i, sn := range scoped {
 		simSnaps[i] = sn
 		if sn.Host.ID == targetHostID {
 			copied := make([]incus.Instance, len(sn.Instances), len(sn.Instances)+1)
 			copy(copied, sn.Instances)
 			copied = append(copied, incus.Instance{
-				Name:   "__admission_probe__",
-				Status: "Running",
+				Name:     "__admission_probe__",
+				Status:   "Running",
+				Location: sn.Host.Name,
 				ExpandedConfig: map[string]string{
 					"limits.cpu":    strconv.Itoa(addCPU),
 					"limits.memory": fmt.Sprintf("%dMiB", addRAMMB),

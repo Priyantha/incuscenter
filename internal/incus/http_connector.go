@@ -171,7 +171,13 @@ func (c *HTTPConnector) initTransport(allowUnpinned bool, observedFP *string) er
 				}
 				return fmt.Errorf("TLS certificate fingerprint is not pinned (observed %s)", fp)
 			}
-			if !strings.EqualFold(expected, fp) {
+			normFP := func(s string) string {
+				s = strings.ToLower(strings.TrimSpace(s))
+				s = strings.TrimPrefix(s, "sha256:")
+				s = strings.ReplaceAll(s, ":", "")
+				return s
+			}
+			if normFP(expected) != normFP(fp) {
 				return fmt.Errorf("TLS certificate fingerprint mismatch: expected %s, got %s", expected, fp)
 			}
 			return nil

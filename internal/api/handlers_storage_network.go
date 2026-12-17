@@ -325,7 +325,7 @@ func (s *Server) handleClusterMemberState(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if req.Action == "evacuate" {
-		if ok, reason := s.checkAdmissionForEvacuation(r.Context(), hostID); !ok {
+		if ok, reason := s.checkAdmissionForEvacuation(r.Context(), hostID, member); !ok {
 			writeError(w, http.StatusConflict, reason)
 			return
 		}
