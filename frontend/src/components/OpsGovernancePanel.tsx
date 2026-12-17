@@ -17,16 +17,16 @@ import {
 } from 'lucide-react';
 import { api, formatRelativeTime } from '../api';
 import { FleetOSPoliciesPanel } from './FleetOSPoliciesPanel';
-import { OpsP4Panel } from './OpsP4Panel';
+import { OpsHAStorageDRSPanel } from './OpsHAStorageDRSPanel';
 import type { HostSnapshot, Role } from '../types';
 
-interface OpsP3PanelProps {
+interface OpsGovernancePanelProps {
   snapshots: HostSnapshot[];
   userRole: Role;
   onRefreshTasks: () => void;
 }
 
-export const OpsP3Panel: React.FC<OpsP3PanelProps> = ({ snapshots, userRole, onRefreshTasks }) => {
+export const OpsGovernancePanel: React.FC<OpsGovernancePanelProps> = ({ snapshots, userRole, onRefreshTasks }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
   const [subTab, setSubTab] = useState<'forecast' | 'showback' | 'affinity' | 'leases' | 'dr' | 'webhooks' | 'policies' | 'fleet_os' | 'ha_drs'>('forecast');
@@ -885,7 +885,7 @@ export const OpsP3Panel: React.FC<OpsP3PanelProps> = ({ snapshots, userRole, onR
 
       {/* Governance Policies */}
       {subTab === 'fleet_os' && <FleetOSPoliciesPanel snapshots={snapshots} userRole={userRole} />}
-      {subTab === 'ha_drs' && <OpsP4Panel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
+      {subTab === 'ha_drs' && <OpsHAStorageDRSPanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
 
       {subTab === 'policies' && (
         <form

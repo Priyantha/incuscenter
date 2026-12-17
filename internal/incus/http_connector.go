@@ -1832,3 +1832,31 @@ func parseSizeBytes(raw string) (int64, bool) {
 	}
 	return 0, false
 }
+
+// RebuildInstance reinstalls an existing container or virtual machine from a new image while preserving
+// its name, IP address, profiles, and attached devices via Incus's native POST /1.0/instances/{name}/rebuild API.
+func (c *HTTPConnector) RebuildInstance(ctx context.Context, project, name, remoteServer, remoteAlias, fingerprint string) (*Operation, error) {
+	if project == "" {
+		project = "default"
+	}
+	source := map[string]any{
+		"type": "image",
+	}
+	if strings.TrimSpace(fingerprint) != "" {
+		source["fingerprint"] = strings.TrimSpace(fingerprint)
+	} else {
+		if strings.TrimSpace(remoteServer) == "" {
+			remoteServer = "https://images.linuxcontainers.org"
+		}
+		source["mode"] = "pull"
+		source["protocol"] = "simplestreams"
+		source["server"] = strings.TrimSpace(remoteServer)
+		source["alias"] = strings.TrimSpace(remoteAlias)
+	}
+	body := map[string]any{
+		"source": source,
+	}
+	p := fmt.Sprintf("/1.0/instances/%s/rebuild?project=%s", url.PathEscape(name), url.QueryEscape(project))
+	_, op, err := c.doJSON(ctx, http.MethodPost, p, body, "", nil)
+	return op, err
+}

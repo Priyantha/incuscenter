@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Activity, Download, Mail, Play, Square, Plus, Trash2, CheckCircle2, Layers, Cpu } from 'lucide-react';
 import { api, formatBytes } from '../api';
-import { OpsP2Panel } from './OpsP2Panel';
-import { OpsP3Panel } from './OpsP3Panel';
+import { OpsHealthDiagnosticsPanel } from './OpsHealthDiagnosticsPanel';
+import { OpsGovernancePanel } from './OpsGovernancePanel';
 import { VMwareMigrateView } from './VMwareMigrateView';
 import { ProxmoxAutomationPanel } from './ProxmoxAutomationPanel';
 import type { HostSnapshot, Role } from '../types';
@@ -590,11 +590,11 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
         </form>
       )}
 
-      {tab === 'governance' && <OpsP3Panel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
+      {tab === 'governance' && <OpsGovernancePanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'proxmox_tools' && <ProxmoxAutomationPanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'vmware' && <VMwareMigrateView snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
 
-      {tab === 'health' && <OpsP2Panel snapshots={snapshots} isAdmin={isAdmin} />}
+      {tab === 'health' && <OpsHealthDiagnosticsPanel snapshots={snapshots} isAdmin={isAdmin} />}
     </div>
   );
 };

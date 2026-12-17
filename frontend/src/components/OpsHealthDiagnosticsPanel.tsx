@@ -3,12 +3,12 @@ import { HardDrive, RefreshCw, Download, CheckCircle2, AlertTriangle, Plus, Tras
 import { api, formatBytes } from '../api';
 import type { HostSnapshot } from '../types';
 
-interface OpsP2PanelProps {
+interface OpsHealthDiagnosticsPanelProps {
   snapshots: HostSnapshot[];
   isAdmin: boolean;
 }
 
-export const OpsP2Panel: React.FC<OpsP2PanelProps> = ({ snapshots, isAdmin }) => {
+export const OpsHealthDiagnosticsPanel: React.FC<OpsHealthDiagnosticsPanelProps> = ({ snapshots, isAdmin }) => {
   const [groups, setGroups] = useState<Array<{
     id: string;
     name: string;

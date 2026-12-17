@@ -16,13 +16,13 @@ import {
 import { api } from '../api';
 import type { HostSnapshot, Role } from '../types';
 
-interface OpsP4PanelProps {
+interface OpsHAStorageDRSPanelProps {
   snapshots: HostSnapshot[];
   userRole: Role;
   onRefreshTasks: () => void;
 }
 
-export const OpsP4Panel: React.FC<OpsP4PanelProps> = ({ snapshots, userRole, onRefreshTasks }) => {
+export const OpsHAStorageDRSPanel: React.FC<OpsHAStorageDRSPanelProps> = ({ snapshots, userRole, onRefreshTasks }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
   const [sec, setSec] = useState<'ha' | 'drs' | 'storage' | 'templates' | 'protection' | 'capture' | 'logs'>('ha');
