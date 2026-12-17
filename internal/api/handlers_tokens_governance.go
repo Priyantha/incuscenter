@@ -866,7 +866,7 @@ func (s *Server) handleRedfishPowerAction(w http.ResponseWriter, r *http.Request
 	var secEnc sql.NullString
 	var skipVerify int
 	err := s.db.QueryRowContext(r.Context(), `
-		SELECT kind, endpoint_url, username, secret_enc, ca_cert_pem, tls_skip_verify
+		SELECT kind, endpoint_url, username, encrypted_secret, ca_cert_pem, tls_skip_verify
 		FROM enterprise_integrations WHERE id = ?
 	`, id).Scan(&kind, &endpoint, &username, &secEnc, &caPEM, &skipVerify)
 	if err != nil {

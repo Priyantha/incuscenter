@@ -1000,31 +1000,45 @@ func (s *Server) handleTenantDeploy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	instType := "container"
-	if cat.WorkloadType == "vm" {
-		instType = "virtual-machine"
-	}
-	remoteServer := "https://images.linuxcontainers.org"
-	remoteAlias := strings.TrimPrefix(cat.ImageSource, "images:")
+	var op *incus.Operation
+	desc := fmt.Sprintf("Deployed by %s (%s) from catalog %s", user.Username, sc.Tenant.Slug, cat.Name)
 	if cat.WorkloadType == "oci" {
-		remoteServer = "https://registry-1.docker.io"
-		remoteAlias = strings.TrimPrefix(cat.ImageSource, "docker.io/")
+		registry, repo, tag := parseOCIImageRef(cat.ImageSource)
+		ociSpec := incus.OCIDeploySpec{
+			Project:     req.Project,
+			Name:        req.Name,
+			Description: desc,
+			Registry:    registry,
+			Repository:  repo,
+			Tag:         tag,
+			Profiles:    []string{"default"},
+			CPULimit:    strconv.Itoa(vcpu),
+			MemoryLimit: fmt.Sprintf("%dMiB", memMB),
+			AutoStart:   true,
+			StartNow:    true,
+		}
+		op, err = conn.CreateOCIInstance(r.Context(), ociSpec)
+	} else {
+		instType := "container"
+		if cat.WorkloadType == "vm" {
+			instType = "virtual-machine"
+		}
+		spec := incus.InstanceCreateSpec{
+			Project:      req.Project,
+			Name:         req.Name,
+			Description:  desc,
+			Type:         instType,
+			SourceType:   "remote",
+			RemoteServer: "https://images.linuxcontainers.org",
+			RemoteAlias:  strings.TrimPrefix(cat.ImageSource, "images:"),
+			Profiles:     []string{"default"},
+			RootSize:     fmt.Sprintf("%dGiB", diskGB),
+			CPULimit:     strconv.Itoa(vcpu),
+			MemoryLimit:  fmt.Sprintf("%dMiB", memMB),
+			StartNow:     true,
+		}
+		op, err = conn.CreateInstance(r.Context(), spec)
 	}
-	spec := incus.InstanceCreateSpec{
-		Project:      req.Project,
-		Name:         req.Name,
-		Description:  fmt.Sprintf("Deployed by %s (%s) from catalog %s", user.Username, sc.Tenant.Slug, cat.Name),
-		Type:         instType,
-		SourceType:   "remote",
-		RemoteServer: remoteServer,
-		RemoteAlias:  remoteAlias,
-		Profiles:     []string{"default"},
-		RootSize:     fmt.Sprintf("%dGiB", diskGB),
-		CPULimit:     strconv.Itoa(vcpu),
-		MemoryLimit:  fmt.Sprintf("%dMiB", memMB),
-		StartNow:     true,
-	}
-	op, err := conn.CreateInstance(r.Context(), spec)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("deploy failed: %v", err))
 		return
@@ -1371,4 +1385,34 @@ func (s *Server) handleDeleteTenantOIDC(w http.ResponseWriter, r *http.Request) 
 	}
 	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM tenant_oidc_providers WHERE id = ? AND tenant_id = ?`, r.PathValue("id"), tid)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": r.PathValue("id")})
+}
+
+// parseOCIImageRef splits an OCI image reference (e.g. "docker.io/library/nginx:alpine" or "ghcr.io/org/app:v1")
+// into a registry base URL, repository path, and tag for Incus's native OCI protocol.
+func parseOCIImageRef(ref string) (registry, repo, tag string) {
+	ref = strings.TrimSpace(ref)
+	registry = "https://docker.io"
+	tag = "latest"
+	if ref == "" {
+		return registry, "library/nginx", "alpine"
+	}
+	// Split tag (ignore port colon in registry hostname by looking after the last '/')
+	lastSlash := strings.LastIndex(ref, "/")
+	if colon := strings.LastIndex(ref, ":"); colon > lastSlash {
+		tag = ref[colon+1:]
+		ref = ref[:colon]
+	}
+	parts := strings.SplitN(ref, "/", 2)
+	if len(parts) == 2 && (strings.Contains(parts[0], ".") || strings.Contains(parts[0], ":") || parts[0] == "localhost") {
+		host := parts[0]
+		if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
+			registry = "https://" + host
+		} else {
+			registry = host
+		}
+		repo = parts[1]
+	} else {
+		repo = ref
+	}
+	return registry, repo, tag
 }

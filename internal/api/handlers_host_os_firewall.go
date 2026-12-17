@@ -1176,7 +1176,7 @@ func (s *Server) loadRedfishConfig(ctx context.Context, id string) (integrations
 	var secEnc sql.NullString
 	var skipVerify int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT kind, endpoint_url, username, secret_enc, ca_cert_pem, tls_skip_verify
+		SELECT kind, endpoint_url, username, encrypted_secret, ca_cert_pem, tls_skip_verify
 		FROM enterprise_integrations WHERE id = ?
 	`, id).Scan(&kind, &endpoint, &username, &secEnc, &caPEM, &skipVerify)
 	if err != nil {

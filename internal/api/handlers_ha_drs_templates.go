@@ -650,15 +650,38 @@ func (s *Server) handleHAEvaluate(w http.ResponseWriter, r *http.Request) {
 			}
 			action := "Host offline — ready to failover replicated workloads to " + failID
 			if req.Execute && failID != "" {
-				if autoFence != 0 && rfID != "" {
-					if cfg, err := s.loadRedfishConfig(r.Context(), rfID); err == nil {
-						_ = integrations.RedfishPowerAction(r.Context(), cfg, "ForceOff")
+				// Fail-closed fencing: when auto_fence is enabled, NEVER start replicas unless Redfish ForceOff is confirmed!
+				if autoFence != 0 {
+					if strings.TrimSpace(rfID) == "" {
+						action = "Failover blocked: auto_fence is enabled but no Redfish BMC integration is linked"
+						s.authSvc.RecordAudit(r.Context(), actor, "ha.failover.blocked", "host", hID, "failed", map[string]any{"reason": action})
+						findings = append(findings, haFinding{
+							HostID: hID, HostName: sn.Host.Name, Status: "fencing_failed", FailoverHostID: failID, Action: action,
+						})
+						continue
+					}
+					cfg, cfgErr := s.loadRedfishConfig(r.Context(), rfID)
+					if cfgErr != nil {
+						action = "Failover blocked: cannot load Redfish BMC config: " + cfgErr.Error()
+						s.authSvc.RecordAudit(r.Context(), actor, "ha.failover.blocked", "host", hID, "failed", map[string]any{"reason": action})
+						findings = append(findings, haFinding{
+							HostID: hID, HostName: sn.Host.Name, Status: "fencing_failed", FailoverHostID: failID, Action: action,
+						})
+						continue
+					}
+					if fErr := integrations.RedfishPowerAction(r.Context(), cfg, "ForceOff"); fErr != nil {
+						action = "Failover blocked: Redfish ForceOff fencing failed (" + fErr.Error() + ") — replica start aborted to prevent split-brain"
+						s.authSvc.RecordAudit(r.Context(), actor, "ha.failover.blocked", "host", hID, "failed", map[string]any{"reason": action})
+						findings = append(findings, haFinding{
+							HostID: hID, HostName: sn.Host.Name, Status: "fencing_failed", FailoverHostID: failID, Action: action,
+						})
+						continue
 					}
 				}
-				// Start replicated instances on failover host
+				// Start only successfully replicated instances on failover host after confirmed fencing.
 				started := 0
 				if conn, _, cErr := s.collector.GetConnector(r.Context(), failID); cErr == nil {
-					rRows, _ := s.db.QueryContext(r.Context(), `SELECT target_project, target_name FROM replication_jobs WHERE source_host_id = ? AND target_host_id = ?`, hID, failID)
+					rRows, _ := s.db.QueryContext(r.Context(), `SELECT target_project, target_name FROM replication_jobs WHERE source_host_id = ? AND target_host_id = ? AND last_status = 'succeeded'`, hID, failID)
 					if rRows != nil {
 						for rRows.Next() {
 							var tp, tn string
@@ -671,8 +694,8 @@ func (s *Server) handleHAEvaluate(w http.ResponseWriter, r *http.Request) {
 						rRows.Close()
 					}
 				}
-				action = fmt.Sprintf("Failover executed: started %d replicated workload(s) on %s", started, failID)
-				s.authSvc.RecordAudit(r.Context(), actor, "ha.failover.execute", "host", hID, "success", map[string]any{"started": started, "failover_host": failID})
+				action = fmt.Sprintf("Failover executed after confirmed fencing: started %d replicated workload(s) on %s", started, failID)
+				s.authSvc.RecordAudit(r.Context(), actor, "ha.failover.execute", "host", hID, "success", map[string]any{"started": started, "failover_host": failID, "fenced": autoFence != 0})
 			}
 			findings = append(findings, haFinding{
 				HostID: hID, HostName: sn.Host.Name, Status: "offline", FailoverHostID: failID, Action: action,

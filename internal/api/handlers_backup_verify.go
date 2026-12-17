@@ -2,7 +2,6 @@ package api
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/aes"
@@ -15,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -306,9 +306,18 @@ func (s *Server) executeBackupVerification(ctx context.Context, policyID, hostID
 	}
 	defer rc.Close()
 
-	var rawBuf bytes.Buffer
+	// Stream the entire backup archive to a temporary file on disk without any size cap,
+	// computing the full SHA-256 digest in a single pass.
+	tmpFile, err := os.CreateTemp("", "incuscenter-verify-*")
+	if err != nil {
+		return finish("failed", "", 0, 0, false, false, "create temp file failed: "+err.Error()), nil
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
 	h := sha256.New()
-	sizeBytes, err := io.Copy(io.MultiWriter(h, &rawBuf), io.LimitReader(rc, 256<<20))
+	sizeBytes, err := io.Copy(io.MultiWriter(h, tmpFile), rc)
+	_ = tmpFile.Close()
 	if err != nil {
 		return finish("failed", "", sizeBytes, 0, false, false, "read backup stream failed: "+err.Error()), nil
 	}
@@ -320,9 +329,15 @@ func (s *Server) executeBackupVerification(ctx context.Context, policyID, hostID
 	// Validate archive structure if gzip/tar; DemoConnector returns a lightweight synthetic payload.
 	entries := 0
 	integrityOK := true
-	data := rawBuf.Bytes()
-	if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-		gz, gErr := gzip.NewReader(bytes.NewReader(data))
+	inspectFile, err := os.Open(tmpPath)
+	if err != nil {
+		return finish("failed", shaHex, sizeBytes, 0, false, false, "reopen backup temp file failed: "+err.Error()), nil
+	}
+	var magic [2]byte
+	nMagic, _ := io.ReadFull(inspectFile, magic[:])
+	_, _ = inspectFile.Seek(0, io.SeekStart)
+	if nMagic == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, gErr := gzip.NewReader(inspectFile)
 		if gErr != nil {
 			integrityOK = false
 		} else {
@@ -338,12 +353,15 @@ func (s *Server) executeBackupVerification(ctx context.Context, policyID, hostID
 				}
 				entries++
 			}
-			_ = gz.Close()
+			if cErr := gz.Close(); cErr != nil {
+				integrityOK = false
+			}
 		}
 	} else {
 		// Non-gzip (e.g., demo synthetic stream or raw tar): count as 1 verified payload.
 		entries = 1
 	}
+	_ = inspectFile.Close()
 
 	if !integrityOK {
 		return finish("failed", shaHex, sizeBytes, entries, false, false, "archive integrity check failed: corrupted gzip/tar stream"), nil
@@ -354,7 +372,12 @@ func (s *Server) executeBackupVerification(ctx context.Context, policyID, hostID
 	if testRestore {
 		tmpInst := fmt.Sprintf("verify-restore-%s", verID[:6])
 		if hc, ok := conn.(*incus.HTTPConnector); ok {
-			impOp, impErr := hc.ImportInstanceBackupStream(ctx, project, tmpInst, targetPool, bytes.NewReader(data))
+			restoreFile, oErr := os.Open(tmpPath)
+			if oErr != nil {
+				return finish("failed", shaHex, sizeBytes, entries, true, false, "open backup for test-restore failed: "+oErr.Error()), nil
+			}
+			impOp, impErr := hc.ImportInstanceBackupStream(ctx, project, tmpInst, targetPool, restoreFile)
+			_ = restoreFile.Close()
 			if impErr != nil {
 				return finish("failed", shaHex, sizeBytes, entries, true, false, "test-restore failed: "+impErr.Error()), nil
 			}
@@ -431,7 +454,7 @@ func (s *Server) handleExportEncryptedBackup(w http.ResponseWriter, r *http.Requ
 	}
 	defer rc.Close()
 
-	plain, err := io.ReadAll(io.LimitReader(rc, 256<<20))
+	plain, err := io.ReadAll(rc)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return

@@ -92,27 +92,6 @@ func (s *Server) handleTenantResizeInstance(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Check tenant quota limits if this user belongs to a tenant.
-	if auth.IsTenantRole(actor.Role) && actor.TenantID != nil && *actor.TenantID > 0 {
-		var maxVCPU, maxMemMB, maxDiskGB int
-		if err := s.db.QueryRowContext(r.Context(), `
-			SELECT max_vcpu, max_memory_mb, max_disk_gb FROM tenant_quotas WHERE tenant_id = ?
-		`, *actor.TenantID).Scan(&maxVCPU, &maxMemMB, &maxDiskGB); err == nil {
-			if maxVCPU > 0 && req.VCPU > maxVCPU {
-				writeError(w, http.StatusForbidden, fmt.Sprintf("plan requires %d vCPU which exceeds your tenant quota of %d vCPU", req.VCPU, maxVCPU))
-				return
-			}
-			if maxMemMB > 0 && req.MemoryMB > maxMemMB {
-				writeError(w, http.StatusForbidden, fmt.Sprintf("plan requires %d MiB RAM which exceeds your tenant quota of %d MiB", req.MemoryMB, maxMemMB))
-				return
-			}
-			if maxDiskGB > 0 && req.DiskGB > maxDiskGB {
-				writeError(w, http.StatusForbidden, fmt.Sprintf("plan requires %d GiB disk which exceeds your tenant quota of %d GiB", req.DiskGB, maxDiskGB))
-				return
-			}
-		}
-	}
-
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
@@ -122,6 +101,46 @@ func (s *Server) handleTenantResizeInstance(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
+	}
+
+	// Check aggregate tenant quota limits (accounting for ALL other workloads owned by this tenant).
+	if auth.IsTenantRole(actor.Role) && actor.TenantID != nil && *actor.TenantID > 0 {
+		if sc, scErr := s.loadTenantScope(r.Context(), *actor.TenantID); scErr == nil {
+			usage, _ := s.computeTenantUsage(r.Context(), sc)
+			curCPU, _ := strconv.Atoi(strings.TrimSpace(inst.ExpandedConfig["limits.cpu"]))
+			if curCPU <= 0 {
+				curCPU = 1
+			}
+			curMemMB := parseMemMB(inst.ExpandedConfig["limits.memory"])
+			curDiskGB := parseDiskSizeGB(inst.Devices["root"]["size"])
+			if curDiskGB == 0 {
+				curDiskGB = parseDiskSizeGB(inst.ExpandedDevices["root"]["size"])
+			}
+			newTotalCPU := usage.VCPU - curCPU + req.VCPU
+			if newTotalCPU < req.VCPU {
+				newTotalCPU = req.VCPU
+			}
+			newTotalMem := usage.MemoryMB - curMemMB + req.MemoryMB
+			if newTotalMem < req.MemoryMB {
+				newTotalMem = req.MemoryMB
+			}
+			newTotalDisk := usage.DiskGB - curDiskGB + req.DiskGB
+			if newTotalDisk < req.DiskGB {
+				newTotalDisk = req.DiskGB
+			}
+			if sc.Quotas.MaxVCPU > 0 && newTotalCPU > sc.Quotas.MaxVCPU {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("resize would bring tenant total to %d vCPU (quota: %d vCPU)", newTotalCPU, sc.Quotas.MaxVCPU))
+				return
+			}
+			if sc.Quotas.MaxMemoryMB > 0 && newTotalMem > sc.Quotas.MaxMemoryMB {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("resize would bring tenant total to %d MiB RAM (quota: %d MiB)", newTotalMem, sc.Quotas.MaxMemoryMB))
+				return
+			}
+			if sc.Quotas.MaxDiskGB > 0 && req.DiskGB > curDiskGB && newTotalDisk > sc.Quotas.MaxDiskGB {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("resize would bring tenant total to %d GiB disk (quota: %d GiB)", newTotalDisk, sc.Quotas.MaxDiskGB))
+				return
+			}
+		}
 	}
 
 	cfgPatch := map[string]string{

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -1036,12 +1037,49 @@ func (s *Server) handleInstanceState(w http.ResponseWriter, r *http.Request) {
 	if op != nil {
 		opID = op.ID
 	}
+	if err := waitAndVerifyOperation(r.Context(), conn, op); err != nil {
+		if task != nil {
+			s.tasks.Complete(r.Context(), task.ID, opID, "failed", err.Error())
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, actionLabel, "instance", hostID+"/"+req.Project+"/"+name, "failed", map[string]any{"error": err.Error(), "operation_id": opID})
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
 	if task != nil {
 		s.tasks.Complete(r.Context(), task.ID, opID, "succeeded", "")
 	}
 	s.collector.PollHost(r.Context(), hostID)
 	s.authSvc.RecordAudit(r.Context(), actor, actionLabel, "instance", hostID+"/"+req.Project+"/"+name, "success", map[string]any{"force": req.Force, "operation_id": opID})
 	writeJSON(w, http.StatusOK, map[string]any{"task": task, "operation": op})
+}
+
+// waitAndVerifyOperation waits for an async Incus operation to reach a terminal state and returns an error on Failure/Cancelled.
+func waitAndVerifyOperation(ctx context.Context, conn incus.Connector, op *incus.Operation) error {
+	if op == nil || op.ID == "" {
+		return nil
+	}
+	if strings.EqualFold(op.Status, "Success") {
+		return nil
+	}
+	if strings.EqualFold(op.Status, "Failure") || strings.EqualFold(op.Status, "Cancelled") {
+		if op.Err != "" {
+			return fmt.Errorf("%s", op.Err)
+		}
+		return fmt.Errorf("incus operation %s ended with status %s", op.ID, op.Status)
+	}
+	done, err := conn.WaitOperation(ctx, op.ID)
+	if err != nil {
+		return err
+	}
+	if done != nil {
+		if done.Err != "" {
+			return fmt.Errorf("%s", done.Err)
+		}
+		if strings.EqualFold(done.Status, "Failure") || strings.EqualFold(done.Status, "Cancelled") {
+			return fmt.Errorf("incus operation %s ended with status %s", op.ID, done.Status)
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleInstanceConfig(w http.ResponseWriter, r *http.Request) {
