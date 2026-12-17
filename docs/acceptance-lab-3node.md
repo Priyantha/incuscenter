@@ -79,7 +79,30 @@ The full suite (including unplanned failure + real Redfish fencing and a nested 
 
 ---
 
-## 5. Tear Down Cleanly
+## 5. Immutable IncusOS 3-Node Cluster Lab (`lab-3node-incusos.sh`)
+
+You can also spin up a **3-node immutable IncusOS cluster** (with vTPM 2.0, LUKS disk encryption, ZFS `local`, zero SSH, 100% mTLS REST API + `/os/1.0`) on a separate isolated bridge (`icoslab0`, `10.239.98.0/24`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Priyantha/incuscenter/main/scripts/lab-3node-incusos.sh -o lab-3node-incusos.sh
+sudo bash lab-3node-incusos.sh up       # Downloads stable IncusOS ISO, injects seed, installs 3 vTPM VMs & clusters via mTLS
+sudo bash lab-3node-incusos.sh status   # Shows /os/1.0 identity, cluster members & mTLS client cert path
+sudo bash lab-3node-incusos.sh down     # Removes all 3 IncusOS VMs, ISO volume, icoslab0 & UFW rules
+```
+
+### Verified Reference Results (Immutable IncusOS `202612151427` · 3-Node Nested KVM Cluster · Commit `073cecf`)
+
+| Scenario | Verified Outcome | Key Metrics |
+|---|---|---|
+| **IncusOS `/os/1.0` & Raw-Hex mTLS** | 3/3 nodes (`icos-lab-node1..3`) online over raw-hex pinned mTLS | Native `/os/1.0/overview` detected `IncusOS 202612151427` (`incus` running) |
+| **Planned Maintenance (Container + ZFS Volume)** | `lab-app` + custom ZFS volume `appdata` on `local` | Evacuate **6.0s**, Restore **6.0s**, SHA-256 **100% intact**; backup verify + live test-restore **4.07 MB** (811 entries) **PASSED**, `ICENC2` **4.07 MB** |
+| **Unplanned Cable-Pull + Redfish Fencing** | Host-side `ip link set tap9222ae36 down` on `icos-lab-node3`, real Redfish `ForceOff` (`HTTP 202` polled 6× → `PowerState: Off` via `incus stop --force`) | Grace period (`30s`) blocked premature reset; **0 split-brain**, **1 active replica** (`ha-app-replica` on `icos-lab-node2`, `failed=0`), **RTO = 3.45s**, **RPO = 3 records** (`SEQ-10` vs `SEQ-13`) |
+| **Nested QEMU KVM VM (`--vm`) + In-Guest Downtime** | `icos-kvm-vm` (`alpine/3.21/cloud`, `/dev/kvm`, `incus-agent`, 1s in-guest heartbeat ticker) | Backup verify + live test-restore **98.5 MB** (37 entries) **PASSED**, `ICENC2` **98.5 MB**; Evacuate **9.1s** (`node1 → node2`), Restore **9.0s**, **measured in-guest client downtime = 33s** (cold ZFS-send migration + guest reboot on non-shared local storage), VM SHA-256 **100% intact** |
+| **Multi-Tenant & Affinity Enforcement** | `create_incus_project: true` + enforced `host_anti_affinity` | Real Incus project `icos-proj-654` created; forbidden node blocked (`HTTP 409`), allowed node provisioned (`HTTP 202`) |
+
+---
+
+## 6. Tear Down Cleanly
 
 When you finish testing, remove all 3 lab VMs and `iclab0` in one command:
 
