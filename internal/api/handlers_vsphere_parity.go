@@ -745,6 +745,8 @@ func scopeSnapshotsForHost(snaps []collector.HostSnapshot, targetHostID string) 
 		return snaps
 	}
 	// If the anchor host belongs to an Incus cluster, include ONLY snapshots that are members of the same cluster.
+	// Identify cluster peers strictly by normalized member URLs when present so two independent clusters
+	// that reuse identical member names (e.g. "node1", "node2") on different endpoints are never merged.
 	if len(anchor.ClusterMembers) > 0 {
 		memberNames := map[string]bool{}
 		memberURLs := map[string]bool{}
@@ -762,15 +764,26 @@ func scopeSnapshotsForHost(snaps []collector.HostSnapshot, targetHostID string) 
 				scoped = append(scoped, sn)
 				continue
 			}
-			if memberNames[strings.ToLower(strings.TrimSpace(sn.Host.Name))] ||
-				memberURLs[strings.ToLower(strings.TrimRight(strings.TrimSpace(sn.Host.Endpoint), "/"))] {
+			if len(memberURLs) > 0 {
+				if memberURLs[strings.ToLower(strings.TrimRight(strings.TrimSpace(sn.Host.Endpoint), "/"))] {
+					scoped = append(scoped, sn)
+					continue
+				}
+				for _, cm := range sn.ClusterMembers {
+					if memberURLs[strings.ToLower(strings.TrimRight(strings.TrimSpace(cm.URL), "/"))] {
+						scoped = append(scoped, sn)
+						break
+					}
+				}
+				continue
+			}
+			// Fallback only when cluster member records carry no URLs at all.
+			if memberNames[strings.ToLower(strings.TrimSpace(sn.Host.Name))] {
 				scoped = append(scoped, sn)
 				continue
 			}
-			// Also match if sn's own ClusterMembers overlap with anchor's cluster members.
 			for _, cm := range sn.ClusterMembers {
-				if memberNames[strings.ToLower(strings.TrimSpace(cm.ServerName))] ||
-					memberURLs[strings.ToLower(strings.TrimRight(strings.TrimSpace(cm.URL), "/"))] {
+				if memberNames[strings.ToLower(strings.TrimSpace(cm.ServerName))] {
 					scoped = append(scoped, sn)
 					break
 				}

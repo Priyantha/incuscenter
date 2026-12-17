@@ -204,15 +204,15 @@ func TestClusterScopedAdmissionAndTargetMemberEvacuation(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	// Cluster A: a1 (16 GiB, running 12 GiB VM) + a2 (8 GiB, empty) -> a1 CANNOT evacuate within Cluster A.
-	// Cluster B: b1 (64 GiB, empty) + b2 (64 GiB, empty) -> plenty of capacity, MUST NOT be borrowed by Cluster A!
+	// Cluster A: node1 (16 GiB, running 12 GiB VM) + node2 (8 GiB, empty) -> node1 CANNOT evacuate within Cluster A.
+	// Cluster B: IDENTICAL member names (node1, node2) on different endpoints (10.2.0.x, 64 GiB each) -> MUST NOT be merged!
 	clusterAMembers := []incus.ClusterMember{
-		{ServerName: "a1", URL: "https://10.1.0.1:8443", Status: "Online"},
-		{ServerName: "a2", URL: "https://10.1.0.2:8443", Status: "Online"},
+		{ServerName: "node1", URL: "https://10.1.0.1:8443", Status: "Online"},
+		{ServerName: "node2", URL: "https://10.1.0.2:8443", Status: "Online"},
 	}
 	clusterBMembers := []incus.ClusterMember{
-		{ServerName: "b1", URL: "https://10.2.0.1:8443", Status: "Online"},
-		{ServerName: "b2", URL: "https://10.2.0.2:8443", Status: "Online"},
+		{ServerName: "node1", URL: "https://10.2.0.1:8443", Status: "Online"},
+		{ServerName: "node2", URL: "https://10.2.0.2:8443", Status: "Online"},
 	}
 	makeRes := func(cpu int, ramGiB int64) *incus.HostResources {
 		r := &incus.HostResources{}
@@ -222,29 +222,29 @@ func TestClusterScopedAdmissionAndTargetMemberEvacuation(t *testing.T) {
 	}
 	snaps := []collector.HostSnapshot{
 		{
-			Host:           incus.HostRecord{ID: "h-a1", Name: "a1", Endpoint: "https://10.1.0.1:8443", Status: "online"},
+			Host:           incus.HostRecord{ID: "h-a1", Name: "node1", Endpoint: "https://10.1.0.1:8443", Status: "online"},
 			Resources:      makeRes(8, 16),
 			ClusterMembers: clusterAMembers,
 			Instances: []incus.Instance{
-				{Name: "big-vm", Status: "Running", Location: "a1", ExpandedConfig: map[string]string{"limits.cpu": "2", "limits.memory": "12GiB"}},
+				{Name: "big-vm", Status: "Running", Location: "node1", ExpandedConfig: map[string]string{"limits.cpu": "2", "limits.memory": "12GiB"}},
 			},
 		},
 		{
-			Host:           incus.HostRecord{ID: "h-a2", Name: "a2", Endpoint: "https://10.1.0.2:8443", Status: "online"},
+			Host:           incus.HostRecord{ID: "h-a2", Name: "node2", Endpoint: "https://10.1.0.2:8443", Status: "online"},
 			Resources:      makeRes(8, 8),
 			ClusterMembers: clusterAMembers,
 			// Real Incus cluster returns all cluster instances on every member with Location set!
 			Instances: []incus.Instance{
-				{Name: "big-vm", Status: "Running", Location: "a1", ExpandedConfig: map[string]string{"limits.cpu": "2", "limits.memory": "12GiB"}},
+				{Name: "big-vm", Status: "Running", Location: "node1", ExpandedConfig: map[string]string{"limits.cpu": "2", "limits.memory": "12GiB"}},
 			},
 		},
 		{
-			Host:           incus.HostRecord{ID: "h-b1", Name: "b1", Endpoint: "https://10.2.0.1:8443", Status: "online"},
+			Host:           incus.HostRecord{ID: "h-b1", Name: "node1", Endpoint: "https://10.2.0.1:8443", Status: "online"},
 			Resources:      makeRes(32, 64),
 			ClusterMembers: clusterBMembers,
 		},
 		{
-			Host:           incus.HostRecord{ID: "h-b2", Name: "b2", Endpoint: "https://10.2.0.2:8443", Status: "online"},
+			Host:           incus.HostRecord{ID: "h-b2", Name: "node2", Endpoint: "https://10.2.0.2:8443", Status: "online"},
 			Resources:      makeRes(32, 64),
 			ClusterMembers: clusterBMembers,
 		},
