@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"incuscenter/internal/crypto"
@@ -81,7 +82,7 @@ type SessionInfo struct {
 	Current   bool      `json:"current"`
 }
 
-// AuditEntry represents an immutable audit log record.
+// AuditEntry represents an immutable, hash-chained audit log record.
 type AuditEntry struct {
 	ID         int64           `json:"id"`
 	Timestamp  time.Time       `json:"ts"`
@@ -92,6 +93,19 @@ type AuditEntry struct {
 	TargetID   string          `json:"target_id"`
 	Details    json.RawMessage `json:"details"`
 	Status     string          `json:"status"`
+	PrevHash   string          `json:"prev_hash,omitempty"`
+	EntryHash  string          `json:"entry_hash,omitempty"`
+}
+
+// AuditChainReport summarizes cryptographic tamper-evidence verification across audit_logs.
+type AuditChainReport struct {
+	Valid             bool   `json:"valid"`
+	CheckedRows       int    `json:"checked_rows"`
+	LegacyUnhashed    int    `json:"legacy_unhashed"`
+	FirstBrokenID     int64  `json:"first_broken_id,omitempty"`
+	FailureReason     string `json:"failure_reason,omitempty"`
+	TipHash           string `json:"tip_hash,omitempty"`
+	VerifiedAtRFC3339 string `json:"verified_at"`
 }
 
 // Service manages users, sessions, and audit logs.
@@ -99,6 +113,7 @@ type Service struct {
 	db           *sql.DB
 	sessionTTL   time.Duration
 	cookieSecure bool
+	auditMu      sync.Mutex
 }
 
 // NewService creates an auth Service backed by SQLite.
@@ -499,6 +514,13 @@ func (s *Service) ClearSessionCookie(w http.ResponseWriter) {
 }
 
 // RecordAudit writes an immutable audit log entry (OB06).
+// ComputeAuditHash deterministically hashes an audit record chained to prevHash.
+func ComputeAuditHash(prevHash, username, action, targetType, targetID, detailsJSON, status string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s", prevHash, username, action, targetType, targetID, detailsJSON, status)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (s *Service) RecordAudit(ctx context.Context, user *User, action, targetType, targetID, status string, details any) {
 	username := "anonymous"
 	var userID any
@@ -512,10 +534,67 @@ func (s *Service) RecordAudit(ctx context.Context, user *User, action, targetTyp
 			detailsJSON = string(b)
 		}
 	}
+
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+
+	var prevHash string
+	_ = s.db.QueryRowContext(ctx, `SELECT entry_hash FROM audit_logs WHERE entry_hash != '' ORDER BY id DESC LIMIT 1`).Scan(&prevHash)
+	if prevHash == "" {
+		prevHash = "GENESIS"
+	}
+	entryHash := ComputeAuditHash(prevHash, username, action, targetType, targetID, detailsJSON, status)
+
 	_, _ = s.db.ExecContext(ctx,
-		`INSERT INTO audit_logs (user_id, username, action, target_type, target_id, details_json, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		userID, username, action, targetType, targetID, detailsJSON, status,
+		`INSERT INTO audit_logs (user_id, username, action, target_type, target_id, details_json, status, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		userID, username, action, targetType, targetID, detailsJSON, status, prevHash, entryHash,
 	)
+}
+
+// VerifyAuditChain walks all hashed audit_logs rows in ID order and verifies every SHA-256 chain link.
+func (s *Service) VerifyAuditChain(ctx context.Context) (*AuditChainReport, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, username, action, target_type, target_id, details_json, status, COALESCE(prev_hash,''), COALESCE(entry_hash,'') FROM audit_logs ORDER BY id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	rep := &AuditChainReport{
+		Valid:             true,
+		VerifiedAtRFC3339: time.Now().UTC().Format(time.RFC3339),
+	}
+	expectedPrev := "GENESIS"
+
+	for rows.Next() {
+		var id int64
+		var username, action, targetType, targetID, detailsJSON, status, prevHash, entryHash string
+		if err := rows.Scan(&id, &username, &action, &targetType, &targetID, &detailsJSON, &status, &prevHash, &entryHash); err != nil {
+			return nil, err
+		}
+		if entryHash == "" {
+			rep.LegacyUnhashed++
+			continue
+		}
+		rep.CheckedRows++
+		if prevHash != expectedPrev {
+			rep.Valid = false
+			rep.FirstBrokenID = id
+			rep.FailureReason = fmt.Sprintf("broken chain link at audit id %d: prev_hash mismatch (expected %.12s…, got %.12s…)", id, expectedPrev, prevHash)
+			return rep, nil
+		}
+		recomputed := ComputeAuditHash(prevHash, username, action, targetType, targetID, detailsJSON, status)
+		if recomputed != entryHash {
+			rep.Valid = false
+			rep.FirstBrokenID = id
+			rep.FailureReason = fmt.Sprintf("tampered record detected at audit id %d: entry_hash mismatch", id)
+			return rep, nil
+		}
+		expectedPrev = entryHash
+		rep.TipHash = entryHash
+	}
+	return rep, nil
 }
 
 // ListAudit returns the most recent audit entries.

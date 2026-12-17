@@ -117,6 +117,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [effectivePerms, setEffectivePerms] = useState<Record<string, boolean>>({});
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [auditChain, setAuditChain] = useState<{ valid: boolean; checked_rows: number; legacy_unhashed: number; tip_hash?: string; failure_reason?: string } | null>(null);
   const [newUser, setNewUser] = useState({ username: '', display_name: '', password: '', role: 'operator' as Role });
   const [userMsg, setUserMsg] = useState('');
   const [oidc, setOidc] = useState<OIDCConfig>({
@@ -1619,14 +1620,49 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
 
   return (
     <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-      <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+      <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
         <div className="text-sm font-bold text-slate-800 flex items-center gap-2">
-          <FileText className="w-4 h-4 text-teal-600" /> Immutable Audit Trail
+          <FileText className="w-4 h-4 text-teal-600" /> Immutable Audit Trail (SHA-256 Hash-Chained)
         </div>
-        <button onClick={loadAudit} className="text-xs font-semibold text-teal-700 hover:underline cursor-pointer">
-          Refresh
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={async () => {
+              try {
+                const res = await fetch('/api/v1/audit/verify-chain', { credentials: 'include' });
+                const data = await res.json();
+                setAuditChain(data);
+              } catch {
+                /* ignore */
+              }
+            }}
+            className="px-2.5 py-1 rounded bg-slate-800 text-white text-xs font-semibold hover:bg-slate-900 cursor-pointer"
+          >
+            Verify SHA-256 Chain
+          </button>
+          <button onClick={loadAudit} className="text-xs font-semibold text-teal-700 hover:underline cursor-pointer">
+            Refresh
+          </button>
+        </div>
       </div>
+      {auditChain && (
+        <div
+          className={`px-4 py-2 text-xs border-b ${
+            auditChain.valid ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          {auditChain.valid ? (
+            <span>
+              <strong>Tamper-Evident Chain Verified:</strong> {auditChain.checked_rows} hash-chained records intact
+              {auditChain.legacy_unhashed > 0 ? ` (${auditChain.legacy_unhashed} pre-chain legacy rows)` : ''}
+              {auditChain.tip_hash ? ` · Tip SHA-256: ${auditChain.tip_hash.slice(0, 16)}…` : ''}
+            </span>
+          ) : (
+            <span>
+              <strong>INTEGRITY FAILURE:</strong> {auditChain.failure_reason}
+            </span>
+          )}
+        </div>
+      )}
       <table className="w-full text-xs">
         <thead className="bg-slate-50 text-slate-600">
           <tr>

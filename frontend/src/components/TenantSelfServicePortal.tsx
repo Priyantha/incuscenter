@@ -355,6 +355,43 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
                       )}
                       <button
                         onClick={async () => {
+                          const plans = catalog.filter((c) => c.enabled);
+                          const planList = plans.map((p, idx) => `${idx + 1}. ${p.name} (${p.vcpu} vCPU, ${Math.round(p.memory_mb / 1024)} GiB RAM, ${p.disk_gb} GiB)`).join('\n');
+                          const pick = window.prompt(
+                            `Upgrade or downgrade "${inst.name}" online to a Service Catalog plan:\n\n${planList}\n\nEnter plan number (1-${plans.length}):`,
+                            '1'
+                          );
+                          if (!pick) return;
+                          const chosen = plans[Number(pick) - 1];
+                          if (!chosen) {
+                            setMsg('Invalid plan number selected.', 'error');
+                            return;
+                          }
+                          try {
+                            const res = await fetch(
+                              `/api/v1/tenant/instances/${encodeURIComponent(inst.host_id)}/${encodeURIComponent(inst.name)}/resize?project=${encodeURIComponent(inst.project)}`,
+                              {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ catalog_item_id: chosen.id }),
+                              }
+                            );
+                            const out = await res.json();
+                            if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+                            setMsg(`Resized "${inst.name}" to ${out.plan_name} (${out.vcpu} vCPU, ${out.memory_mb} MiB RAM; disk ${out.disk_note}).`, 'success');
+                            setTimeout(loadAll, 1000);
+                          } catch (e: any) {
+                            setMsg(e.message || 'Plan resize failed', 'error');
+                          }
+                        }}
+                        className="px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 rounded cursor-pointer"
+                        title="Upgrade or downgrade plan online"
+                      >
+                        Resize
+                      </button>
+                      <button
+                        onClick={async () => {
                           if (!window.confirm(`Permanently delete ${inst.name}?`)) return;
                           await api.tenantDeleteInstance(inst.host_id, inst.project, inst.name);
                           setMsg(`Deleting ${inst.name}...`);

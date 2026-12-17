@@ -458,6 +458,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/ops/ota/apply", s.authSvc.RequireRole(auth.RoleAdmin, s.handleOTAApply))
 	mux.HandleFunc("POST /api/v1/ops/ota/rollback", s.authSvc.RequireRole(auth.RoleAdmin, s.handleOTARollback))
 
+	// Dual-Stack IPAM (OVH / Hetzner / Scaleway / Leaseweb / Standard) + Cooldown Timers
+	mux.HandleFunc("GET /api/v1/ipam/providers", s.authSvc.RequireRole(auth.RoleViewer, s.handleListIPAMProviders))
+	mux.HandleFunc("GET /api/v1/ipam/pools", s.authSvc.RequireRole(auth.RoleViewer, s.handleListIPAMPools))
+	mux.HandleFunc("POST /api/v1/ipam/pools", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateIPAMPool))
+	mux.HandleFunc("DELETE /api/v1/ipam/pools/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteIPAMPool))
+	mux.HandleFunc("GET /api/v1/ipam/pools/{id}/allocations", s.authSvc.RequireRole(auth.RoleViewer, s.handleListIPAMAllocations))
+	mux.HandleFunc("POST /api/v1/ipam/pools/{id}/ips", s.authSvc.RequireRole(auth.RoleOperator, s.handleAddIPAMEntry))
+	mux.HandleFunc("POST /api/v1/ipam/pools/{id}/allocate", s.authSvc.RequireRole(auth.RoleOperator, s.handleAllocateIPAM))
+	mux.HandleFunc("POST /api/v1/ipam/allocations/{id}/release", s.authSvc.RequireRole(auth.RoleOperator, s.handleReleaseIPAM))
+
+	// CSP Enterprise: Tamper-Evident Audit Verification, Self-Service Plan Resize & Host Overcommit Ratios
+	mux.HandleFunc("GET /api/v1/audit/verify-chain", s.authSvc.RequireRole(auth.RoleViewer, s.handleVerifyAuditChain))
+	mux.HandleFunc("POST /api/v1/tenant/instances/{hostId}/{name}/resize", s.authSvc.RequireTenantOrRole(auth.RoleOperator, false, s.handleTenantResizeInstance))
+	mux.HandleFunc("GET /api/v1/ops/overcommit", s.authSvc.RequireRole(auth.RoleViewer, s.handleListHostOvercommit))
+	mux.HandleFunc("PUT /api/v1/ops/overcommit/{hostId}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveHostOvercommit))
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})

@@ -155,7 +155,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	target_type TEXT NOT NULL,
 	target_id TEXT NOT NULL,
 	details_json TEXT NOT NULL DEFAULT '{}',
-	status TEXT NOT NULL
+	status TEXT NOT NULL,
+	prev_hash TEXT NOT NULL DEFAULT '',
+	entry_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
 
@@ -958,6 +960,49 @@ CREATE TABLE IF NOT EXISTS port_forwards (
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	UNIQUE(host_id, protocol, listen_address, host_port)
 );
+
+CREATE TABLE IF NOT EXISTS ipam_pools (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	provider_profile TEXT NOT NULL DEFAULT 'standard',
+	cidr TEXT NOT NULL,
+	gateway TEXT NOT NULL DEFAULT '',
+	ip_version INTEGER NOT NULL DEFAULT 4 CHECK(ip_version IN (4, 6)),
+	host_id TEXT NOT NULL DEFAULT '',
+	parent_interface TEXT NOT NULL DEFAULT 'eth0',
+	incus_network TEXT NOT NULL DEFAULT 'incusbr0',
+	cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+	dns_servers TEXT NOT NULL DEFAULT '1.1.1.1, 8.8.8.8',
+	notes TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ipam_allocations (
+	id TEXT PRIMARY KEY,
+	pool_id TEXT NOT NULL REFERENCES ipam_pools(id) ON DELETE CASCADE,
+	ip_address TEXT NOT NULL,
+	vmac TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'free' CHECK(status IN ('free', 'allocated', 'cooldown', 'reserved')),
+	host_id TEXT NOT NULL DEFAULT '',
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL DEFAULT '',
+	tenant_id INTEGER NOT NULL DEFAULT 0,
+	allocated_at DATETIME,
+	released_at DATETIME,
+	cooldown_until DATETIME,
+	notes TEXT NOT NULL DEFAULT '',
+	UNIQUE(pool_id, ip_address)
+);
+CREATE INDEX IF NOT EXISTS idx_ipam_alloc_pool_status ON ipam_allocations(pool_id, status);
+
+CREATE TABLE IF NOT EXISTS host_overcommit_policies (
+	host_id TEXT PRIMARY KEY,
+	cpu_ratio REAL NOT NULL DEFAULT 1.0,
+	ram_ratio REAL NOT NULL DEFAULT 1.0,
+	storage_ratio REAL NOT NULL DEFAULT 1.0,
+	notes TEXT NOT NULL DEFAULT '',
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {
@@ -971,6 +1016,8 @@ func migrate(conn *sql.DB) error {
 		`ALTER TABLE users ADD COLUMN totp_enrolled_at DATETIME`,
 		`ALTER TABLE users ADD COLUMN tenant_id INTEGER`,
 		`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE audit_logs ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alterStmts {
 		_, _ = conn.Exec(stmt)

@@ -5,6 +5,7 @@ import { OpsHealthDiagnosticsPanel } from './OpsHealthDiagnosticsPanel';
 import { OpsGovernancePanel } from './OpsGovernancePanel';
 import { VMwareMigrateView } from './VMwareMigrateView';
 import { ProxmoxAutomationPanel } from './ProxmoxAutomationPanel';
+import { IPAMAndOvercommitPanel } from './IPAMAndOvercommitPanel';
 import type { HostSnapshot, Role } from '../types';
 
 interface OpsCenterViewProps {
@@ -16,7 +17,7 @@ interface OpsCenterViewProps {
 export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRole, onRefreshTasks }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
-  const [tab, setTab] = useState<'capacity' | 'governance' | 'vmware' | 'proxmox_tools' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
+  const [tab, setTab] = useState<'capacity' | 'governance' | 'vmware' | 'proxmox_tools' | 'ipam_overcommit' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
   const [drift, setDrift] = useState<Awaited<ReturnType<typeof api.complianceDrift>> | null>(null);
   const [blueprints, setBlueprints] = useState<Awaited<ReturnType<typeof api.selfServiceCatalog>>['blueprints']>([]);
   const [bpHostId, setBpHostId] = useState(snapshots[0]?.host.id || '');
@@ -94,6 +95,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
             { id: 'capacity', label: 'DRS & Capacity' },
             { id: 'governance', label: 'Governance & Automation' },
             { id: 'proxmox_tools', label: 'Proxmox, ISO, Verify & NAT' },
+            { id: 'ipam_overcommit', label: 'IPAM & Overcommit' },
             { id: 'vmware', label: 'VMware ESXi Migrator' },
             { id: 'drift', label: 'Fleet Drift' },
             { id: 'catalog', label: 'Self-Service Catalog' },
@@ -592,6 +594,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
 
       {tab === 'governance' && <OpsGovernancePanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'proxmox_tools' && <ProxmoxAutomationPanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
+      {tab === 'ipam_overcommit' && <IPAMAndOvercommitPanel snapshots={snapshots} userRole={userRole} />}
       {tab === 'vmware' && <VMwareMigrateView snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
 
       {tab === 'health' && <OpsHealthDiagnosticsPanel snapshots={snapshots} isAdmin={isAdmin} />}
