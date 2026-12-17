@@ -98,7 +98,7 @@ func (s *Server) handleCreateInstance(w http.ResponseWriter, r *http.Request) {
 
 	// Enforce unified affinity & placement policies before provisioning.
 	if snaps, sErr := s.collector.GetAllSnapshots(r.Context()); sErr == nil {
-		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, hostID, spec.Name); !allowed {
+		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, hostID, spec.Name, spec.Project); !allowed {
 			writeError(w, http.StatusConflict, reason)
 			return
 		}

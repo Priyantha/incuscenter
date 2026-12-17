@@ -91,6 +91,9 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 	if op != nil {
 		opID = op.ID
 	}
+	if task != nil && opID != "" {
+		s.tasks.SetOperationID(r.Context(), task.ID, opID)
+	}
 	if wErr := waitAndVerifyOperation(r.Context(), conn, op); wErr != nil {
 		if task != nil {
 			s.tasks.Complete(r.Context(), task.ID, opID, "failed", wErr.Error())
@@ -144,6 +147,9 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 	if op != nil {
 		opID = op.ID
 	}
+	if task != nil && opID != "" {
+		s.tasks.SetOperationID(r.Context(), task.ID, opID)
+	}
 	if wErr := waitAndVerifyOperation(r.Context(), conn, op); wErr != nil {
 		if task != nil {
 			s.tasks.Complete(r.Context(), task.ID, opID, "failed", wErr.Error())
@@ -190,6 +196,17 @@ func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {
 	opID := ""
 	if op != nil {
 		opID = op.ID
+	}
+	if task != nil && opID != "" {
+		s.tasks.SetOperationID(r.Context(), task.ID, opID)
+	}
+	if wErr := waitAndVerifyOperation(r.Context(), conn, op); wErr != nil {
+		if task != nil {
+			s.tasks.Complete(r.Context(), task.ID, opID, "failed", wErr.Error())
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "snapshot.delete", "snapshot", hostID+"/"+name+"/"+snap, "failed", map[string]any{"error": wErr.Error()})
+		writeError(w, http.StatusBadGateway, wErr.Error())
+		return
 	}
 	if task != nil {
 		s.tasks.Complete(r.Context(), task.ID, opID, "succeeded", "")

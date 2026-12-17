@@ -87,6 +87,13 @@ func (ts *TaskStore) Create(ctx context.Context, hostID string, user *auth.User,
 	return rec, nil
 }
 
+func (ts *TaskStore) SetOperationID(ctx context.Context, taskID, operationID string) {
+	if taskID == "" || operationID == "" {
+		return
+	}
+	_, _ = ts.db.ExecContext(ctx, `UPDATE tasks SET operation_id = ?, updated_at = ? WHERE id = ?`, operationID, time.Now().UTC(), taskID)
+}
+
 func (ts *TaskStore) UpdateProgress(ctx context.Context, taskID string, pct int, message string) {
 	now := time.Now().UTC()
 	payload, _ := json.Marshal(map[string]any{"pct": pct, "message": message})

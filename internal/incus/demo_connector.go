@@ -1362,7 +1362,7 @@ func (d *DemoConnector) GetServerConfig(_ context.Context) (map[string]string, e
 	defer d.mu.RUnlock()
 	out := map[string]string{
 		"cluster.rebalance.batch":     "1",
-		"cluster.rebalance.cooldown":  "10m",
+		"cluster.rebalance.cooldown":  "6H",
 		"cluster.rebalance.interval":  "0",
 		"cluster.rebalance.threshold": "20",
 	}

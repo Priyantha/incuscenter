@@ -995,6 +995,14 @@ func (s *Server) handleTenantDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce the exact same unified affinity & placement policies as regular instance creation.
+	if snaps, sErr := s.collector.GetAllSnapshots(r.Context()); sErr == nil {
+		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, req.HostID, req.Name, req.Project); !allowed {
+			writeError(w, http.StatusConflict, reason)
+			return
+		}
+	}
+
 	conn, _, err := s.collector.GetConnector(r.Context(), req.HostID)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())

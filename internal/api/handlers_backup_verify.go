@@ -356,13 +356,39 @@ func (s *Server) executeBackupVerification(ctx context.Context, policyID, hostID
 				}
 				entries++
 			}
+			// Drain remaining gzip stream so gzip.Reader verifies the trailing CRC32 + ISIZE footer!
+			if integrityOK {
+				if _, drainErr := io.Copy(io.Discard, gz); drainErr != nil {
+					integrityOK = false
+				}
+			}
 			if cErr := gz.Close(); cErr != nil {
 				integrityOK = false
 			}
+			if entries == 0 {
+				integrityOK = false
+			}
 		}
-	} else {
-		// Non-gzip (e.g., demo synthetic stream or raw tar): count as 1 verified payload.
+	} else if _, isDemo := conn.(*incus.DemoConnector); isDemo {
+		// DemoConnector returns a lightweight synthetic text payload.
 		entries = 1
+	} else {
+		// On real hosts, verify uncompressed tar archives; reject unknown/non-archive garbage.
+		tr := tar.NewReader(inspectFile)
+		for {
+			_, tErr := tr.Next()
+			if tErr == io.EOF {
+				break
+			}
+			if tErr != nil {
+				integrityOK = false
+				break
+			}
+			entries++
+		}
+		if entries == 0 {
+			integrityOK = false
+		}
 	}
 	_ = inspectFile.Close()
 
@@ -548,12 +574,24 @@ func EncryptBackupStream(src io.Reader, dst io.Writer, passphrase string) (plain
 	teeSrc := io.TeeReader(src, plainHash)
 
 	for {
-		n, rErr := io.ReadFull(teeSrc, buf)
-		isFinal := rErr == io.EOF || rErr == io.ErrUnexpectedEOF
+		// Read up to encChunkSize bytes using plain Read() so a real io.ErrUnexpectedEOF
+		// from an interrupted HTTP stream is NEVER mistaken for a normal short final chunk!
+		n := 0
+		var rErr error
+		for n < len(buf) {
+			rn, err := teeSrc.Read(buf[n:])
+			n += rn
+			if err != nil {
+				rErr = err
+				break
+			}
+		}
+		isFinal := rErr == io.EOF
 		if rErr != nil && !isFinal {
 			return "", "", encBytes, rErr
 		}
-		// Write final chunk (even if n==0 on empty stream) with isFinal=1 bound in AAD to prevent truncation.
+		// Write chunk (including empty final chunk when total size is exact multiple of encChunkSize)
+		// with isFinal bound in AAD to prevent truncation.
 		nonce := deriveChunkNonce(baseNonce, chunkIdx)
 		aad := buildChunkAAD(chunkIdx, isFinal)
 		ct := gcm.Seal(nil, nonce, buf[:n], aad)

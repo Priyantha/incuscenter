@@ -482,7 +482,29 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 
 	resources, _ := conn.GetResources(ctx)
 	projects, _ := conn.ListProjects(ctx)
-	instances, _ := conn.ListInstances(ctx, "")
+	var instances []incus.Instance
+	if len(projects) > 0 {
+		seenInst := map[string]bool{}
+		for _, proj := range projects {
+			pInsts, pErr := conn.ListInstances(ctx, proj.Name)
+			if pErr != nil {
+				continue
+			}
+			for _, inst := range pInsts {
+				if inst.Project == "" {
+					inst.Project = proj.Name
+				}
+				key := inst.Project + "/" + inst.Name
+				if !seenInst[key] {
+					seenInst[key] = true
+					instances = append(instances, inst)
+				}
+			}
+		}
+	}
+	if len(instances) == 0 {
+		instances, _ = conn.ListInstances(ctx, "")
+	}
 	pools, _ := conn.ListStoragePools(ctx)
 	networks, _ := conn.ListNetworks(ctx)
 	profiles, _ := conn.ListProfiles(ctx, "default")

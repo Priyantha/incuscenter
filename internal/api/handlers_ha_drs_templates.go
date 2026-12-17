@@ -764,7 +764,7 @@ func (s *Server) handleHAFenceHost(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHAProactiveCheck(w http.ResponseWriter, r *http.Request) {
 	rows, _ := s.db.QueryContext(r.Context(), `
-		SELECT host_id, redfish_integration_id, proactive_evacuate FROM ha_policies WHERE redfish_integration_id != ''
+		SELECT host_id, redfish_integration_id, proactive_evacuate FROM ha_policies WHERE enabled = 1 AND redfish_integration_id != ''
 	`)
 	type proactiveResult struct {
 		HostID     string `json:"host_id"`
@@ -798,17 +798,26 @@ func (s *Server) handleHAProactiveCheck(w http.ResponseWriter, r *http.Request) 
 					if okEvac, evacReason := s.checkAdmissionForEvacuation(r.Context(), hID); !okEvac {
 						act = "Proactive evacuation blocked by HA Admission Control: " + evacReason
 					} else if conn, hostRec, cErr := s.collector.GetConnector(r.Context(), hID); cErr == nil && hostRec != nil {
-						// Match the EXACT cluster member corresponding to this host (never guess members[0]).
+						// Use Incus's authoritative /1.0 environment.server_name strictly (never fall back to local display name on conflict).
 						targetMember := ""
-						if info, iErr := conn.GetServerInfo(r.Context()); iErr == nil && info != nil && info.Environment.ServerName != "" {
-							targetMember = info.Environment.ServerName
+						if info, iErr := conn.GetServerInfo(r.Context()); iErr == nil && info != nil {
+							targetMember = strings.TrimSpace(info.Environment.ServerName)
 						}
 						if members, mErr := conn.ListClusterMembers(r.Context()); mErr == nil {
 							matched := ""
-							for _, m := range members {
-								if (targetMember != "" && m.ServerName == targetMember) || m.ServerName == hostRec.Name {
-									matched = m.ServerName
-									break
+							if targetMember != "" {
+								for _, m := range members {
+									if m.ServerName == targetMember {
+										matched = m.ServerName
+										break
+									}
+								}
+							} else {
+								for _, m := range members {
+									if m.ServerName == hostRec.Name {
+										matched = m.ServerName
+										break
+									}
 								}
 							}
 							if matched != "" {

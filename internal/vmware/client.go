@@ -92,10 +92,12 @@ func ListVMs(ctx context.Context, cfg SourceConfig) ([]VMInfo, error) {
 			continue
 		}
 		var diskKB int64
+		diskCount := 0
 		if vm.Config != nil {
 			for _, dev := range vm.Config.Hardware.Device {
 				if vd, ok := dev.(*types.VirtualDisk); ok {
 					diskKB += vd.CapacityInKB
+					diskCount++
 				}
 			}
 		}
@@ -111,6 +113,7 @@ func ListVMs(ctx context.Context, cfg SourceConfig) ([]VMInfo, error) {
 			NumCPU:       vm.Summary.Config.NumCpu,
 			MemoryMB:     vm.Summary.Config.MemorySizeMB,
 			Firmware:     fw,
+			DiskCount:    diskCount,
 			TotalDiskGiB: float64(diskKB) / (1024 * 1024),
 			Annotation:   vm.Summary.Config.Annotation,
 		})

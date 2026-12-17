@@ -209,7 +209,8 @@ func RedfishPowerAction(ctx context.Context, cfg ClientConfig, resetType string)
 		return fmt.Errorf("redfish: no computer systems found")
 	}
 
-	actionURL := base + strings.TrimRight(sysCol.Members[0].ODataID, "/") + "/Actions/ComputerSystem.Reset"
+	sysPath := strings.TrimRight(sysCol.Members[0].ODataID, "/")
+	actionURL := base + sysPath + "/Actions/ComputerSystem.Reset"
 	payload, _ := json.Marshal(map[string]string{"ResetType": resetType})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, actionURL, strings.NewReader(string(payload)))
 	if err != nil {
@@ -228,6 +229,39 @@ func RedfishPowerAction(ctx context.Context, cfg ClientConfig, resetType string)
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("redfish reset HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	// If Redfish returned 202 Accepted with a Task Monitor Location, check task completion.
+	if resp.StatusCode == http.StatusAccepted {
+		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+			monURL := loc
+			if !strings.HasPrefix(loc, "http://") && !strings.HasPrefix(loc, "https://") {
+				monURL = base + "/" + strings.TrimLeft(loc, "/")
+			}
+			var taskResp struct {
+				TaskState string `json:"TaskState"`
+			}
+			if mErr := doGetJSON(ctx, client, monURL, "", cfg.Username, cfg.Secret, &taskResp); mErr != nil {
+				return fmt.Errorf("redfish async task monitor failed: %w", mErr)
+			}
+			switch strings.ToLower(taskResp.TaskState) {
+			case "exception", "killed", "cancelled", "interrupted":
+				return fmt.Errorf("redfish async reset task ended in state %q", taskResp.TaskState)
+			}
+		}
+	}
+
+	// For ForceOff fencing (or 202 Accepted ForceOff), actively verify PowerState == "Off" before returning success!
+	if resetType == "ForceOff" && resp.StatusCode == http.StatusAccepted {
+		var sysState struct {
+			PowerState string `json:"PowerState"`
+		}
+		if err := doGetJSON(ctx, client, base+sysPath, "", cfg.Username, cfg.Secret, &sysState); err != nil {
+			return fmt.Errorf("redfish verify power-off failed: %w", err)
+		}
+		if !strings.EqualFold(strings.TrimSpace(sysState.PowerState), "Off") {
+			return fmt.Errorf("redfish ForceOff not confirmed: system PowerState is still %q", sysState.PowerState)
+		}
 	}
 	return nil
 }

@@ -33,7 +33,7 @@ export const VSphereParityPanel: React.FC<Props> = ({ snapshots, userRole, onRef
 
   // 1. Native Incus cluster.rebalance.* & Live DRS
   const [rebHostId, setRebHostId] = useState(snapshots[0]?.host.id || '');
-  const [rebCfg, setRebCfg] = useState({ interval: '0', threshold: '20', batch: '1', cooldown: '10m' });
+  const [rebCfg, setRebCfg] = useState({ interval: '0', threshold: '20', batch: '1', cooldown: '6H' });
   const [drsMode, setDrsMode] = useState<'auto' | 'live' | 'cold'>('auto');
   const [drsOut, setDrsOut] = useState<any | null>(null);
 
@@ -111,7 +111,7 @@ export const VSphereParityPanel: React.FC<Props> = ({ snapshots, userRole, onRef
           </select>
           <div className="grid grid-cols-2 gap-2 text-xs">
             <div>
-              <label className="text-[11px] text-slate-500">Interval (sec, 0=off)</label>
+              <label className="text-[11px] text-slate-500">Interval (minutes, 0=off)</label>
               <input value={rebCfg.interval} onChange={(e) => setRebCfg({ ...rebCfg, interval: e.target.value })} className="w-full border border-slate-200 rounded px-2 py-1 text-xs font-mono" />
             </div>
             <div>
@@ -123,7 +123,7 @@ export const VSphereParityPanel: React.FC<Props> = ({ snapshots, userRole, onRef
               <input value={rebCfg.batch} onChange={(e) => setRebCfg({ ...rebCfg, batch: e.target.value })} className="w-full border border-slate-200 rounded px-2 py-1 text-xs font-mono" />
             </div>
             <div>
-              <label className="text-[11px] text-slate-500">Cooldown (e.g. 10m)</label>
+              <label className="text-[11px] text-slate-500">Cooldown (e.g. 6H or 5M)</label>
               <input value={rebCfg.cooldown} onChange={(e) => setRebCfg({ ...rebCfg, cooldown: e.target.value })} className="w-full border border-slate-200 rounded px-2 py-1 text-xs font-mono" />
             </div>
           </div>

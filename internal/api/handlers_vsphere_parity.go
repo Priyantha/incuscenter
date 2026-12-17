@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -46,7 +47,7 @@ func (s *Server) handleGetClusterRebalanceConfig(w http.ResponseWriter, r *http.
 			"cluster.rebalance.interval":  firstNonEmptyStr(cfg["cluster.rebalance.interval"], "0"),
 			"cluster.rebalance.threshold": firstNonEmptyStr(cfg["cluster.rebalance.threshold"], "20"),
 			"cluster.rebalance.batch":     firstNonEmptyStr(cfg["cluster.rebalance.batch"], "1"),
-			"cluster.rebalance.cooldown":  firstNonEmptyStr(cfg["cluster.rebalance.cooldown"], "10m"),
+			"cluster.rebalance.cooldown":  firstNonEmptyStr(cfg["cluster.rebalance.cooldown"], "6H"),
 		},
 	})
 }
@@ -267,10 +268,14 @@ func (s *Server) handleDeletePlacementAffinityRule(w http.ResponseWriter, r *htt
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
-// checkPlacementAllowed is the SINGLE unified policy evaluator used by CreateInstance, Migrate, and DRS Rebalance.
-// It checks both affinity_rules (vm_affinity, vm_anti_affinity, host_affinity, host_anti_affinity)
-// and placement_restrictions (must_run_on, must_not_run_on).
-func (s *Server) checkPlacementAllowed(ctx context.Context, snaps []collector.HostSnapshot, targetHostID, instanceName string) (bool, string) {
+// checkPlacementAllowed is the SINGLE unified policy evaluator used by CreateInstance, TenantDeploy, Migrate, and DRS Rebalance.
+// It checks both placement_affinity_rules (vm_affinity, vm_anti_affinity, host_affinity, host_anti_affinity)
+// and project-level placement_restrictions (allowed_host_ids_json).
+func (s *Server) checkPlacementAllowed(ctx context.Context, snaps []collector.HostSnapshot, targetHostID, instanceName string, projectOpt ...string) (bool, string) {
+	targetProject := "default"
+	if len(projectOpt) > 0 && strings.TrimSpace(projectOpt[0]) != "" {
+		targetProject = strings.TrimSpace(projectOpt[0])
+	}
 	instHost := map[string]string{}
 	for _, sn := range snaps {
 		for _, inst := range sn.Instances {
@@ -332,32 +337,34 @@ func (s *Server) checkPlacementAllowed(ctx context.Context, snaps []collector.Ho
 		}
 	}
 
-	// 2. Also consult legacy placement_restrictions table
-	if rows, err := s.db.QueryContext(ctx, `SELECT rule_name, rule_type, target_host_ids_json, instance_pattern FROM placement_restrictions WHERE enabled = 1`); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var rName, rType, hJSON, pat string
-			if rows.Scan(&rName, &rType, &hJSON, &pat) != nil {
-				continue
+	// 2. Check project-level placement_restrictions allow-lists (schema: name, project, allowed_host_ids_json)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, project, allowed_host_ids_json FROM placement_restrictions`)
+	if err != nil {
+		return false, fmt.Sprintf("placement check failed: cannot read placement_restrictions: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rName, rProj, hJSON string
+		if rows.Scan(&rName, &rProj, &hJSON) != nil {
+			continue
+		}
+		if rProj != "" && rProj != "*" && rProj != targetProject {
+			continue
+		}
+		var allowedHosts []string
+		_ = json.Unmarshal([]byte(hJSON), &allowedHosts)
+		if len(allowedHosts) == 0 {
+			continue
+		}
+		allowed := false
+		for _, h := range allowedHosts {
+			if h == targetHostID {
+				allowed = true
+				break
 			}
-			if pat != "" && pat != "*" && !strings.Contains(instanceName, strings.Trim(pat, "*")) {
-				continue
-			}
-			var hostIDs []string
-			_ = json.Unmarshal([]byte(hJSON), &hostIDs)
-			contains := false
-			for _, h := range hostIDs {
-				if h == targetHostID {
-					contains = true
-					break
-				}
-			}
-			if rType == "must_run_on" && len(hostIDs) > 0 && !contains {
-				return false, fmt.Sprintf("placement blocked by restriction %q (must_run_on %v)", rName, hostIDs)
-			}
-			if rType == "must_not_run_on" && contains {
-				return false, fmt.Sprintf("placement blocked by restriction %q (must_not_run_on %s)", rName, targetHostID)
-			}
+		}
+		if !allowed {
+			return false, fmt.Sprintf("placement blocked by project restriction %q: project %q is only allowed on hosts %v", rName, targetProject, allowedHosts)
 		}
 	}
 
@@ -431,15 +438,21 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 		}
 	}
 
+	type vmNeed struct {
+		name   string
+		cpu    int
+		ramGiB float64
+	}
 	type hostCap struct {
-		id, name       string
-		runningCount   int
-		usedVCPU       int
-		usedRAMGiB     float64
-		effVCPU        int
-		effRAMGiB      float64
-		freeVCPU       int
-		freeRAMGiB     float64
+		id, name     string
+		runningCount int
+		usedVCPU     int
+		usedRAMGiB   float64
+		effVCPU      int
+		effRAMGiB    float64
+		freeVCPU     int
+		freeRAMGiB   float64
+		vms          []vmNeed
 	}
 	online := []hostCap{}
 	for _, sn := range snaps {
@@ -467,17 +480,20 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 		effRAM := physRAMGiB * ratios.ram * (1.0 - float64(cfg.RAMReservePct)/100.0)
 
 		usedCPU, usedRAMMB, running := 0, 0, 0
+		var vms []vmNeed
 		for _, inst := range sn.Instances {
 			if !strings.EqualFold(inst.Status, "Running") {
 				continue
 			}
 			running++
+			icpu := 1
 			if c, err := strconv.Atoi(strings.TrimSpace(inst.ExpandedConfig["limits.cpu"])); err == nil && c > 0 {
-				usedCPU += c
-			} else {
-				usedCPU += 1
+				icpu = c
 			}
-			usedRAMMB += parseMemMB(inst.ExpandedConfig["limits.memory"])
+			imemMB := parseMemMB(inst.ExpandedConfig["limits.memory"])
+			usedCPU += icpu
+			usedRAMMB += imemMB
+			vms = append(vms, vmNeed{name: inst.Name, cpu: icpu, ramGiB: float64(imemMB) / 1024.0})
 		}
 		usedRAMGiB := float64(usedRAMMB) / 1024.0
 		freeCPU := effCPU - usedCPU
@@ -493,7 +509,86 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 			usedVCPU: usedCPU, usedRAMGiB: usedRAMGiB,
 			effVCPU: effCPU, effRAMGiB: effRAM,
 			freeVCPU: freeCPU, freeRAMGiB: freeRAM,
+			vms: vms,
 		})
+	}
+
+	// Per-VM First-Fit Decreasing bin-packing: every displaced VM MUST fit intact on a SINGLE surviving host.
+	canPack := func(displaced []vmNeed, survivors []hostCap) (bool, string) {
+		if len(displaced) == 0 {
+			return true, ""
+		}
+		if len(survivors) == 0 {
+			return false, "no surviving hosts available"
+		}
+		sorted := make([]vmNeed, len(displaced))
+		copy(sorted, displaced)
+		sort.Slice(sorted, func(i, j int) bool {
+			if sorted[i].ramGiB != sorted[j].ramGiB {
+				return sorted[i].ramGiB > sorted[j].ramGiB
+			}
+			return sorted[i].cpu > sorted[j].cpu
+		})
+		remCPU := make([]int, len(survivors))
+		remRAM := make([]float64, len(survivors))
+		for i, s := range survivors {
+			remCPU[i] = s.freeVCPU
+			remRAM[i] = s.freeRAMGiB
+		}
+		for _, vm := range sorted {
+			placed := false
+			for i := range survivors {
+				if remCPU[i] >= vm.cpu && remRAM[i]+1e-6 >= vm.ramGiB {
+					remCPU[i] -= vm.cpu
+					remRAM[i] -= vm.ramGiB
+					placed = true
+					break
+				}
+			}
+			if !placed {
+				return false, fmt.Sprintf("workload %q (%d vCPU, %.1f GiB RAM) cannot fit intact on any single surviving host", vm.name, vm.cpu, vm.ramGiB)
+			}
+		}
+		return true, ""
+	}
+
+	// Check whether the cluster survives ALL combinations of k simultaneous host failures.
+	survivesK := func(k int) bool {
+		if k <= 0 {
+			return true
+		}
+		if k >= len(online) {
+			return false
+		}
+		lostIdx := make([]int, k)
+		var checkCombo func(start, depth int) bool
+		checkCombo = func(start, depth int) bool {
+			if depth == k {
+				isLost := make([]bool, len(online))
+				for _, idx := range lostIdx {
+					isLost[idx] = true
+				}
+				var displaced []vmNeed
+				var survivors []hostCap
+				for i, h := range online {
+					if isLost[i] {
+						displaced = append(displaced, h.vms...)
+					} else {
+						survivors = append(survivors, h)
+					}
+				}
+				ok, _ := canPack(displaced, survivors)
+				return ok
+			}
+			for i := start; i <= len(online)-(k-depth); i++ {
+				lostIdx[depth] = i
+				if !checkCombo(i+1, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+		return checkCombo(0, 0)
 	}
 
 	rep := haAdmissionReport{
@@ -514,25 +609,24 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 		return rep
 	}
 
-	allPass := true
 	minHeadroom := math.MaxFloat64
 	for i, lost := range online {
 		survFreeCPU := 0
 		survFreeRAM := 0.0
+		var survivors []hostCap
 		for j, peer := range online {
 			if i == j {
 				continue
 			}
 			survFreeCPU += peer.freeVCPU
 			survFreeRAM += peer.freeRAMGiB
+			survivors = append(survivors, peer)
 		}
-		ok := survFreeCPU >= lost.usedVCPU && survFreeRAM >= lost.usedRAMGiB
-		reason := fmt.Sprintf("Survivors can absorb %d vCPU & %.1f GiB RAM (free: %d vCPU, %.1f GiB)",
-			lost.usedVCPU, lost.usedRAMGiB, survFreeCPU, survFreeRAM)
+		ok, packErr := canPack(lost.vms, survivors)
+		reason := fmt.Sprintf("Per-VM placement verified: all %d workload(s) (%d vCPU, %.1f GiB RAM) fit intact on surviving hosts",
+			lost.runningCount, lost.usedVCPU, lost.usedRAMGiB)
 		if !ok {
-			allPass = false
-			reason = fmt.Sprintf("INSUFFICIENT N+1 RESERVE: losing %s requires %d vCPU / %.1f GiB RAM, but survivors only have %d vCPU / %.1f GiB free",
-				lost.name, lost.usedVCPU, lost.usedRAMGiB, survFreeCPU, survFreeRAM)
+			reason = fmt.Sprintf("INSUFFICIENT N+1 RESERVE for %s: %s", lost.name, packErr)
 		}
 		headroom := survFreeRAM - lost.usedRAMGiB
 		if headroom < minHeadroom {
@@ -551,10 +645,21 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 			Reason:             reason,
 		})
 	}
-	rep.Compliant = allPass && len(online) > cfg.ReservedHostFailures
-	if allPass {
-		rep.SurvivableHostFailures = 1
+
+	maxK := 0
+	limitK := len(online) - 1
+	if limitK > 4 {
+		limitK = 4
 	}
+	for k := 1; k <= limitK; k++ {
+		if survivesK(k) {
+			maxK = k
+		} else {
+			break
+		}
+	}
+	rep.SurvivableHostFailures = maxK
+	rep.Compliant = maxK >= cfg.ReservedHostFailures
 	return rep
 }
 

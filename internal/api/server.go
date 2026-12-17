@@ -1050,6 +1050,9 @@ func (s *Server) handleInstanceState(w http.ResponseWriter, r *http.Request) {
 	if op != nil {
 		opID = op.ID
 	}
+	if task != nil && opID != "" {
+		s.tasks.SetOperationID(r.Context(), task.ID, opID)
+	}
 	if err := waitAndVerifyOperation(r.Context(), conn, op); err != nil {
 		if task != nil {
 			s.tasks.Complete(r.Context(), task.ID, opID, "failed", err.Error())
