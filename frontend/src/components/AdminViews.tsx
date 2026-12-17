@@ -1059,6 +1059,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                   <th className="text-left px-4 py-2">Status</th>
                   <th className="text-left px-4 py-2">2FA</th>
                   <th className="text-left px-4 py-2">Last Login</th>
+                  <th className="text-right px-4 py-2">Password</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1083,9 +1084,18 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                         className="px-2 py-0.5 text-xs uppercase font-semibold text-teal-800 border border-slate-300 rounded bg-white cursor-pointer"
                         title="Change user role"
                       >
-                        <option value="viewer">Viewer</option>
-                        <option value="operator">Operator</option>
-                        <option value="admin">Admin</option>
+                        {u.tenant_id ? (
+                          <>
+                            <option value="tenant_user">Tenant User</option>
+                            <option value="tenant_admin">Tenant Admin</option>
+                          </>
+                        ) : (
+                          <>
+                            <option value="viewer">Viewer</option>
+                            <option value="operator">Operator</option>
+                            <option value="admin">Admin</option>
+                          </>
+                        )}
                       </select>
                     </td>
                     <td className="px-4 py-2">
@@ -1138,6 +1148,28 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                       )}
                     </td>
                     <td className="px-4 py-2 text-slate-500">{formatRelativeTime(u.last_login_at)}</td>
+                    <td className="px-4 py-2 text-right">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const nextPw = window.prompt(`Enter new password for ${u.username} (min 8 characters):`);
+                          if (!nextPw) return;
+                          if (nextPw.length < 8) {
+                            setUserMsg('Password must be at least 8 characters.');
+                            return;
+                          }
+                          try {
+                            await api.updateUser(u.id, u.display_name, u.role, u.is_active, nextPw);
+                            setUserMsg(`Password updated for ${u.username}.`);
+                          } catch (err) {
+                            setUserMsg(err instanceof Error ? err.message : 'Failed to update password');
+                          }
+                        }}
+                        className="text-[11px] text-teal-700 hover:underline cursor-pointer"
+                      >
+                        Reset PW
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>

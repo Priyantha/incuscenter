@@ -18,6 +18,9 @@ import {
   KeyRound,
   Receipt,
   Printer,
+  AlertCircle,
+  CheckCircle2,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import type { User } from '../types';
@@ -41,7 +44,9 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
   const isTenantAdmin = user.role === 'tenant_admin';
   const [tab, setTab] = useState<'workloads' | 'catalog' | 'team' | 'billing'>('workloads');
   const [totpOpen, setTotpOpen] = useState(false);
-  const [msg, setMsg] = useState('');
+  const [banner, setBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const setMsg = (text: string, kind: 'success' | 'error' = 'success') =>
+    setBanner(text ? { kind, text } : null);
   const [data, setData] = useState<Awaited<ReturnType<typeof api.tenantMe>> | null>(null);
   const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof api.catalog>>['items']>([]);
   const [invoices, setInvoices] = useState<Awaited<ReturnType<typeof api.billingInvoices>>['invoices']>([]);
@@ -86,7 +91,7 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
         setCurrency(uRes.currency || 'EUR');
       }
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Failed to load portal data');
+      setMsg(err instanceof Error ? err.message : 'Failed to load portal data', 'error');
     }
   };
 
@@ -96,11 +101,20 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
     return () => clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    if (!deployItem) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDeployItem(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [deployItem]);
+
   const handleDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!deployItem || !data?.projects[deployTargetIdx]) return;
     setDeployBusy(true);
-    setMsg('');
+    setBanner(null);
     try {
       const target = data.projects[deployTargetIdx];
       await api.tenantDeploy({
@@ -109,13 +123,14 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
         project: target.project,
         name: deployName,
       });
-      setMsg(`Deploying "${deployName}" from ${deployItem.name}...`);
+      setMsg(`Deploying "${deployName}" from ${deployItem.name}...`, 'success');
       setDeployItem(null);
       setDeployName('');
       setTab('workloads');
       setTimeout(loadAll, 2000);
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Deployment failed');
+      setDeployItem(null);
+      setMsg(err instanceof Error ? err.message : 'Deployment failed', 'error');
     } finally {
       setDeployBusy(false);
     }
@@ -171,7 +186,23 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
       </header>
 
       <main className="max-w-6xl w-full mx-auto p-5 space-y-4 text-xs flex-1">
-        {msg && <div className="p-3 bg-teal-50 border border-teal-200 text-teal-900 rounded-lg">{msg}</div>}
+        {banner && (
+          <div
+            className={`p-3 rounded-lg border flex items-center justify-between gap-2 ${
+              banner.kind === 'error'
+                ? 'bg-red-50 border-red-200 text-red-800'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+            }`}
+          >
+            <div className="flex items-center gap-2 font-medium">
+              {banner.kind === 'error' ? <AlertCircle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+              <span>{banner.text}</span>
+            </div>
+            <button onClick={() => setBanner(null)} className="p-0.5 hover:opacity-70 cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Quota Cards */}
         {data && (
@@ -600,9 +631,19 @@ export const TenantSelfServicePortal: React.FC<TenantSelfServicePortalProps> = (
 
       {/* Deploy Modal */}
       {deployItem && data && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-          <form onSubmit={handleDeploy} className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs">
-            <div className="text-sm font-bold text-slate-900">Deploy: {deployItem.name}</div>
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !deployBusy) setDeployItem(null);
+          }}
+        >
+          <form onSubmit={handleDeploy} className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-bold text-slate-900">Deploy: {deployItem.name}</div>
+              <button type="button" onClick={() => setDeployItem(null)} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
             <div className="text-slate-500">
               {deployItem.vcpu} vCPU · {(deployItem.memory_mb / 1024).toFixed(1)} GiB RAM · {deployItem.disk_gb} GiB Disk ·{' '}
               <strong className="text-teal-700">€{(deployItem.monthly_price_cents / 100).toFixed(2)}/mo</strong>

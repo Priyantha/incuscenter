@@ -2006,6 +2006,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  tenantUsers: (tenantId: number) => request<{ users: User[] }>(`/api/v1/tenants/${tenantId}/users`),
+  updateTenantUser: (
+    tenantId: number,
+    userId: number,
+    payload: { display_name: string; email: string; role: 'tenant_admin' | 'tenant_user'; is_active: boolean; new_password?: string },
+  ) =>
+    request<{ user: User }>(`/api/v1/tenants/${tenantId}/users/${userId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteTenantUser: (tenantId: number, userId: number) =>
+    request<{ deleted: number }>(`/api/v1/tenants/${tenantId}/users/${userId}`, { method: 'DELETE' }),
   catalog: () =>
     request<{
       items: Array<{

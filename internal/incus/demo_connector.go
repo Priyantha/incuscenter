@@ -875,6 +875,10 @@ func (d *DemoConnector) GetMetricsRaw(_ context.Context) (string, error) {
 			continue
 		}
 		c := d.counters[name]
+		if c == nil {
+			c = &demoCounterState{baseLoad: 0.12}
+			d.counters[name] = c
+		}
 		wave := 0.75 + 0.35*math.Sin(phase+c.baseLoad*7)
 		c.cpuSec += c.baseLoad * 15.0 * wave
 		c.diskReads += (18 + c.baseLoad*240) * wave
@@ -884,10 +888,16 @@ func (d *DemoConnector) GetMetricsRaw(_ context.Context) (string, error) {
 		c.netRxB += (180*1024 + c.baseLoad*9*1024*1024) * wave
 		c.netTxB += (140*1024 + c.baseLoad*7*1024*1024) * wave
 
-		memTotal := inst.State.Memory.Total
-		memUsed := int64(float64(inst.State.Memory.Usage) * (0.94 + 0.08*wave))
+		var memTotal, memUsed int64 = 1 << 30, 256 << 20
+		if inst.State != nil && inst.State.Memory.Total > 0 {
+			memTotal = inst.State.Memory.Total
+			memUsed = int64(float64(inst.State.Memory.Usage) * (0.94 + 0.08*wave))
+		}
 		if memUsed > memTotal {
 			memUsed = memTotal - (64 << 20)
+		}
+		if memUsed < 0 {
+			memUsed = 0
 		}
 		memAvail := memTotal - memUsed
 		labels := fmt.Sprintf(`name="%s",project="%s",type="%s"`, name, inst.Project, inst.Type)

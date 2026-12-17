@@ -97,7 +97,10 @@ func (s *Server) registerPhase26Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/tenants/{id}/projects", s.authSvc.RequireRole(auth.RoleAdmin, s.handleListTenantProjects))
 	mux.HandleFunc("POST /api/v1/tenants/{id}/projects", s.authSvc.RequireRole(auth.RoleAdmin, s.handleBindTenantProject))
 	mux.HandleFunc("DELETE /api/v1/tenants/{id}/projects/{bindingId}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUnbindTenantProject))
+	mux.HandleFunc("GET /api/v1/tenants/{id}/users", s.authSvc.RequireRole(auth.RoleAdmin, s.handleListTenantUsers))
 	mux.HandleFunc("POST /api/v1/tenants/{id}/users", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateTenantUser))
+	mux.HandleFunc("PUT /api/v1/tenants/{id}/users/{userId}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateTenantUser))
+	mux.HandleFunc("DELETE /api/v1/tenants/{id}/users/{userId}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteTenantUser))
 
 	// Service Catalog (readable by all authenticated users, writable by global admin)
 	mux.HandleFunc("GET /api/v1/catalog", s.authSvc.RequireAuthenticated(s.handleListCatalog))
@@ -636,6 +639,117 @@ func (s *Server) handleUnbindTenantProject(w http.ResponseWriter, r *http.Reques
 	}
 	s.authSvc.RecordAudit(r.Context(), actor, "tenant.project.unbind", "tenant_project", bindingID, "success", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": bindingID})
+}
+
+func (s *Server) handleListTenantUsers(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tenant id")
+		return
+	}
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, username, display_name, COALESCE(email, ''), role, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at
+		FROM users WHERE tenant_id = ? ORDER BY username ASC
+	`, tenantID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []auth.User{}
+	for rows.Next() {
+		var u auth.User
+		var role string
+		var active, totp int
+		var lastLogin sql.NullTime
+		if rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &role, &active, &totp, &u.CreatedAt, &lastLogin) == nil {
+			u.Role = auth.Role(role)
+			u.IsActive = active == 1
+			u.TOTPEnabled = totp == 1
+			tid := tenantID
+			u.TenantID = &tid
+			if lastLogin.Valid {
+				t := lastLogin.Time
+				u.LastLoginAt = &t
+			}
+			out = append(out, u)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": out})
+}
+
+func (s *Server) handleUpdateTenantUser(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	tenantID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tenant id")
+		return
+	}
+	userID, err := strconv.ParseInt(r.PathValue("userId"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	existing, err := s.authSvc.GetUser(r.Context(), userID)
+	if err != nil || existing.TenantID == nil || *existing.TenantID != tenantID {
+		writeError(w, http.StatusNotFound, "tenant user not found")
+		return
+	}
+	var req struct {
+		DisplayName string    `json:"display_name"`
+		Email       string    `json:"email"`
+		Role        auth.Role `json:"role"`
+		IsActive    bool      `json:"is_active"`
+		NewPassword string    `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if !auth.IsTenantRole(req.Role) {
+		req.Role = existing.Role
+	}
+	if req.DisplayName == "" {
+		req.DisplayName = existing.DisplayName
+	}
+	if req.NewPassword != "" && len(req.NewPassword) < 8 {
+		writeError(w, http.StatusBadRequest, "new password must be at least 8 characters")
+		return
+	}
+	updated, err := s.authSvc.UpdateUser(r.Context(), userID, req.DisplayName, req.Role, req.IsActive, req.NewPassword)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_, _ = s.db.ExecContext(r.Context(), `UPDATE users SET email = ? WHERE id = ?`, strings.TrimSpace(strings.ToLower(req.Email)), userID)
+	updated.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	s.authSvc.RecordAudit(r.Context(), actor, "tenant.user.update", "user", updated.Username, "success", map[string]any{
+		"tenant_id": tenantID, "role": req.Role, "is_active": req.IsActive, "password_changed": req.NewPassword != "",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
+}
+
+func (s *Server) handleDeleteTenantUser(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	tenantID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tenant id")
+		return
+	}
+	userID, err := strconv.ParseInt(r.PathValue("userId"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	existing, err := s.authSvc.GetUser(r.Context(), userID)
+	if err != nil || existing.TenantID == nil || *existing.TenantID != tenantID {
+		writeError(w, http.StatusNotFound, "tenant user not found")
+		return
+	}
+	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE user_id = ?`, userID)
+	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM users WHERE id = ? AND tenant_id = ?`, userID, tenantID)
+	s.authSvc.RecordAudit(r.Context(), actor, "tenant.user.delete", "user", existing.Username, "success", map[string]any{"tenant_id": tenantID})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": userID})
 }
 
 func (s *Server) handleCreateTenantUser(w http.ResponseWriter, r *http.Request) {
