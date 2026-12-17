@@ -136,18 +136,20 @@ export const FederationPanel: React.FC = () => {
               className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono"
             />
           </div>
-          <div>
-            <label className="block text-[10px] uppercase font-semibold text-slate-500 mb-0.5">Hub Fee (%)</label>
-            <input
-              type="number"
-              step="0.5"
-              min={0}
-              max={50}
-              value={cfg.hub_fee_percent}
-              onChange={(e) => setCfg({ ...cfg, hub_fee_percent: Number(e.target.value) })}
-              className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono"
-            />
-          </div>
+          {cfg.mode === 'hub' && (
+            <div>
+              <label className="block text-[10px] uppercase font-semibold text-slate-500 mb-0.5">Hub Fee (%)</label>
+              <input
+                type="number"
+                step="0.5"
+                min={0}
+                max={50}
+                value={cfg.hub_fee_percent}
+                onChange={(e) => setCfg({ ...cfg, hub_fee_percent: Number(e.target.value) })}
+                className="w-full px-2 py-1.5 border border-slate-300 rounded font-mono"
+              />
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded text-[11px]">

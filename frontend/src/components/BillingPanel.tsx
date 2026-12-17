@@ -320,7 +320,12 @@ export const BillingPanel: React.FC<BillingPanelProps> = ({ tenants }) => {
               type="button"
               onClick={async () => {
                 const res = await api.billingMeterNow();
-                setMsg(`Recorded ${res.recorded_samples} new hourly sample(s) for ${res.period_hour}.`);
+                const hourLabel = res.period_hour.slice(11, 16) + ' UTC';
+                setMsg(
+                  res.recorded_samples === 0
+                    ? `Current hour (${hourLabel}) was already metered — no duplicate samples created.`
+                    : `Metered ${res.recorded_samples} workload(s) for the current hour (${hourLabel}).`,
+                );
                 loadAll();
               }}
               className="px-2.5 py-1 bg-[#087363] text-white font-semibold rounded flex items-center gap-1 cursor-pointer"

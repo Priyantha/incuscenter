@@ -368,16 +368,16 @@ func (s *Server) checkTenantQuota(sc *TenantScope, cur TenantUsage, workloadType
 		}
 	}
 	if cur.Instances+1 > q.MaxInstances {
-		return fmt.Errorf("instance quota exceeded (%d/%d)", cur.Instances, q.MaxInstances)
+		return fmt.Errorf("You have reached your tenant limit of %d instance(s) (%d/%d in use). Delete an existing workload or contact your provider to increase your quota.", q.MaxInstances, cur.Instances, q.MaxInstances)
 	}
 	if cur.VCPU+addVCPU > q.MaxVCPU {
-		return fmt.Errorf("vCPU quota exceeded (%d + %d > %d)", cur.VCPU, addVCPU, q.MaxVCPU)
+		return fmt.Errorf("This deployment requires %d vCPU, which exceeds your remaining tenant quota (%d/%d vCPU in use).", addVCPU, cur.VCPU, q.MaxVCPU)
 	}
 	if cur.MemoryMB+addMemMB > q.MaxMemoryMB {
-		return fmt.Errorf("memory quota exceeded (%d + %d MB > %d MB)", cur.MemoryMB, addMemMB, q.MaxMemoryMB)
+		return fmt.Errorf("This deployment requires %d MiB RAM, which exceeds your remaining tenant quota (%d/%d MiB in use).", addMemMB, cur.MemoryMB, q.MaxMemoryMB)
 	}
 	if cur.DiskGB+addDiskGB > q.MaxDiskGB {
-		return fmt.Errorf("storage quota exceeded (%d + %d GB > %d GB)", cur.DiskGB, addDiskGB, q.MaxDiskGB)
+		return fmt.Errorf("This deployment requires %d GiB storage, which exceeds your remaining tenant quota (%d/%d GiB in use).", addDiskGB, cur.DiskGB, q.MaxDiskGB)
 	}
 	return nil
 }
