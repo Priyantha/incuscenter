@@ -16,20 +16,18 @@ All screenshots below were taken in the built-in demo mode with simulated hosts 
 
 | | |
 |---|---|
-| ![Datacenter overview](docs/screenshots/01-datacenter-overview.png) | ![Interactive topology (Dark Mode)](docs/screenshots/02-topology.png) |
-| **Datacenter overview** across all managed hosts | **Interactive topology (Dark Mode)** of networks, workloads and volumes |
+| ![Datacenter overview](docs/screenshots/01-datacenter-overview.png) | ![Interactive topology](docs/screenshots/02-topology.png) |
+| **Datacenter overview** across all managed hosts | **Interactive topology** of networks, workloads and volumes |
 | ![Host monitoring](docs/screenshots/03-host-monitoring.png) | ![Workloads](docs/screenshots/04-workloads.png) |
 | **Performance telemetry**: CPU, memory, disk IOPS and network | **Workloads**: LXC containers, OCI applications and VMs |
 | ![Storage](docs/screenshots/05-storage.png) | ![Networks](docs/screenshots/06-networks.png) |
 | **Storage**: volumes, usage vs. quota, S3 buckets | **Networks**: bridges, OVN, forwards, ACLs, peers, load balancers, BGP |
+| ![OCI and Compose](docs/screenshots/07-oci-compose.png) | ![Dark Mode Overview](docs/screenshots/12-dark-mode-overview.png) |
+| **OCI / Docker & Compose**: native OCI apps and Compose planner | **Dark Mode**: full dark theme across dashboards, topology and charts |
 | ![Multi-Tenancy & Self-Service Catalog](docs/screenshots/08-tenants-catalog.png) | ![Metering, Live Cost Estimator & Billing](docs/screenshots/09-metering-billing.png) |
 | **Multi-Tenancy & Catalog**: isolated Incus projects, hard quotas & tenant accounts | **Metering & Billing**: rate cards, live cost estimator, hourly ledger & PDF invoices |
 | ![11-Channel Notifications & Inbox](docs/screenshots/10-notifications-channels.png) | ![Federation Hub & Enterprise Integrations](docs/screenshots/11-federation-hub.png) |
 | **Alerts & 11-Channel Notifications**: in-app inbox, quiet hours & delivery channels | **Enterprise Integrations & Federation**: Hub/Provider mode with Ed25519/EdDSA JWTs |
-
-![OCI and Compose](docs/screenshots/07-oci-compose.png)
-
-**OCI / Docker applications and Compose planner** running natively on Incus.
 
 ---
 
