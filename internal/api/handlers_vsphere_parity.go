@@ -13,6 +13,7 @@ import (
 	"incuscenter/internal/auth"
 	"incuscenter/internal/collector"
 	"incuscenter/internal/crypto"
+	"incuscenter/internal/incus"
 )
 
 // --- 1. Native Incus cluster.rebalance.* Configuration ---
@@ -625,6 +626,53 @@ func (s *Server) checkAdmissionForEvacuation(ctx context.Context, hostID string)
 			}
 			return true, ""
 		}
+	}
+	return true, ""
+}
+
+// checkAdmissionForNewWorkload simulates adding (addCPU, addRAMMB) onto targetHostID and checks
+// whether the cluster still satisfies N+1 HA Admission Control when enforce_on_create is enabled.
+func (s *Server) checkAdmissionForNewWorkload(ctx context.Context, targetHostID string, addCPU, addRAMMB int) (bool, string) {
+	cfg := s.loadHAAdmissionConfig(ctx)
+	if !cfg.EnforceOnCreate {
+		return true, ""
+	}
+	snaps, err := s.collector.GetAllSnapshots(ctx)
+	if err != nil {
+		return true, ""
+	}
+	if addCPU <= 0 {
+		addCPU = 1
+	}
+	if addRAMMB <= 0 {
+		addRAMMB = 1024
+	}
+	// Inject a synthetic running workload onto targetHostID in the snapshot copy and run the exact N+1 simulation.
+	simSnaps := make([]collector.HostSnapshot, len(snaps))
+	for i, sn := range snaps {
+		simSnaps[i] = sn
+		if sn.Host.ID == targetHostID {
+			copied := make([]incus.Instance, len(sn.Instances), len(sn.Instances)+1)
+			copy(copied, sn.Instances)
+			copied = append(copied, incus.Instance{
+				Name:   "__admission_probe__",
+				Status: "Running",
+				ExpandedConfig: map[string]string{
+					"limits.cpu":    strconv.Itoa(addCPU),
+					"limits.memory": fmt.Sprintf("%dMiB", addRAMMB),
+				},
+			})
+			simSnaps[i].Instances = copied
+		}
+	}
+	rep := s.computeHAAdmissionReport(ctx, simSnaps)
+	if !rep.Compliant {
+		for _, sim := range rep.Simulations {
+			if !sim.CanEvacuate {
+				return false, "creation blocked by N+1 HA Admission Control: " + sim.Reason
+			}
+		}
+		return false, "creation blocked by N+1 HA Admission Control: insufficient failover reserve"
 	}
 	return true, ""
 }

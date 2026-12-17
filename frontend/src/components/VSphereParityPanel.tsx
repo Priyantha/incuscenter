@@ -228,6 +228,10 @@ export const VSphereParityPanel: React.FC<Props> = ({ snapshots, userRole, onRef
               <input type="checkbox" checked={admCfg.enforce_on_evacuate} onChange={(e) => setAdmCfg({ ...admCfg, enforce_on_evacuate: e.target.checked })} />
               Block Maintenance Evacuate on Insufficient Reserve
             </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={admCfg.enforce_on_create} onChange={(e) => setAdmCfg({ ...admCfg, enforce_on_create: e.target.checked })} />
+              Block New Workload Create on Insufficient N+1 Reserve
+            </label>
             <button
               disabled={busy}
               onClick={async () => {

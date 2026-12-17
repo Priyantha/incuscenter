@@ -47,6 +47,10 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 	if project == "" {
 		project = "default"
 	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
+	}
 
 	var req struct {
 		Name        string `json:"name"`
@@ -111,6 +115,10 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 	if project == "" {
 		project = "default"
 	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
+	}
 
 	var req struct {
 		Stateful bool `json:"stateful"`
@@ -160,6 +168,10 @@ func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {
 	project := r.URL.Query().Get("project")
 	if project == "" {
 		project = "default"
+	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
 	}
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
 	if err != nil {

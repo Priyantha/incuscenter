@@ -124,6 +124,7 @@ func main() {
 	go sysBackupMgr.Start(ctx)
 
 	apiSrv := api.NewServer(sqlDB, vault, authSvc, col, alertEval, replSched, sysBackupMgr, cfg.StaticDevOrigin, web.DistFS())
+	go apiSrv.ReconcileInterruptedTasks(ctx)
 	notifEng := apiSrv.NotifEngine()
 	go notifEng.Start(ctx)
 	go apiSrv.BillingEngine().Start(ctx, col.GetAllSnapshots)

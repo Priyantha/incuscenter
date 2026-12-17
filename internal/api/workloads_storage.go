@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,6 +83,10 @@ func (s *Server) handleCreateInstance(w http.ResponseWriter, r *http.Request) {
 	if spec.Project == "" {
 		spec.Project = "default"
 	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, spec.Project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
+	}
 	if spec.SourceType == "remote" && strings.TrimSpace(spec.RemoteAlias) == "" {
 		writeError(w, http.StatusBadRequest, "remote image alias is required")
 		return
@@ -97,6 +102,13 @@ func (s *Server) handleCreateInstance(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, reason)
 			return
 		}
+	}
+	// Enforce N+1 HA Admission Control reserve when enforce_on_create is enabled.
+	addCPU, _ := strconv.Atoi(strings.TrimSpace(spec.CPULimit))
+	addRAM := parseMemMB(spec.MemoryLimit)
+	if okAdm, admReason := s.checkAdmissionForNewWorkload(r.Context(), hostID, addCPU, addRAM); !okAdm {
+		writeError(w, http.StatusConflict, admReason)
+		return
 	}
 
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)

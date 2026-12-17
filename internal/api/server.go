@@ -122,8 +122,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/inventory", s.authSvc.RequireRole(auth.RoleViewer, s.handleInventory))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetInstance))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/state", s.authSvc.RequireRole(auth.RoleViewer, s.handleInstanceState))
-	mux.HandleFunc("PUT /api/v1/hosts/{id}/instances/{name}/config", s.authSvc.RequireRole(auth.RoleOperator, s.handleInstanceConfig))
-	mux.HandleFunc("DELETE /api/v1/hosts/{id}/instances/{name}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteInstance))
+	mux.HandleFunc("PUT /api/v1/hosts/{id}/instances/{name}/config", s.authSvc.RequireRole(auth.RoleViewer, s.handleInstanceConfig))
+	mux.HandleFunc("DELETE /api/v1/hosts/{id}/instances/{name}", s.authSvc.RequireRole(auth.RoleViewer, s.handleDeleteInstance))
 
 	// Metrics & tasks
 	mux.HandleFunc("GET /api/v1/hosts/{id}/metrics", s.authSvc.RequireRole(auth.RoleViewer, s.handleHostMetrics))
@@ -144,9 +144,9 @@ func (s *Server) Handler() http.Handler {
 
 	// Phase 3: Snapshots, Interactive WebSocket Console & Alerts
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/snapshots", s.authSvc.RequireRole(auth.RoleViewer, s.handleListSnapshots))
-	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/snapshots", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateSnapshot))
-	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/snapshots/{snap}/restore", s.authSvc.RequireRole(auth.RoleOperator, s.handleRestoreSnapshot))
-	mux.HandleFunc("DELETE /api/v1/hosts/{id}/instances/{name}/snapshots/{snap}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteSnapshot))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/snapshots", s.authSvc.RequireRole(auth.RoleViewer, s.handleCreateSnapshot))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/snapshots/{snap}/restore", s.authSvc.RequireRole(auth.RoleViewer, s.handleRestoreSnapshot))
+	mux.HandleFunc("DELETE /api/v1/hosts/{id}/instances/{name}/snapshots/{snap}", s.authSvc.RequireRole(auth.RoleViewer, s.handleDeleteSnapshot))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/exec", s.authSvc.RequireRole(auth.RoleOperator, s.handleInstanceExecWS))
 
 	mux.HandleFunc("GET /api/v1/alerts/rules", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAlertRules))
@@ -162,7 +162,7 @@ func (s *Server) Handler() http.Handler {
 	// Phase 4: VM/LXC Provisioning, Images, Storage Volumes, Serial/VGA Console, Backups & Scheduled Replication
 	mux.HandleFunc("GET /api/v1/hosts/{id}/images", s.authSvc.RequireRole(auth.RoleViewer, s.handleListImages))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/images/{fingerprint}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteImage))
-	mux.HandleFunc("POST /api/v1/hosts/{id}/instances", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateInstance))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances", s.authSvc.RequireRole(auth.RoleViewer, s.handleCreateInstance))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/storage-pools/{pool}/volumes", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateStorageVolume))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{name}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteStorageVolume))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/console/log", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetConsoleLog))
@@ -1103,6 +1103,10 @@ func (s *Server) handleInstanceConfig(w http.ResponseWriter, r *http.Request) {
 	if project == "" {
 		project = "default"
 	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
+	}
 
 	var patch incus.InstanceConfigPatch
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
@@ -1149,6 +1153,10 @@ func (s *Server) handleDeleteInstance(w http.ResponseWriter, r *http.Request) {
 	project := r.URL.Query().Get("project")
 	if project == "" {
 		project = "default"
+	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
 	}
 
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
@@ -1258,4 +1266,66 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// ReconcileInterruptedTasks resolves any tasks left in 'pending' or 'running' state after a control-plane restart
+// by querying their Incus operation_id for a real terminal status, or marking them 'unknown' if orphaned.
+func (s *Server) ReconcileInterruptedTasks(ctx context.Context) int {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, host_id, COALESCE(operation_id, '') FROM tasks WHERE status IN ('pending', 'running')`)
+	if err != nil {
+		return 0
+	}
+	type pendingTask struct {
+		id, hostID, opID string
+	}
+	var list []pendingTask
+	for rows.Next() {
+		var pt pendingTask
+		if rows.Scan(&pt.id, &pt.hostID, &pt.opID) == nil {
+			list = append(list, pt)
+		}
+	}
+	_ = rows.Close()
+
+	reconciled := 0
+	for _, pt := range list {
+		if pt.opID == "" {
+			s.tasks.Complete(ctx, pt.id, "", "unknown", "interrupted by control-plane restart before Incus operation ID was recorded")
+			reconciled++
+			continue
+		}
+		conn, _, err := s.collector.GetConnector(ctx, pt.hostID)
+		if err != nil {
+			s.tasks.Complete(ctx, pt.id, pt.opID, "unknown", "host unavailable during restart reconciliation: "+err.Error())
+			reconciled++
+			continue
+		}
+		op, err := conn.GetOperation(ctx, pt.opID)
+		if err != nil || op == nil {
+			s.tasks.Complete(ctx, pt.id, pt.opID, "unknown", "Incus operation no longer present after restart")
+			reconciled++
+			continue
+		}
+		switch strings.ToLower(op.Status) {
+		case "success":
+			s.tasks.Complete(ctx, pt.id, pt.opID, "succeeded", "")
+		case "failure", "cancelled":
+			msg := op.Err
+			if msg == "" {
+				msg = "operation ended with status " + op.Status
+			}
+			s.tasks.Complete(ctx, pt.id, pt.opID, "failed", msg)
+		default:
+			// Still running on Incus: wait for completion in background.
+			if done, wErr := conn.WaitOperation(ctx, pt.opID); wErr != nil {
+				s.tasks.Complete(ctx, pt.id, pt.opID, "failed", wErr.Error())
+			} else if done != nil && (strings.EqualFold(done.Status, "Failure") || strings.EqualFold(done.Status, "Cancelled") || done.Err != "") {
+				s.tasks.Complete(ctx, pt.id, pt.opID, "failed", firstNonEmptyStr(done.Err, done.Status))
+			} else {
+				s.tasks.Complete(ctx, pt.id, pt.opID, "succeeded", "")
+			}
+		}
+		reconciled++
+	}
+	return reconciled
 }

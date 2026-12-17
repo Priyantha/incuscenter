@@ -146,4 +146,53 @@ func TestPhase2VSphereParityE2E(t *testing.T) {
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on ungranted hostB, got %d %s", rr.Code, rr.Body.String())
 	}
+	// Scoped grant also works on PUT /config on hostA and is forbidden on hostB!
+	rr = doAs(viewerTok, http.MethodPut, "/api/v1/hosts/"+hostA+"/instances/app-web/config?project=default", map[string]any{
+		"description": "updated by scoped operator",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on granted hostA config update, got %d %s", rr.Code, rr.Body.String())
+	}
+	rr = doAs(viewerTok, http.MethodPut, "/api/v1/hosts/"+hostB+"/instances/app-web/config?project=default", map[string]any{
+		"description": "should be denied",
+	})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on ungranted hostB config update, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 5. HA Admission enforce_on_create blocks oversized workload creation with 409 Conflict
+	rr = doAs(adminTok, http.MethodPut, "/api/v1/ha/admission-control/config", map[string]any{
+		"reserved_host_failures": 1,
+		"cpu_reserve_pct":        80,
+		"ram_reserve_pct":        80,
+		"enforce_on_create":      true,
+		"enforce_on_evacuate":    true,
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("enable enforce_on_create failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = doAs(adminTok, http.MethodPost, "/api/v1/hosts/"+hostA+"/instances", map[string]any{
+		"name":         "huge-vm",
+		"project":      "default",
+		"type":         "container",
+		"source_type":  "remote",
+		"remote_alias": "ubuntu/26.04",
+		"cpu_limit":    "64",
+		"memory_limit": "512GiB",
+	})
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict blocking oversized creation under enforce_on_create, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 6. Startup ReconcileInterruptedTasks resolves orphaned running tasks
+	_, _ = srv.db.ExecContext(ctx, `INSERT INTO tasks (id, request_id, host_id, operation_id, username, action, project, target_type, target_name, status) VALUES ('orphan-1', 'req-orphan-1', ?, '', 'admin', 'instance.start', 'default', 'instance', 'app-web', 'running')`, hostA)
+	nRec := srv.ReconcileInterruptedTasks(ctx)
+	if nRec < 1 {
+		t.Fatalf("expected at least 1 reconciled task, got %d", nRec)
+	}
+	var recStatus string
+	_ = srv.db.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = 'orphan-1'`).Scan(&recStatus)
+	if recStatus != "unknown" {
+		t.Fatalf("expected orphaned task to be marked 'unknown', got %q", recStatus)
+	}
 }

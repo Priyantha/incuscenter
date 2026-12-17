@@ -2,6 +2,7 @@ package api
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/aes"
@@ -9,12 +10,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -454,35 +457,212 @@ func (s *Server) handleExportEncryptedBackup(w http.ResponseWriter, r *http.Requ
 	}
 	defer rc.Close()
 
-	plain, err := io.ReadAll(rc)
+	// Stream backup directly through chunked AES-256-GCM (ICENC2) into a temporary file on disk (~2 MiB RAM regardless of archive size).
+	encTmp, err := os.CreateTemp("", "incuscenter-enc-*")
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusInternalServerError, "create temp file: "+err.Error())
 		return
 	}
-	plainSHA := sha256.Sum256(plain)
-	encrypted, err := EncryptBackupBytes(plain, req.Passphrase)
+	encPath := encTmp.Name()
+	defer os.Remove(encPath)
+
+	plainSHA, encSHA, encSize, err := EncryptBackupStream(rc, encTmp, req.Passphrase)
+	_ = encTmp.Close()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusBadGateway, "encrypt backup stream: "+err.Error())
 		return
 	}
-	encSHA := sha256.Sum256(encrypted)
+
+	outFile, err := os.Open(encPath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "reopen encrypted backup: "+err.Error())
+		return
+	}
+	defer outFile.Close()
 
 	s.authSvc.RecordAudit(r.Context(), actor, "backup.export_encrypted", "instance", hostID+"/"+project+"/"+name, "success", map[string]any{
-		"plain_sha256": hex.EncodeToString(plainSHA[:]),
-		"enc_sha256":   hex.EncodeToString(encSHA[:]),
+		"format":       encBackupMagicV2,
+		"plain_sha256": plainSHA,
+		"enc_sha256":   encSHA,
+		"enc_bytes":    encSize,
 	})
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s.tar.gz.icenc"`, name, time.Now().UTC().Format("20060102-150405")))
-	w.Header().Set("X-IncusCenter-Plain-SHA256", hex.EncodeToString(plainSHA[:]))
-	w.Header().Set("X-IncusCenter-SHA256", hex.EncodeToString(encSHA[:]))
+	w.Header().Set("Content-Length", strconv.FormatInt(encSize, 10))
+	w.Header().Set("X-IncusCenter-Plain-SHA256", plainSHA)
+	w.Header().Set("X-IncusCenter-SHA256", encSHA)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(encrypted)
+	_, _ = io.Copy(w, outFile)
 }
 
-const encBackupMagic = "ICENC1"
+const (
+	encBackupMagic   = "ICENC1"
+	encBackupMagicV2 = "ICENC2"
+	encChunkSize     = 1 << 20 // 1 MiB per authenticated AES-256-GCM chunk
+)
 
-// EncryptBackupBytes encrypts a backup payload using AES-256-GCM with a key derived from passphrase + random salt.
+// EncryptBackupStream encrypts an arbitrary-size stream using chunked AES-256-GCM (ICENC2)
+// in constant memory (~2 MiB), returning hex SHA-256 of plaintext, hex SHA-256 of ciphertext, and encrypted byte length.
+func EncryptBackupStream(src io.Reader, dst io.Writer, passphrase string) (plainSHAHex, encSHAHex string, encBytes int64, err error) {
+	salt := make([]byte, 16)
+	if _, err = rand.Read(salt); err != nil {
+		return "", "", 0, err
+	}
+	baseNonce := make([]byte, 12)
+	if _, err = rand.Read(baseNonce); err != nil {
+		return "", "", 0, err
+	}
+	key := deriveBackupKey(passphrase, salt)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", "", 0, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", "", 0, err
+	}
+
+	plainHash := sha256.New()
+	encHash := sha256.New()
+	mw := io.MultiWriter(dst, encHash)
+	writeOut := func(b []byte) error {
+		n, wErr := mw.Write(b)
+		encBytes += int64(n)
+		return wErr
+	}
+
+	// Header: magic (6) + salt (16) + baseNonce (12) + chunkSize uint32 (4)
+	var hdr [6 + 16 + 12 + 4]byte
+	copy(hdr[0:6], encBackupMagicV2)
+	copy(hdr[6:22], salt)
+	copy(hdr[22:34], baseNonce)
+	binary.BigEndian.PutUint32(hdr[34:38], encChunkSize)
+	if err = writeOut(hdr[:]); err != nil {
+		return "", "", encBytes, err
+	}
+
+	buf := make([]byte, encChunkSize)
+	var lenBuf [4]byte
+	var chunkIdx uint64
+	teeSrc := io.TeeReader(src, plainHash)
+
+	for {
+		n, rErr := io.ReadFull(teeSrc, buf)
+		isFinal := rErr == io.EOF || rErr == io.ErrUnexpectedEOF
+		if rErr != nil && !isFinal {
+			return "", "", encBytes, rErr
+		}
+		// Write final chunk (even if n==0 on empty stream) with isFinal=1 bound in AAD to prevent truncation.
+		nonce := deriveChunkNonce(baseNonce, chunkIdx)
+		aad := buildChunkAAD(chunkIdx, isFinal)
+		ct := gcm.Seal(nil, nonce, buf[:n], aad)
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ct)))
+		if err = writeOut(lenBuf[:]); err != nil {
+			return "", "", encBytes, err
+		}
+		if err = writeOut(ct); err != nil {
+			return "", "", encBytes, err
+		}
+		chunkIdx++
+		if isFinal {
+			break
+		}
+	}
+	return hex.EncodeToString(plainHash.Sum(nil)), hex.EncodeToString(encHash.Sum(nil)), encBytes, nil
+}
+
+// DecryptBackupStream decrypts a chunked ICENC2 stream in constant memory, verifying every chunk and final EOF marker.
+func DecryptBackupStream(src io.Reader, dst io.Writer, passphrase string) error {
+	var hdr [38]byte
+	if _, err := io.ReadFull(src, hdr[:]); err != nil {
+		return fmt.Errorf("read encrypted header: %w", err)
+	}
+	if string(hdr[0:6]) != encBackupMagicV2 {
+		return fmt.Errorf("invalid ICENC2 header")
+	}
+	salt := hdr[6:22]
+	baseNonce := hdr[22:34]
+	chunkSz := binary.BigEndian.Uint32(hdr[34:38])
+	if chunkSz == 0 || chunkSz > 64<<20 {
+		return fmt.Errorf("invalid ICENC2 chunk size %d", chunkSz)
+	}
+
+	key := deriveBackupKey(passphrase, salt)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+
+	var lenBuf [4]byte
+	var chunkIdx uint64
+	for {
+		_, err := io.ReadFull(src, lenBuf[:])
+		if err != nil {
+			return fmt.Errorf("truncated ICENC2 stream at chunk %d: %w", chunkIdx, err)
+		}
+		ctLen := binary.BigEndian.Uint32(lenBuf[:])
+		if ctLen > chunkSz+uint32(gcm.Overhead())+64 {
+			return fmt.Errorf("oversized ICENC2 chunk %d (%d bytes)", chunkIdx, ctLen)
+		}
+		ct := make([]byte, ctLen)
+		if _, err := io.ReadFull(src, ct); err != nil {
+			return fmt.Errorf("truncated ICENC2 chunk %d body: %w", chunkIdx, err)
+		}
+		nonce := deriveChunkNonce(baseNonce, chunkIdx)
+		// Try non-final AAD first; if that fails, try final AAD.
+		plain, err := gcm.Open(nil, nonce, ct, buildChunkAAD(chunkIdx, false))
+		isFinal := false
+		if err != nil {
+			plain, err = gcm.Open(nil, nonce, ct, buildChunkAAD(chunkIdx, true))
+			if err != nil {
+				return fmt.Errorf("decryption failed at chunk %d (wrong passphrase or corrupted backup): %w", chunkIdx, err)
+			}
+			isFinal = true
+		}
+		if len(plain) > 0 {
+			if _, wErr := dst.Write(plain); wErr != nil {
+				return wErr
+			}
+		}
+		chunkIdx++
+		if isFinal {
+			// Ensure no trailing garbage after final chunk.
+			var extra [1]byte
+			if n, _ := src.Read(extra[:]); n > 0 {
+				return fmt.Errorf("unexpected trailing data after final ICENC2 chunk")
+			}
+			return nil
+		}
+	}
+}
+
+func deriveChunkNonce(base []byte, idx uint64) []byte {
+	nonce := make([]byte, 12)
+	copy(nonce, base)
+	var idxBytes [8]byte
+	binary.BigEndian.PutUint64(idxBytes[:], idx)
+	for i := 0; i < 8; i++ {
+		nonce[4+i] ^= idxBytes[i]
+	}
+	return nonce
+}
+
+func buildChunkAAD(idx uint64, isFinal bool) []byte {
+	var aad [6 + 8 + 1]byte
+	copy(aad[0:6], encBackupMagicV2)
+	binary.BigEndian.PutUint64(aad[6:14], idx)
+	if isFinal {
+		aad[14] = 1
+	}
+	return aad[:]
+}
+
+// EncryptBackupBytes encrypts a backup payload using AES-256-GCM (ICENC1).
 func EncryptBackupBytes(plain []byte, passphrase string) ([]byte, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
@@ -510,11 +690,18 @@ func EncryptBackupBytes(plain []byte, passphrase string) ([]byte, error) {
 	return out, nil
 }
 
-// DecryptBackupBytes decrypts an ICENC1 backup blob and verifies GCM authenticity.
+// DecryptBackupBytes decrypts either a legacy ICENC1 blob or a streaming chunked ICENC2 blob and verifies authenticity.
 func DecryptBackupBytes(blob []byte, passphrase string) ([]byte, error) {
+	if len(blob) >= 6 && string(blob[:6]) == encBackupMagicV2 {
+		var out bytes.Buffer
+		if err := DecryptBackupStream(bytes.NewReader(blob), &out, passphrase); err != nil {
+			return nil, err
+		}
+		return out.Bytes(), nil
+	}
 	headerLen := len(encBackupMagic) + 16 + 12
 	if len(blob) < headerLen || string(blob[:len(encBackupMagic)]) != encBackupMagic {
-		return nil, fmt.Errorf("invalid encrypted backup header (expected %s)", encBackupMagic)
+		return nil, fmt.Errorf("invalid encrypted backup header (expected %s or %s)", encBackupMagic, encBackupMagicV2)
 	}
 	salt := blob[len(encBackupMagic) : len(encBackupMagic)+16]
 	nonce := blob[len(encBackupMagic)+16 : headerLen]
