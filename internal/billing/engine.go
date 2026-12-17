@@ -435,13 +435,10 @@ func (e *Engine) GenerateInvoice(ctx context.Context, tenantID int64, periodStar
 	}
 	for i := range lines {
 		lines[i].InvoiceID = invID
-		res, err := e.db.ExecContext(ctx, `
+		_ = e.db.QueryRowContext(ctx, `
 			INSERT INTO invoice_lines (invoice_id, description, resource_type, quantity, unit, unit_price_cents, total_cents)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-		`, invID, lines[i].Description, lines[i].ResourceType, lines[i].Quantity, lines[i].Unit, lines[i].UnitPriceCents, lines[i].TotalCents)
-		if err == nil {
-			lines[i].ID, _ = res.LastInsertId()
-		}
+			VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
+		`, invID, lines[i].Description, lines[i].ResourceType, lines[i].Quantity, lines[i].Unit, lines[i].UnitPriceCents, lines[i].TotalCents).Scan(&lines[i].ID)
 	}
 
 	return &Invoice{

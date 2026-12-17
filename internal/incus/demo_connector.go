@@ -398,7 +398,7 @@ func (d *DemoConnector) GetServerInfo(_ context.Context) (*ServerInfo, error) {
 	default:
 		info.Environment.KernelVersion = "6.14.0-22-generic"
 		info.Environment.OSName = "Ubuntu"
-		info.Environment.OSVersion = "24.04.2 LTS"
+		info.Environment.OSVersion = "26.04.1 LTS"
 	}
 	info.Environment.ServerName = d.hostName
 	info.Environment.ServerVersion = "7.0.2"

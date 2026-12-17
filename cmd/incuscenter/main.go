@@ -27,6 +27,8 @@ import (
 func main() {
 	listenFlag := flag.String("listen", "", "HTTP listen address (overrides INCUSCENTER_LISTEN, default 127.0.0.1:8080)")
 	dataDirFlag := flag.String("data-dir", "", "Directory for SQLite database and master key (overrides INCUSCENTER_DATA_DIR, default ./data)")
+	dbDriverFlag := flag.String("db-driver", "", "Database backend: sqlite (default) or postgres (overrides INCUSCENTER_DB_DRIVER)")
+	dbDSNFlag := flag.String("db-dsn", "", "PostgreSQL connection URI when --db-driver=postgres (overrides INCUSCENTER_DB_DSN)")
 	demoFlag := flag.Bool("demo", true, "Seed simulated demo hosts on startup (overrides INCUSCENTER_DEMO, default true)")
 	demoOSFlag := flag.String("demo-os", "", "Simulated OS for demo hosts: ubuntu, debian, or incusos (overrides INCUSCENTER_DEMO_OS)")
 	flag.Parse()
@@ -46,6 +48,12 @@ func main() {
 	if visited["listen"] && *listenFlag != "" {
 		cfg.ListenAddr = *listenFlag
 	}
+	if visited["db-driver"] && *dbDriverFlag != "" {
+		cfg.DBDriver = *dbDriverFlag
+	}
+	if visited["db-dsn"] && *dbDSNFlag != "" {
+		cfg.DBDSN = *dbDSNFlag
+	}
 	if visited["demo"] {
 		cfg.EnableDemoSeed = *demoFlag
 	}
@@ -53,7 +61,7 @@ func main() {
 		cfg.DemoOS = *demoOSFlag
 	}
 
-	sqlDB, err := db.Open(cfg.DBPath)
+	sqlDB, err := db.OpenWithDriver(cfg.DBDriver, cfg.DBPath, cfg.DBDSN)
 	if err != nil {
 		log.Fatalf("open database: %v", err)
 	}
@@ -149,7 +157,11 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("IncusCenter listening on http://%s (db=%s, demo_seed=%t)", cfg.ListenAddr, cfg.DBPath, cfg.EnableDemoSeed)
+		dbLabel := cfg.DBPath
+		if cfg.DBDriver == "postgres" || cfg.DBDriver == "postgresql" || cfg.DBDriver == "pg" || cfg.DBDriver == "pgx" {
+			dbLabel = "postgres:" + db.MaskDSN(cfg.DBDSN)
+		}
+		log.Printf("IncusCenter listening on http://%s (db=%s, demo_seed=%t, demo_os=%s)", cfg.ListenAddr, dbLabel, cfg.EnableDemoSeed, cfg.DemoOS)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}

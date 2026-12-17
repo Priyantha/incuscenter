@@ -16,7 +16,9 @@ import (
 type Config struct {
 	ListenAddr       string
 	DataDir          string
+	DBDriver         string
 	DBPath           string
+	DBDSN            string
 	MasterKey        []byte
 	SessionTTL       time.Duration
 	CookieSecure     bool
@@ -48,7 +50,9 @@ func Load() (*Config, error) {
 	return &Config{
 		ListenAddr:      getEnv("INCUSCENTER_LISTEN", "127.0.0.1:8080"),
 		DataDir:         dataDir,
+		DBDriver:        strings.ToLower(strings.TrimSpace(getEnv("INCUSCENTER_DB_DRIVER", "sqlite"))),
 		DBPath:          getEnv("INCUSCENTER_DB_PATH", filepath.Join(dataDir, "incuscenter.db")),
+		DBDSN:           strings.TrimSpace(getEnv("INCUSCENTER_DB_DSN", "")),
 		MasterKey:       masterKey,
 		SessionTTL:      time.Duration(sessionHours) * time.Hour,
 		CookieSecure:    getEnvBool("INCUSCENTER_COOKIE_SECURE", false),

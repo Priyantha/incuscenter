@@ -137,14 +137,14 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, passwor
 		return nil, err
 	}
 
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO users (username, display_name, password_hash, role, is_active) VALUES (?, ?, ?, ?, 1)`,
+	var id int64
+	err = s.db.QueryRowContext(ctx,
+		`INSERT INTO users (username, display_name, password_hash, role, is_active) VALUES (?, ?, ?, ?, 1) RETURNING id`,
 		username, displayName, hash, string(role),
-	)
+	).Scan(&id)
 	if err != nil {
 		return nil, fmt.Errorf("create user: %w", err)
 	}
-	id, _ := res.LastInsertId()
 	return s.GetUser(ctx, id)
 }
 
@@ -169,14 +169,14 @@ func (s *Service) CreateTenantUser(ctx context.Context, username, displayName, e
 	if err != nil {
 		return nil, err
 	}
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO users (username, display_name, email, password_hash, role, tenant_id, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)`,
+	var id int64
+	err = s.db.QueryRowContext(ctx,
+		`INSERT INTO users (username, display_name, email, password_hash, role, tenant_id, is_active) VALUES (?, ?, ?, ?, ?, ?, 1) RETURNING id`,
 		username, displayName, email, hash, string(role), tenantID,
-	)
+	).Scan(&id)
 	if err != nil {
 		return nil, fmt.Errorf("create tenant user: %w", err)
 	}
-	id, _ := res.LastInsertId()
 	return s.GetUser(ctx, id)
 }
 

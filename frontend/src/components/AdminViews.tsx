@@ -420,7 +420,7 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                     }}
                     className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
                   >
-                    <option value="ubuntu">Ubuntu 24.04 LTS (Demo)</option>
+                    <option value="ubuntu">Ubuntu 26.04 LTS (Demo)</option>
                     <option value="debian">Debian 13 trixie (Demo)</option>
                     <option value="incusos">IncusOS Immutable Appliance (Demo /os/1.0)</option>
                   </select>

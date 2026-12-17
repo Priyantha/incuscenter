@@ -1,0 +1,338 @@
+// Package db provides optional PostgreSQL 17 support via pure-Go pgx/v5 while keeping SQLite as the zero-dependency default.
+package db
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+const pgWrapperDriverName = "incuscenter-pg"
+
+var registerPGOnce sync.Once
+
+func ensurePGDriverRegistered() {
+	registerPGOnce.Do(func() {
+		sql.Register(pgWrapperDriverName, &pgCompatDriver{base: stdlib.GetDefaultDriver()})
+	})
+}
+
+// OpenWithDriver opens either the default SQLite WAL database or an external PostgreSQL database.
+func OpenWithDriver(driverName, sqlitePath, postgresDSN string) (*sql.DB, error) {
+	switch strings.ToLower(strings.TrimSpace(driverName)) {
+	case "", "sqlite", "sqlite3":
+		return Open(sqlitePath)
+	case "postgres", "postgresql", "pg", "pgx":
+		if strings.TrimSpace(postgresDSN) == "" {
+			return nil, fmt.Errorf("postgres driver selected but no DSN provided (set --db-dsn or INCUSCENTER_DB_DSN)")
+		}
+		return OpenPostgres(postgresDSN)
+	default:
+		return nil, fmt.Errorf("unsupported database driver %q (supported: sqlite, postgres)", driverName)
+	}
+}
+
+// OpenPostgres initializes a PostgreSQL connection pool using pure-Go pgx/v5 and runs idempotent schema migrations.
+func OpenPostgres(dsn string) (*sql.DB, error) {
+	ensurePGDriverRegistered()
+	conn, err := sql.Open(pgWrapperDriverName, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open postgres: %w", err)
+	}
+	conn.SetMaxOpenConns(25)
+	conn.SetMaxIdleConns(10)
+	conn.SetConnMaxLifetime(30 * time.Minute)
+	conn.SetConnMaxIdleTime(5 * time.Minute)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := conn.PingContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+
+	if err := migratePostgres(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("migrate postgres: %w", err)
+	}
+	return conn, nil
+}
+
+// MaskDSN redacts any password in a PostgreSQL connection URI for safe logging.
+func MaskDSN(dsn string) string {
+	u, err := url.Parse(strings.TrimSpace(dsn))
+	if err != nil || u.Scheme == "" {
+		return "postgres://***"
+	}
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			u.User = url.UserPassword(u.User.Username(), "***")
+		}
+	}
+	return u.String()
+}
+
+var (
+	reAutoInc  = regexp.MustCompile(`(?i)\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b`)
+	reInteger  = regexp.MustCompile(`(?i)\bINTEGER\b`)
+	reDatetime = regexp.MustCompile(`(?i)\bDATETIME\b`)
+	reReal     = regexp.MustCompile(`(?i)\bREAL\b`)
+	reBlob     = regexp.MustCompile(`(?i)\bBLOB\b`)
+)
+
+// TranslateSchemaToPostgres converts the embedded SQLite DDL schema into PostgreSQL 17-compatible DDL.
+// Note that SQLite INTEGER is 64-bit signed, so mapping INTEGER -> BIGINT preserves 64-bit byte counts and timestamps.
+func TranslateSchemaToPostgres(sqliteDDL string) string {
+	out := reAutoInc.ReplaceAllString(sqliteDDL, "BIGSERIAL PRIMARY KEY")
+	out = reInteger.ReplaceAllString(out, "BIGINT")
+	out = reDatetime.ReplaceAllString(out, "TIMESTAMPTZ")
+	out = reReal.ReplaceAllString(out, "DOUBLE PRECISION")
+	out = reBlob.ReplaceAllString(out, "BYTEA")
+	return out
+}
+
+func migratePostgres(conn *sql.DB) error {
+	pgDDL := TranslateSchemaToPostgres(schemaSQL)
+	for _, stmt := range splitSQLStatements(pgDDL) {
+		if _, err := conn.Exec(stmt); err != nil {
+			preview := stmt
+			if len(preview) > 120 {
+				preview = preview[:120] + "..."
+			}
+			return fmt.Errorf("exec postgres DDL (%s): %w", preview, err)
+		}
+	}
+	// Idempotent column additions for existing PostgreSQL deployments.
+	alterStmts := []string{
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret_enc TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enrolled_at TIMESTAMPTZ`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id BIGINT`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT ''`,
+	}
+	for _, stmt := range alterStmts {
+		if _, err := conn.Exec(stmt); err != nil {
+			return fmt.Errorf("alter postgres table: %w", err)
+		}
+	}
+	return nil
+}
+
+func splitSQLStatements(sqlText string) []string {
+	var stmts []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(sqlText); i++ {
+		ch := sqlText[i]
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if ch == '"' && !inSingle {
+			inDouble = !inDouble
+		}
+		if ch == ';' && !inSingle && !inDouble {
+			s := strings.TrimSpace(cur.String())
+			if s != "" {
+				stmts = append(stmts, s)
+			}
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		stmts = append(stmts, s)
+	}
+	return stmts
+}
+
+var reInsertOrIgnore = regexp.MustCompile(`(?i)\bINSERT\s+OR\s+IGNORE\s+INTO\b`)
+
+// RewriteSQLForPostgres transparently adapts SQLite-style queries (`?` placeholders, `INSERT OR IGNORE`,
+// and diagnostic `PRAGMA` calls) to PostgreSQL syntax.
+func RewriteSQLForPostgres(query string) string {
+	trimmed := strings.TrimSpace(query)
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "pragma journal_mode", "pragma journal_mode;":
+		return "SELECT 'postgresql'"
+	case "pragma page_count", "pragma page_count;":
+		return "SELECT COALESCE(pg_database_size(current_database()) / 8192, 0)"
+	case "pragma page_size", "pragma page_size;":
+		return "SELECT 8192"
+	}
+
+	out := query
+	if reInsertOrIgnore.MatchString(out) {
+		out = reInsertOrIgnore.ReplaceAllString(out, "INSERT INTO")
+		// Append ON CONFLICT DO NOTHING if not already present.
+		if !strings.Contains(strings.ToLower(out), "on conflict") {
+			hasSemi := strings.HasSuffix(strings.TrimSpace(out), ";")
+			clean := strings.TrimRight(strings.TrimSpace(out), ";")
+			out = clean + " ON CONFLICT DO NOTHING"
+			if hasSemi {
+				out += ";"
+			}
+		}
+	}
+
+	return replaceQuestionMarks(out)
+}
+
+func replaceQuestionMarks(q string) string {
+	if !strings.Contains(q, "?") {
+		return q
+	}
+	var b strings.Builder
+	b.Grow(len(q) + 16)
+	inSingle := false
+	inDouble := false
+	inLineComment := false
+	paramIdx := 1
+
+	for i := 0; i < len(q); i++ {
+		ch := q[i]
+		if inLineComment {
+			b.WriteByte(ch)
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if !inSingle && !inDouble && ch == '-' && i+1 < len(q) && q[i+1] == '-' {
+			inLineComment = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			b.WriteByte(ch)
+			if inSingle && i+1 < len(q) && q[i+1] == '\'' {
+				// Escaped single quote inside literal.
+				b.WriteByte(q[i+1])
+				i++
+				continue
+			}
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '?' && !inSingle && !inDouble {
+			fmt.Fprintf(&b, "$%d", paramIdx)
+			paramIdx++
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+// --- Transparent database/sql/driver wrapper for pgx/v5 ---
+
+type pgCompatDriver struct {
+	base driver.Driver
+}
+
+func (d *pgCompatDriver) Open(name string) (driver.Conn, error) {
+	c, err := d.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &pgCompatConn{Conn: c}, nil
+}
+
+func (d *pgCompatDriver) OpenConnector(name string) (driver.Connector, error) {
+	if dc, ok := d.base.(driver.DriverContext); ok {
+		baseConn, err := dc.OpenConnector(name)
+		if err != nil {
+			return nil, err
+		}
+		return &pgCompatConnector{base: baseConn, drv: d}, nil
+	}
+	return nil, driver.ErrSkip
+}
+
+type pgCompatConnector struct {
+	base driver.Connector
+	drv  *pgCompatDriver
+}
+
+func (c *pgCompatConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.base.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgCompatConn{Conn: conn}, nil
+}
+
+func (c *pgCompatConnector) Driver() driver.Driver {
+	return c.drv
+}
+
+type pgCompatConn struct {
+	driver.Conn
+}
+
+func (c *pgCompatConn) Prepare(query string) (driver.Stmt, error) {
+	return c.Conn.Prepare(RewriteSQLForPostgres(query))
+}
+
+func (c *pgCompatConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
+		return pc.PrepareContext(ctx, RewriteSQLForPostgres(query))
+	}
+	return c.Conn.Prepare(RewriteSQLForPostgres(query))
+}
+
+func (c *pgCompatConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if ec, ok := c.Conn.(driver.ExecerContext); ok {
+		return ec.ExecContext(ctx, RewriteSQLForPostgres(query), args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c *pgCompatConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if qc, ok := c.Conn.(driver.QueryerContext); ok {
+		return qc.QueryContext(ctx, RewriteSQLForPostgres(query), args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c *pgCompatConn) Ping(ctx context.Context) error {
+	if p, ok := c.Conn.(driver.Pinger); ok {
+		return p.Ping(ctx)
+	}
+	return nil
+}
+
+func (c *pgCompatConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if b, ok := c.Conn.(driver.ConnBeginTx); ok {
+		return b.BeginTx(ctx, opts)
+	}
+	return c.Conn.Begin()
+}
+
+func (c *pgCompatConn) ResetSession(ctx context.Context) error {
+	if r, ok := c.Conn.(driver.SessionResetter); ok {
+		return r.ResetSession(ctx)
+	}
+	return nil
+}
+
+func (c *pgCompatConn) IsValid() bool {
+	if v, ok := c.Conn.(driver.Validator); ok {
+		return v.IsValid()
+	}
+	return true
+}

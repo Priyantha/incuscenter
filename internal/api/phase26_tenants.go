@@ -435,15 +435,15 @@ func (s *Server) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 	if req.Name == "" {
 		req.Name = req.Slug
 	}
-	res, err := s.db.ExecContext(r.Context(),
-		`INSERT INTO tenants (slug, name, contact_email, notes) VALUES (?, ?, ?, ?)`,
+	var id int64
+	err := s.db.QueryRowContext(r.Context(),
+		`INSERT INTO tenants (slug, name, contact_email, notes) VALUES (?, ?, ?, ?) RETURNING id`,
 		req.Slug, req.Name, strings.TrimSpace(req.ContactEmail), strings.TrimSpace(req.Notes),
-	)
+	).Scan(&id)
 	if err != nil {
 		writeError(w, http.StatusConflict, fmt.Sprintf("create tenant failed: %v", err))
 		return
 	}
-	id, _ := res.LastInsertId()
 	_, _ = s.db.ExecContext(r.Context(), `INSERT OR IGNORE INTO tenant_quotas (tenant_id) VALUES (?)`, id)
 	s.authSvc.RecordAudit(r.Context(), actor, "tenant.create", "tenant", req.Slug, "success", map[string]any{"id": id})
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "slug": req.Slug, "name": req.Name})
@@ -790,9 +790,9 @@ func (s *Server) seedDefaultCatalogIfEmpty(ctx context.Context) {
 		return
 	}
 	defaults := []ServiceCatalogItem{
-		{ID: "cat-vps-s", Name: "VPS Small (Ubuntu 24.04 VM)", Category: "vps", Description: "2 vCPU · 4 GiB RAM · 40 GiB NVMe KVM Virtual Machine", WorkloadType: "vm", ImageSource: "images:ubuntu/24.04", VCPU: 2, MemoryMB: 4096, DiskGB: 40, MonthlyPriceCents: 1200, HourlyPriceCents: 2, Enabled: true},
+		{ID: "cat-vps-s", Name: "VPS Small (Ubuntu 26.04 VM)", Category: "vps", Description: "2 vCPU · 4 GiB RAM · 40 GiB NVMe KVM Virtual Machine", WorkloadType: "vm", ImageSource: "images:ubuntu/26.04", VCPU: 2, MemoryMB: 4096, DiskGB: 40, MonthlyPriceCents: 1200, HourlyPriceCents: 2, Enabled: true},
 		{ID: "cat-vps-m", Name: "VPS Medium (Debian 13 VM)", Category: "iaas", Description: "4 vCPU · 8 GiB RAM · 80 GiB NVMe KVM Virtual Machine", WorkloadType: "vm", ImageSource: "images:debian/13", VCPU: 4, MemoryMB: 8192, DiskGB: 80, MonthlyPriceCents: 2400, HourlyPriceCents: 4, Enabled: true},
-		{ID: "cat-ct-dev", Name: "Linux Container (Ubuntu 24.04)", Category: "caas", Description: "2 vCPU · 2 GiB RAM · 20 GiB System Container", WorkloadType: "container", ImageSource: "images:ubuntu/24.04", VCPU: 2, MemoryMB: 2048, DiskGB: 20, MonthlyPriceCents: 600, HourlyPriceCents: 1, Enabled: true},
+		{ID: "cat-ct-dev", Name: "Linux Container (Ubuntu 26.04)", Category: "caas", Description: "2 vCPU · 2 GiB RAM · 20 GiB System Container", WorkloadType: "container", ImageSource: "images:ubuntu/26.04", VCPU: 2, MemoryMB: 2048, DiskGB: 20, MonthlyPriceCents: 600, HourlyPriceCents: 1, Enabled: true},
 		{ID: "cat-paas-nginx", Name: "NGINX Web App (OCI)", Category: "paas", Description: "1 vCPU · 1 GiB RAM · 10 GiB Managed OCI Container", WorkloadType: "oci", ImageSource: "docker.io/library/nginx:alpine", VCPU: 1, MemoryMB: 1024, DiskGB: 10, MonthlyPriceCents: 400, HourlyPriceCents: 1, Enabled: true},
 	}
 	for _, d := range defaults {

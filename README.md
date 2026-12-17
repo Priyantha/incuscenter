@@ -115,12 +115,17 @@ IncusCenter is 100% pure Go (`CGO_ENABLED=0`) with the web UI and SQLite embedde
 .\incuscenter-windows-amd64.exe
 
 # Optional CLI flags (override INCUSCENTER_* environment variables)
-.\incuscenter-windows-amd64.exe --listen 0.0.0.0:8080 --data-dir .\data --demo
+.\incuscenter-windows-amd64.exe --listen 0.0.0.0:8080 --data-dir .\data --demo --demo-os=incusos
 ```
 
-You can also connect real remote Incus 7.x / LXD hosts over SSH directly from the Windows/macOS executable.
+Supported `--demo-os` presets: `ubuntu` (Ubuntu 26.04 LTS, default), `debian` (Debian 13 trixie), and `incusos` (full IncusOS `/os/1.0` immutable appliance simulation).
+
+You can also connect real remote Incus 7.x, **IncusOS**, and LXD hosts over SSH or mTLS directly from the Windows/macOS executable.
 
 > **Interactive 2-Node Demo Lab:** Want to evaluate Multi-Tenancy, Quotas, Customer Self-Service, Hourly Billing/PDF Invoices, and Hub ↔ Provider Federation locally without needing real Incus clusters? Follow the step-by-step **[2-Node Demo Lab Walkthrough](docs/demo-walkthrough.md)**.
+
+### Optional PostgreSQL 17 Backend
+SQLite (WAL mode) remains the zero-dependency default, keeping IncusCenter a single self-contained binary. For large multi-tenant CSP deployments or external HA databases, you can opt in to **PostgreSQL 17** via `--db-driver=postgres --db-dsn=...` (pure-Go `pgx/v5`, `CGO_ENABLED=0`). See **[docs/database-postgresql.md](docs/database-postgresql.md)** and [deploy/docker-compose.postgres.yml](deploy/docker-compose.postgres.yml) for a ready-to-run demo setup.
 
 ### Production Deployment
 See [deploy/DEPLOY.md](deploy/DEPLOY.md) for deploying IncusCenter as a single static Linux binary inside an Incus container or directly on a Linux host with `systemd`.
