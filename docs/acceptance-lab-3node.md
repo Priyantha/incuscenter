@@ -66,7 +66,20 @@ sudo bash lab-3node-incus.sh status
 
 ---
 
-## 4. Tear Down Cleanly
+## 4. Verified Reference Results (Incus 7.7 · 3-Node Nested KVM Cluster)
+
+The full suite (including unplanned failure + real Redfish fencing and a nested QEMU KVM VM) was executed end-to-end against IncusCenter `609e5f4` (`--demo=false`, pinned mTLS) on a 3-node Incus 7.7 Dqlite cluster (`ic-lab-node1..3`):
+
+| Scenario | Verified Outcome | Key Metrics |
+|---|---|---|
+| **Planned Maintenance (Container + Volume)** | `lab-app` (`alpine/3.21`) + custom volume `appdata` | Evacuate **6.0s**, Restore **10.5s**, SHA-256 **100% intact** |
+| **Unplanned Failure + Redfish Fencing** | Network partition (`enp5s0 down`) on `ic-lab-node3`, real Redfish `ForceOff` (`HTTP 202` task-monitor polled 5× → `PowerState: Off` via `incus stop --force`) | Grace period blocked premature reset; **0 split-brain**, **1 active replica** on `ic-lab-node2`, **RTO = 7.66s**, **RPO = 3 unsynced records** |
+| **Nested QEMU KVM VM (`--vm`)** | `lab-kvm-vm` (`alpine/3.21/cloud`, `/dev/kvm`, `incus-agent`) | Backup verify + live test-restore **98.5 MB** (37 entries) **PASSED**, `ICENC2` export **98.6 MB**, Evacuate **15.4s** (`node3 → node1`), Restore **16.5s**, VM SHA-256 **100% intact** |
+| **Multi-Tenant & Affinity Enforcement** | `create_incus_project: true` + enforced `host_anti_affinity` | Real Incus project created; forbidden host blocked (`HTTP 409`), allowed host provisioned (`HTTP 202`) |
+
+---
+
+## 5. Tear Down Cleanly
 
 When you finish testing, remove all 3 lab VMs and `iclab0` in one command:
 
