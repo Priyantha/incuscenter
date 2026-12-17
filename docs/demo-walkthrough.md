@@ -134,6 +134,16 @@ Federation lets independent IncusCenter installations register with a central **
 
 ---
 
+## Scaling Beyond 2 Nodes (Multi-Region Labs & Real Clusters)
+
+You are not limited to 2 nodes — each IncusCenter instance uses only ~30–50 MB of RAM:
+
+- **Multi-Region Federation Labs (1 Hub + N Providers):** Start as many additional provider instances as you need on separate ports (`8082`, `8083`, `8084`, ...) with separate `--data-dir` folders (e.g. `./demo-provider-fra`, `./demo-provider-nyc`) and register all of them against the same Hub (`:8080`) using the Hub's registration token.
+- **Simulating Larger Fleets (e.g. 12 Hosts Across 3 Datacenters):** Each `--demo` instance seeds 2 simulated hosts by default, and you can register unlimited additional simulated hosts via **Hosts & Connectors → Add Host** (select **Demo** transport) with custom **Location / Datacenter** tags (e.g. `DC-AMS`, `DC-FRA`, `DC-NYC`) to test large inventories, multi-tenant project placement, billing, and topology views.
+- **Testing Real Multi-Node Incus Clusters:** Note that `--demo` simulates the Incus API in memory and does not run real Linux kernel Dqlite quorum or live VM/container migrations. To test genuine multi-node clusters (for example, 3 clusters of 4 Incus nodes each) without physical servers, run nested Incus nodes inside VMs/containers and connect them to IncusCenter via SSH Unix-socket or mTLS.
+
+---
+
 ## Cleanup
 
 Stop both terminals with `Ctrl+C` and remove the temporary demo data folders:
