@@ -13,18 +13,23 @@ import (
 // DemoConnector simulates realistic OVH Incus 7.0.2 LTS hosts (incus01 production-standby & incus02 dev)
 // so IncusCenter can be explored and verified locally without touching production servers.
 type DemoConnector struct {
-	mu         sync.RWMutex
-	hostName   string
-	isProd     bool
-	subnetBase string
-	startTime  time.Time
-	instances  map[string]*Instance
-	volumes    []StorageVolume
-	networks   []Network
-	profiles   []Profile
-	counters   map[string]*demoCounterState
-	operations map[string]*Operation
-	snapshots  map[string][]Snapshot
+	mu             sync.RWMutex
+	hostName       string
+	isProd         bool
+	demoOS         string // ubuntu, debian, incusos
+	subnetBase     string
+	startTime      time.Time
+	instances      map[string]*Instance
+	volumes        []StorageVolume
+	networks       []Network
+	profiles       []Profile
+	counters       map[string]*demoCounterState
+	operations     map[string]*Operation
+	snapshots      map[string][]Snapshot
+	incusOSUpdate  map[string]any
+	incusOSLogging map[string]any
+	incusOSNetwork map[string]any
+	incusOSApps    []IncusOSApplication
 }
 
 type demoCounterState struct {
@@ -38,8 +43,19 @@ type demoCounterState struct {
 	baseLoad   float64
 }
 
-// NewDemoConnector builds a simulated Incus 7.0.2 LTS host modeled after incus01 or incus02.
+// NewDemoConnector builds a simulated Incus 7.0.2 LTS host (defaults to Ubuntu).
 func NewDemoConnector(hostName string, isProd bool) *DemoConnector {
+	return NewDemoConnectorWithOS(hostName, isProd, "ubuntu")
+}
+
+// NewDemoConnectorWithOS builds a simulated Incus 7.0.2 LTS host running ubuntu, debian, or incusos.
+func NewDemoConnectorWithOS(hostName string, isProd bool, demoOS string) *DemoConnector {
+	demoOS = strings.ToLower(strings.TrimSpace(demoOS))
+	switch demoOS {
+	case "debian", "incusos":
+	default:
+		demoOS = "ubuntu"
+	}
 	subnetBase := "10.20.2"
 	if isProd {
 		subnetBase = "10.20.1"
@@ -48,6 +64,7 @@ func NewDemoConnector(hostName string, isProd bool) *DemoConnector {
 	d := &DemoConnector{
 		hostName:   hostName,
 		isProd:     isProd,
+		demoOS:     demoOS,
 		subnetBase: subnetBase,
 		startTime:  time.Now().Add(-72 * time.Hour),
 		instances:  make(map[string]*Instance),
@@ -56,6 +73,9 @@ func NewDemoConnector(hostName string, isProd bool) *DemoConnector {
 		snapshots:  make(map[string][]Snapshot),
 	}
 	d.seed()
+	if demoOS == "incusos" {
+		d.initIncusOSDemoState()
+	}
 	return d
 }
 
@@ -366,9 +386,20 @@ func (d *DemoConnector) GetServerInfo(_ context.Context) (*ServerInfo, error) {
 	info.Environment.Driver = "lxc | qemu"
 	info.Environment.DriverVersion = "6.0.4 | 9.2.1"
 	info.Environment.Kernel = "Linux"
-	info.Environment.KernelVersion = "6.14.0-22-generic"
-	info.Environment.OSName = "Ubuntu"
-	info.Environment.OSVersion = "26.04.1 LTS"
+	switch d.demoOS {
+	case "incusos":
+		info.Environment.KernelVersion = "6.12.18-incusos"
+		info.Environment.OSName = "IncusOS"
+		info.Environment.OSVersion = "20260415.1"
+	case "debian":
+		info.Environment.KernelVersion = "6.12.12-amd64"
+		info.Environment.OSName = "Debian GNU/Linux"
+		info.Environment.OSVersion = "13 (trixie)"
+	default:
+		info.Environment.KernelVersion = "6.14.0-22-generic"
+		info.Environment.OSName = "Ubuntu"
+		info.Environment.OSVersion = "24.04.2 LTS"
+	}
 	info.Environment.ServerName = d.hostName
 	info.Environment.ServerVersion = "7.0.2"
 	info.Environment.Storage = "zfs"

@@ -221,6 +221,8 @@ export interface HostSnapshot {
   profiles: Profile[];
   collected_at?: string;
   error?: string;
+  is_incus_os?: boolean;
+  incus_os_version?: string;
 }
 
 export interface MetricPoint {

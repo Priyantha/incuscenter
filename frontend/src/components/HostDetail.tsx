@@ -25,6 +25,7 @@ import { StorageBucketsPanel } from './StorageBucketsPanel';
 import { OVNAdvancedPanel } from './OVNAdvancedPanel';
 import { HostTrafficAndLACPPanel } from './HostTrafficAndLACPPanel';
 import { HostOSPanel } from './HostOSPanel';
+import { IncusOSPanel } from './IncusOSPanel';
 import { HardwareProfilesPanel } from './HardwareProfilesPanel';
 
 interface HostDetailProps {
@@ -166,6 +167,11 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
               <span className="px-2 py-0.5 text-xs font-mono bg-slate-100 text-slate-600 rounded">
                 {host.transport_type}
               </span>
+              {snapshot.is_incus_os && (
+                <span className="px-2 py-0.5 text-xs font-semibold bg-indigo-100 text-indigo-800 border border-indigo-200 rounded">
+                  IncusOS {snapshot.incus_os_version || ''}
+                </span>
+              )}
             </div>
             {host.description && <p className="text-xs text-slate-600 mt-1">{host.description}</p>}
           </div>
@@ -251,7 +257,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             { id: 'networks', label: `Networks (${snapshot.networks.length})` },
             { id: 'images', label: 'Images' },
             { id: 'projects', label: `Projects & Profiles (${snapshot.projects.length})` },
-            { id: 'host_os', label: 'Host OS & Firewall' },
+            { id: 'host_os', label: snapshot.is_incus_os ? 'IncusOS System' : 'Host OS & Firewall' },
           ].map((t) => (
             <button
               key={t.id}
@@ -1507,14 +1513,17 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
         </>
       )}
 
-      {tab === 'host_os' && (
-        <HostOSPanel
-          hostId={host.id}
-          hostName={host.name}
-          isAdmin={canSync}
-          isClustered={Boolean(snapshot.server_info?.environment?.server_clustered)}
-        />
-      )}
+      {tab === 'host_os' &&
+        (snapshot.is_incus_os ? (
+          <IncusOSPanel hostId={host.id} hostName={host.name} isAdmin={canSync} />
+        ) : (
+          <HostOSPanel
+            hostId={host.id}
+            hostName={host.name}
+            isAdmin={canSync}
+            isClustered={Boolean(snapshot.server_info?.environment?.server_clustered)}
+          />
+        ))}
 
       {showCreateWorkload && (
         <CreateWorkloadModal

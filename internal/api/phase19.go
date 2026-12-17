@@ -541,6 +541,28 @@ func (s *Server) handleApplyLogForwarder(w http.ResponseWriter, r *http.Request)
 		if hostID != "" && sn.Host.ID != hostID {
 			continue
 		}
+		// Native IncusOS /os/1.0/system/logging support (no SSH required)
+		if sn.IsIncusOS {
+			if osClient, cErr := s.getIncusOSClient(r.Context(), sn.Host.ID); cErr == nil {
+				proto := "tcp"
+				addr := strings.TrimPrefix(strings.TrimPrefix(safeEndpoint, "tcp://"), "syslog://")
+				if strings.HasPrefix(endpoint, "udp://") {
+					proto = "udp"
+					addr = strings.TrimPrefix(safeEndpoint, "udp://")
+				} else if strings.HasPrefix(endpoint, "tls://") {
+					proto = "tls"
+					addr = strings.TrimPrefix(safeEndpoint, "tls://")
+				}
+				if uErr := osClient.UpdateIncusOSLogging(r.Context(), map[string]any{
+					"config": map[string]any{"syslog": map[string]any{"address": addr, "protocol": proto, "log_level": "info"}},
+				}); uErr != nil {
+					errs = append(errs, sn.Host.Name+" (IncusOS): "+uErr.Error())
+				} else {
+					applied++
+				}
+				continue
+			}
+		}
 		exec, eErr := s.getSSHExecutor(r.Context(), sn.Host.ID)
 		if eErr != nil {
 			continue

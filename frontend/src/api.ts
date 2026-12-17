@@ -2305,6 +2305,44 @@ export const api = {
     }),
   federationHeartbeatNow: () =>
     request<{ status: string }>('/api/v1/federation/provider/heartbeat', { method: 'POST' }),
+
+  // Phase 29: Native IncusOS (/os/1.0) Management API
+  incusOSOverview: (hostId: string) =>
+    request<{
+      is_incus_os: boolean;
+      info?: { is_incus_os: boolean; api_version?: string; os_version?: string; channel?: string };
+      update?: Record<string, unknown>;
+      network?: Record<string, unknown>;
+      storage?: Record<string, unknown>;
+      security?: Record<string, unknown>;
+      logging?: Record<string, unknown>;
+      applications?: Array<{
+        name: string;
+        version?: string;
+        status?: string;
+        initialized?: boolean;
+        config?: Record<string, unknown>;
+        state?: Record<string, unknown>;
+      }>;
+    }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/incusos/overview`),
+  incusOSCheckUpdate: (hostId: string) =>
+    request<{ result: Record<string, unknown> }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/incusos/update/check`, {
+      method: 'POST',
+    }),
+  incusOSUpdateLogging: (hostId: string, cfg: Record<string, unknown>) =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/incusos/logging`, {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  incusOSAppAction: (hostId: string, appName: string, action: 'start' | 'restart' | 'check-update' | 'backup') =>
+    request<{ status: string }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/incusos/applications/${encodeURIComponent(appName)}/${encodeURIComponent(action)}`,
+      { method: 'POST' },
+    ),
+  incusOSPowerAction: (hostId: string, action: 'reboot' | 'poweroff') =>
+    request<{ status: string }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/incusos/power/${action}`, {
+      method: 'POST',
+    }),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

@@ -95,6 +95,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerPhase26Routes(mux)
 	s.registerPhase27Routes(mux)
 	s.registerPhase28Routes(mux)
+	s.registerPhase29Routes(mux)
 	mux.HandleFunc("GET /api/v1/auth/oidc/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleGetOIDCConfig))
 	mux.HandleFunc("PUT /api/v1/auth/oidc/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateOIDCConfig))
 	mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)

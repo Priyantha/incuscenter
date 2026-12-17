@@ -23,6 +23,7 @@ type Config struct {
 	PollInterval     time.Duration
 	MetricRetention  time.Duration
 	EnableDemoSeed   bool
+	DemoOS           string
 	BootstrapAdmin   string
 	BootstrapPass    string
 	StaticDevOrigin  string
@@ -54,6 +55,7 @@ func Load() (*Config, error) {
 		PollInterval:    time.Duration(pollSec) * time.Second,
 		MetricRetention: time.Duration(retentionDays) * 24 * time.Hour,
 		EnableDemoSeed:  getEnvBool("INCUSCENTER_DEMO", true),
+		DemoOS:          strings.ToLower(strings.TrimSpace(getEnv("INCUSCENTER_DEMO_OS", "ubuntu"))),
 		BootstrapAdmin:  getEnv("INCUSCENTER_BOOTSTRAP_ADMIN", ""),
 		BootstrapPass:   getEnv("INCUSCENTER_BOOTSTRAP_PASSWORD", ""),
 		StaticDevOrigin: getEnv("INCUSCENTER_DEV_CORS_ORIGIN", "http://localhost:5173"),

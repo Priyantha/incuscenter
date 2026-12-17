@@ -28,6 +28,7 @@ func main() {
 	listenFlag := flag.String("listen", "", "HTTP listen address (overrides INCUSCENTER_LISTEN, default 127.0.0.1:8080)")
 	dataDirFlag := flag.String("data-dir", "", "Directory for SQLite database and master key (overrides INCUSCENTER_DATA_DIR, default ./data)")
 	demoFlag := flag.Bool("demo", true, "Seed simulated demo hosts on startup (overrides INCUSCENTER_DEMO, default true)")
+	demoOSFlag := flag.String("demo-os", "", "Simulated OS for demo hosts: ubuntu, debian, or incusos (overrides INCUSCENTER_DEMO_OS)")
 	flag.Parse()
 
 	visited := map[string]bool{}
@@ -47,6 +48,9 @@ func main() {
 	}
 	if visited["demo"] {
 		cfg.EnableDemoSeed = *demoFlag
+	}
+	if visited["demo-os"] && *demoOSFlag != "" {
+		cfg.DemoOS = *demoOSFlag
 	}
 
 	sqlDB, err := db.Open(cfg.DBPath)
@@ -77,6 +81,7 @@ func main() {
 	}
 
 	col := collector.NewManager(sqlDB, vault, cfg.PollInterval, cfg.MetricRetention)
+	col.SetDemoOS(cfg.DemoOS)
 	if cfg.EnableDemoSeed {
 		if err := col.SeedDemoHosts(ctx); err != nil {
 			log.Printf("seed demo hosts warning: %v", err)

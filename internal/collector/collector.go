@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,8 +29,10 @@ type HostSnapshot struct {
 	Volumes       []incus.StorageVolume `json:"volumes"`
 	Networks      []incus.Network       `json:"networks"`
 	Profiles      []incus.Profile       `json:"profiles"`
-	CollectedAt   *time.Time            `json:"collected_at,omitempty"`
-	Error         string                `json:"error,omitempty"`
+	CollectedAt    *time.Time            `json:"collected_at,omitempty"`
+	Error          string                `json:"error,omitempty"`
+	IsIncusOS      bool                  `json:"is_incus_os,omitempty"`
+	IncusOSVersion string                `json:"incus_os_version,omitempty"`
 }
 
 // MetricPoint is a single time-series data point returned to the UI.
@@ -60,6 +63,7 @@ type Manager struct {
 	vault           *crypto.Vault
 	pollInterval    time.Duration
 	metricRetention time.Duration
+	demoOS          string
 
 	mu           sync.RWMutex
 	connectors   map[string]incus.Connector
@@ -78,6 +82,13 @@ func NewManager(db *sql.DB, vault *crypto.Vault, pollInterval, metricRetention t
 		snapshots:       make(map[string]*HostSnapshot),
 		prevCounters:    make(map[string]map[string]prevCounterRecord),
 	}
+}
+
+// SetDemoOS configures the default simulated OS for demo hosts (ubuntu, debian, or incusos).
+func (m *Manager) SetDemoOS(osName string) {
+	m.mu.Lock()
+	m.demoOS = strings.ToLower(strings.TrimSpace(osName))
+	m.mu.Unlock()
 }
 
 // SeedDemoHosts inserts simulated incus01 and incus02 hosts if no hosts exist yet.
@@ -402,7 +413,17 @@ func (m *Manager) GetConnector(ctx context.Context, hostID string) (incus.Connec
 	var newConn incus.Connector
 	switch h.TransportType {
 	case incus.TransportDemo:
-		newConn = incus.NewDemoConnector(h.Name, h.EnvironmentTag == "production" || h.EnvironmentTag == "production-standby")
+		demoOS := m.demoOS
+		if idx := strings.Index(strings.ToLower(h.Endpoint), "os="); idx >= 0 {
+			part := h.Endpoint[idx+3:]
+			if amp := strings.IndexAny(part, "&/"); amp >= 0 {
+				part = part[:amp]
+			}
+			if part != "" {
+				demoOS = strings.ToLower(strings.TrimSpace(part))
+			}
+		}
+		newConn = incus.NewDemoConnectorWithOS(h.Name, h.EnvironmentTag == "production" || h.EnvironmentTag == "production-standby", demoOS)
 	case incus.TransportSSHUnix, incus.TransportMTLS:
 		creds, err := m.decryptCreds(h.EncryptedCredentials)
 		if err != nil {
@@ -532,12 +553,23 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 	h.LastSeenAt = &now
 	h.LastError = ""
 
+	var isIncusOS bool
+	var incusOSVer string
+	if osClient, ok := conn.(incus.IncusOSClient); ok {
+		if osInfo, err := osClient.DetectIncusOS(ctx); err == nil && osInfo != nil && osInfo.IsIncusOS {
+			isIncusOS = true
+			incusOSVer = osInfo.OSVersion
+		}
+	}
+
 	snap := &HostSnapshot{
 		Host:           *h,
 		ServerInfo:     info,
 		Resources:      resources,
 		ClusterMembers: clusterMembers,
 		Projects:       projects,
+		IsIncusOS:      isIncusOS,
+		IncusOSVersion: incusOSVer,
 		Instances:    instances,
 		StoragePools: pools,
 		Volumes:      allVolumes,

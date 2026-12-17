@@ -386,7 +386,14 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                 <label className="block text-xs font-semibold text-slate-600 mb-1">Transport</label>
                 <select
                   value={transport}
-                  onChange={(e) => setTransport(e.target.value as TransportType)}
+                  onChange={(e) => {
+                    const next = e.target.value as TransportType;
+                    setTransport(next);
+                    if (next === 'demo' && !endpoint.startsWith('demo://')) {
+                      const slug = (hostName.trim() || 'demo-host').replace(/[^a-zA-Z0-9.-]/g, '');
+                      setEndpoint(`demo://${slug}?os=ubuntu`);
+                    }
+                  }}
                   className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md"
                 >
                   <option value="ssh_unix">SSH → /var/lib/incus/unix.socket (Recommended)</option>
@@ -395,14 +402,37 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Endpoint</label>
-                <input
-                  required
-                  value={endpoint}
-                  onChange={(e) => setEndpoint(e.target.value)}
-                  placeholder={transport === 'ssh_unix' ? 'incus01.example.com:22' : 'https://10.10.0.10:8443'}
-                  className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md"
-                />
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  {transport === 'demo' ? 'Simulated Demo OS' : 'Endpoint'}
+                </label>
+                {transport === 'demo' ? (
+                  <select
+                    value={
+                      endpoint.includes('os=incusos')
+                        ? 'incusos'
+                        : endpoint.includes('os=debian')
+                          ? 'debian'
+                          : 'ubuntu'
+                    }
+                    onChange={(e) => {
+                      const slug = (hostName.trim() || 'demo-host').replace(/[^a-zA-Z0-9.-]/g, '');
+                      setEndpoint(`demo://${slug}?os=${e.target.value}`);
+                    }}
+                    className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="ubuntu">Ubuntu 24.04 LTS (Demo)</option>
+                    <option value="debian">Debian 13 trixie (Demo)</option>
+                    <option value="incusos">IncusOS Immutable Appliance (Demo /os/1.0)</option>
+                  </select>
+                ) : (
+                  <input
+                    required
+                    value={endpoint}
+                    onChange={(e) => setEndpoint(e.target.value)}
+                    placeholder={transport === 'ssh_unix' ? 'incus01.example.com:22' : 'https://10.10.0.10:8443'}
+                    className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md"
+                  />
+                )}
               </div>
             </div>
 
