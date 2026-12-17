@@ -463,8 +463,10 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 		if r, ok := ocMap[sn.Host.ID]; ok {
 			ratios = r
 		}
-		physCPU := 4
-		physRAMGiB := 8.0
+		// Fail-closed: if a host has missing/unknown hardware telemetry, treat its allocatable capacity as 0
+		// rather than assuming synthetic CPU/RAM capacity.
+		physCPU := 0
+		physRAMGiB := 0.0
 		if sn.Resources != nil {
 			if sn.Resources.CPU.Total > 0 {
 				physCPU = int(sn.Resources.CPU.Total)
@@ -474,8 +476,8 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 			}
 		}
 		effCPU := int(math.Floor(float64(physCPU) * ratios.cpu * (1.0 - float64(cfg.CPUReservePct)/100.0)))
-		if effCPU < 1 {
-			effCPU = 1
+		if effCPU < 0 {
+			effCPU = 0
 		}
 		effRAM := physRAMGiB * ratios.ram * (1.0 - float64(cfg.RAMReservePct)/100.0)
 

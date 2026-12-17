@@ -1002,6 +1002,11 @@ func (s *Server) handleTenantDeploy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Enforce the exact same N+1 HA Admission Control reserve check as regular instance creation.
+	if okAdm, admReason := s.checkAdmissionForNewWorkload(r.Context(), req.HostID, vcpu, memMB); !okAdm {
+		writeError(w, http.StatusConflict, admReason)
+		return
+	}
 
 	conn, _, err := s.collector.GetConnector(r.Context(), req.HostID)
 	if err != nil {

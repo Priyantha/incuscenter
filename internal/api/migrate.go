@@ -54,7 +54,11 @@ func (s *Server) handleMigrationExecute(w http.ResponseWriter, r *http.Request) 
 		if tgtName == "" {
 			tgtName = req.InstanceName
 		}
-		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, req.TargetHostID, tgtName); !allowed {
+		tgtProj := req.TargetProject
+		if tgtProj == "" {
+			tgtProj = req.SourceProject
+		}
+		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, req.TargetHostID, tgtName, tgtProj); !allowed {
 			writeError(w, http.StatusConflict, reason)
 			return
 		}
