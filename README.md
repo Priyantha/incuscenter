@@ -107,9 +107,14 @@ IncusCenter is 100% pure Go (`CGO_ENABLED=0`) with the web UI and SQLite embedde
 ```powershell
 # Windows (starts on http://127.0.0.1:8080 with built-in demo hosts enabled)
 .\incuscenter-windows-amd64.exe
+
+# Optional CLI flags (override INCUSCENTER_* environment variables)
+.\incuscenter-windows-amd64.exe --listen 0.0.0.0:8080 --data-dir .\data --demo
 ```
 
-You can also connect real remote Incus 7.x hosts over SSH directly from the Windows/macOS executable.
+You can also connect real remote Incus 7.x / LXD hosts over SSH directly from the Windows/macOS executable.
+
+> **Interactive 2-Node Demo Lab:** Want to evaluate Multi-Tenancy, Quotas, Customer Self-Service, Hourly Billing/PDF Invoices, and Hub ↔ Provider Federation locally without needing real Incus clusters? Follow the step-by-step **[2-Node Demo Lab Walkthrough](docs/demo-walkthrough.md)**.
 
 ### Production Deployment
 See [deploy/DEPLOY.md](deploy/DEPLOY.md) for deploying IncusCenter as a single static Linux binary inside an Incus container or directly on a Linux host with `systemd`.
