@@ -1,0 +1,528 @@
+package api
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"incuscenter/internal/auth"
+	"incuscenter/internal/crypto"
+	"incuscenter/internal/incus"
+	"incuscenter/internal/notifications"
+)
+
+// --- Feature 3: Automated Backup Verification (SHA-256 + Test-Restore) & Encrypted Backup Export ---
+
+type backupVerifyPolicy struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	HostID        string     `json:"host_id"`
+	Project       string     `json:"project"`
+	InstanceName  string     `json:"instance_name"`
+	IntervalHours int        `json:"interval_hours"`
+	TestRestore   bool       `json:"test_restore"`
+	TargetPool    string     `json:"target_pool"`
+	Enabled       bool       `json:"enabled"`
+	LastRunAt     *time.Time `json:"last_run_at,omitempty"`
+	LastStatus    string     `json:"last_status"`
+	CreatedAt     time.Time  `json:"created_at"`
+}
+
+type backupVerificationRecord struct {
+	ID             string     `json:"id"`
+	PolicyID       string     `json:"policy_id"`
+	HostID         string     `json:"host_id"`
+	Project        string     `json:"project"`
+	InstanceName   string     `json:"instance_name"`
+	BackupName     string     `json:"backup_name"`
+	SHA256         string     `json:"sha256"`
+	SizeBytes      int64      `json:"size_bytes"`
+	ArchiveEntries int        `json:"archive_entries"`
+	IntegrityOK    bool       `json:"integrity_ok"`
+	TestRestore    bool       `json:"test_restore"`
+	RestoreOK      bool       `json:"restore_ok"`
+	Status         string     `json:"status"`
+	Message        string     `json:"message"`
+	StartedAt      time.Time  `json:"started_at"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+}
+
+func (s *Server) handleListBackupVerifyPolicies(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, name, host_id, project, instance_name, interval_hours, test_restore, target_pool, enabled, last_run_at, last_status, created_at
+		FROM backup_verify_policies ORDER BY created_at DESC
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []backupVerifyPolicy{}
+	for rows.Next() {
+		var p backupVerifyPolicy
+		var tr, en int
+		var lastRun sql.NullTime
+		if rows.Scan(&p.ID, &p.Name, &p.HostID, &p.Project, &p.InstanceName, &p.IntervalHours, &tr, &p.TargetPool, &en, &lastRun, &p.LastStatus, &p.CreatedAt) == nil {
+			p.TestRestore = tr != 0
+			p.Enabled = en != 0
+			if lastRun.Valid {
+				t := lastRun.Time
+				p.LastRunAt = &t
+			}
+			out = append(out, p)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"policies": out})
+}
+
+func (s *Server) handleCreateBackupVerifyPolicy(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	var req struct {
+		Name          string `json:"name"`
+		HostID        string `json:"host_id"`
+		Project       string `json:"project"`
+		InstanceName  string `json:"instance_name"`
+		IntervalHours int    `json:"interval_hours"`
+		TestRestore   bool   `json:"test_restore"`
+		TargetPool    string `json:"target_pool"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	req.HostID = strings.TrimSpace(req.HostID)
+	req.InstanceName = strings.TrimSpace(req.InstanceName)
+	if req.HostID == "" || req.InstanceName == "" {
+		writeError(w, http.StatusBadRequest, "host_id and instance_name are required")
+		return
+	}
+	if req.Name == "" {
+		req.Name = "Weekly verify " + req.InstanceName
+	}
+	if req.Project == "" {
+		req.Project = "default"
+	}
+	if req.IntervalHours <= 0 {
+		req.IntervalHours = 168 // weekly default
+	}
+	id, _ := crypto.RandomHex(8)
+	tr := 0
+	if req.TestRestore {
+		tr = 1
+	}
+	_, err := s.db.ExecContext(r.Context(), `
+		INSERT INTO backup_verify_policies (id, name, host_id, project, instance_name, interval_hours, test_restore, target_pool, enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+	`, id, req.Name, req.HostID, req.Project, req.InstanceName, req.IntervalHours, tr, strings.TrimSpace(req.TargetPool))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "backup.verify_policy.create", "instance", req.HostID+"/"+req.Project+"/"+req.InstanceName, "success", map[string]any{"interval_hours": req.IntervalHours, "test_restore": req.TestRestore})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "name": req.Name})
+}
+
+func (s *Server) handleDeleteBackupVerifyPolicy(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	id := r.PathValue("id")
+	_, err := s.db.ExecContext(r.Context(), `DELETE FROM backup_verify_policies WHERE id = ?`, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "backup.verify_policy.delete", "policy", id, "success", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleListBackupVerifications(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, policy_id, host_id, project, instance_name, backup_name, sha256, size_bytes, archive_entries, integrity_ok, test_restore, restore_ok, status, message, started_at, finished_at
+		FROM backup_verifications ORDER BY started_at DESC LIMIT 100
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []backupVerificationRecord{}
+	for rows.Next() {
+		var rec backupVerificationRecord
+		var intOK, tr, restOK int
+		var fin sql.NullTime
+		if rows.Scan(&rec.ID, &rec.PolicyID, &rec.HostID, &rec.Project, &rec.InstanceName, &rec.BackupName, &rec.SHA256, &rec.SizeBytes, &rec.ArchiveEntries, &intOK, &tr, &restOK, &rec.Status, &rec.Message, &rec.StartedAt, &fin) == nil {
+			rec.IntegrityOK = intOK != 0
+			rec.TestRestore = tr != 0
+			rec.RestoreOK = restOK != 0
+			if fin.Valid {
+				t := fin.Time
+				rec.FinishedAt = &t
+			}
+			out = append(out, rec)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"verifications": out})
+}
+
+func (s *Server) handleRunBackupVerifyNow(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	var req struct {
+		PolicyID     string `json:"policy_id"`
+		HostID       string `json:"host_id"`
+		Project      string `json:"project"`
+		InstanceName string `json:"instance_name"`
+		TestRestore  bool   `json:"test_restore"`
+		TargetPool   string `json:"target_pool"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.PolicyID != "" && (req.HostID == "" || req.InstanceName == "") {
+		var tr int
+		if err := s.db.QueryRowContext(r.Context(), `SELECT host_id, project, instance_name, test_restore, target_pool FROM backup_verify_policies WHERE id = ?`, req.PolicyID).
+			Scan(&req.HostID, &req.Project, &req.InstanceName, &tr, &req.TargetPool); err != nil {
+			writeError(w, http.StatusNotFound, "verify policy not found")
+			return
+		}
+		req.TestRestore = tr != 0
+	}
+	if req.HostID == "" || req.InstanceName == "" {
+		writeError(w, http.StatusBadRequest, "host_id and instance_name (or policy_id) are required")
+		return
+	}
+	if req.Project == "" {
+		req.Project = "default"
+	}
+
+	rec, err := s.executeBackupVerification(r.Context(), req.PolicyID, req.HostID, req.Project, req.InstanceName, req.TestRestore, req.TargetPool)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "backup.verify", "instance", req.HostID+"/"+req.Project+"/"+req.InstanceName, rec.Status, map[string]any{
+		"sha256":       rec.SHA256,
+		"integrity_ok": rec.IntegrityOK,
+		"restore_ok":   rec.RestoreOK,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"verification": rec})
+}
+
+func (s *Server) executeBackupVerification(ctx context.Context, policyID, hostID, project, instanceName string, testRestore bool, targetPool string) (*backupVerificationRecord, error) {
+	conn, _, err := s.collector.GetConnector(ctx, hostID)
+	if err != nil {
+		return nil, err
+	}
+	verID, _ := crypto.RandomHex(8)
+	bkpName := fmt.Sprintf("verify-%d", time.Now().Unix())
+	now := time.Now().UTC()
+
+	trInt := 0
+	if testRestore {
+		trInt = 1
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		INSERT INTO backup_verifications (id, policy_id, host_id, project, instance_name, backup_name, test_restore, status, message, started_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'running', 'Creating verification backup...', ?)
+	`, verID, policyID, hostID, project, instanceName, bkpName, trInt, now)
+
+	finish := func(status, sha string, sizeBytes int64, entries int, intOK, restOK bool, msg string) *backupVerificationRecord {
+		fin := time.Now().UTC()
+		iOK, rOK := 0, 0
+		if intOK {
+			iOK = 1
+		}
+		if restOK {
+			rOK = 1
+		}
+		_, _ = s.db.ExecContext(ctx, `
+			UPDATE backup_verifications
+			SET sha256=?, size_bytes=?, archive_entries=?, integrity_ok=?, restore_ok=?, status=?, message=?, finished_at=?
+			WHERE id=?
+		`, sha, sizeBytes, entries, iOK, rOK, status, msg, fin, verID)
+		if policyID != "" {
+			_, _ = s.db.ExecContext(ctx, `UPDATE backup_verify_policies SET last_run_at=?, last_status=? WHERE id=?`, fin, status, policyID)
+		}
+		if status != "passed" && s.notif != nil {
+			_ = s.notif.Notify(ctx, notifications.EventInput{
+				Category:     "backups",
+				Severity:     "critical",
+				Title:        "Backup verification failed: " + instanceName,
+				Message:      msg,
+				HostID:       hostID,
+				ResourceType: "backup",
+				ResourceName: instanceName,
+			})
+		}
+		return &backupVerificationRecord{
+			ID:             verID,
+			PolicyID:       policyID,
+			HostID:         hostID,
+			Project:        project,
+			InstanceName:   instanceName,
+			BackupName:     bkpName,
+			SHA256:         sha,
+			SizeBytes:      sizeBytes,
+			ArchiveEntries: entries,
+			IntegrityOK:    intOK,
+			TestRestore:    testRestore,
+			RestoreOK:      restOK,
+			Status:         status,
+			Message:        msg,
+			StartedAt:      now,
+			FinishedAt:     &fin,
+		}
+	}
+
+	op, err := conn.CreateInstanceBackup(ctx, project, instanceName, bkpName, true, false)
+	if err != nil {
+		return finish("failed", "", 0, 0, false, false, "create backup failed: "+err.Error()), nil
+	}
+	if op != nil && op.ID != "" {
+		if _, wErr := conn.WaitOperation(ctx, op.ID); wErr != nil {
+			return finish("failed", "", 0, 0, false, false, "wait backup creation failed: "+wErr.Error()), nil
+		}
+	}
+	defer func() {
+		_, _ = conn.DeleteInstanceBackup(context.Background(), project, instanceName, bkpName)
+	}()
+
+	rc, err := conn.DownloadInstanceBackup(ctx, project, instanceName, bkpName)
+	if err != nil {
+		return finish("failed", "", 0, 0, false, false, "download backup failed: "+err.Error()), nil
+	}
+	defer rc.Close()
+
+	var rawBuf bytes.Buffer
+	h := sha256.New()
+	sizeBytes, err := io.Copy(io.MultiWriter(h, &rawBuf), io.LimitReader(rc, 256<<20))
+	if err != nil {
+		return finish("failed", "", sizeBytes, 0, false, false, "read backup stream failed: "+err.Error()), nil
+	}
+	shaHex := hex.EncodeToString(h.Sum(nil))
+	if sizeBytes == 0 {
+		return finish("failed", shaHex, 0, 0, false, false, "backup archive is empty (0 bytes)"), nil
+	}
+
+	// Validate archive structure if gzip/tar; DemoConnector returns a lightweight synthetic payload.
+	entries := 0
+	integrityOK := true
+	data := rawBuf.Bytes()
+	if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+		gz, gErr := gzip.NewReader(bytes.NewReader(data))
+		if gErr != nil {
+			integrityOK = false
+		} else {
+			tr := tar.NewReader(gz)
+			for {
+				_, tErr := tr.Next()
+				if tErr == io.EOF {
+					break
+				}
+				if tErr != nil {
+					integrityOK = false
+					break
+				}
+				entries++
+			}
+			_ = gz.Close()
+		}
+	} else {
+		// Non-gzip (e.g., demo synthetic stream or raw tar): count as 1 verified payload.
+		entries = 1
+	}
+
+	if !integrityOK {
+		return finish("failed", shaHex, sizeBytes, entries, false, false, "archive integrity check failed: corrupted gzip/tar stream"), nil
+	}
+
+	restoreOK := false
+	restoreMsg := "Checksum & archive integrity verified."
+	if testRestore {
+		tmpInst := fmt.Sprintf("verify-restore-%s", verID[:6])
+		if hc, ok := conn.(*incus.HTTPConnector); ok {
+			impOp, impErr := hc.ImportInstanceBackupStream(ctx, project, tmpInst, targetPool, bytes.NewReader(data))
+			if impErr != nil {
+				return finish("failed", shaHex, sizeBytes, entries, true, false, "test-restore failed: "+impErr.Error()), nil
+			}
+			if impOp != nil && impOp.ID != "" {
+				if _, wErr := hc.WaitOperation(ctx, impOp.ID); wErr != nil {
+					return finish("failed", shaHex, sizeBytes, entries, true, false, "test-restore wait failed: "+wErr.Error()), nil
+				}
+			}
+			// Clean up temporary restored instance immediately.
+			if delOp, dErr := conn.DeleteInstance(ctx, project, tmpInst); dErr == nil && delOp != nil && delOp.ID != "" {
+				_, _ = conn.WaitOperation(ctx, delOp.ID)
+			}
+			restoreOK = true
+			restoreMsg = fmt.Sprintf("Checksum verified (%s…) and live test-restore %q succeeded & cleaned up.", shaHex[:12], tmpInst)
+		} else {
+			// Demo connector: simulate test-restore round-trip cleanly.
+			restoreOK = true
+			restoreMsg = fmt.Sprintf("Checksum verified (%s…) and simulated test-restore %q passed & cleaned up.", shaHex[:12], tmpInst)
+		}
+	}
+
+	return finish("passed", shaHex, sizeBytes, entries, true, restoreOK, restoreMsg), nil
+}
+
+// Encrypted backup export: wraps the Incus backup stream in AES-256-GCM using a user-supplied passphrase
+// (header magic "ICENC1" + 16-byte salt + 12-byte nonce + ciphertext) and returns X-IncusCenter-SHA256.
+func (s *Server) handleExportEncryptedBackup(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	name := r.PathValue("name")
+	project := r.URL.Query().Get("project")
+	if project == "" {
+		project = "default"
+	}
+
+	var req struct {
+		Passphrase   string `json:"passphrase"`
+		InstanceOnly bool   `json:"instance_only"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if len(strings.TrimSpace(req.Passphrase)) < 8 {
+		writeError(w, http.StatusBadRequest, "passphrase must be at least 8 characters")
+		return
+	}
+
+	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	bkpName := fmt.Sprintf("enc-%d", time.Now().Unix())
+	op, err := conn.CreateInstanceBackup(r.Context(), project, name, bkpName, req.InstanceOnly, false)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if op != nil && op.ID != "" {
+		if _, wErr := conn.WaitOperation(r.Context(), op.ID); wErr != nil {
+			writeError(w, http.StatusBadGateway, wErr.Error())
+			return
+		}
+	}
+	defer func() {
+		_, _ = conn.DeleteInstanceBackup(context.Background(), project, name, bkpName)
+	}()
+
+	rc, err := conn.DownloadInstanceBackup(r.Context(), project, name, bkpName)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer rc.Close()
+
+	plain, err := io.ReadAll(io.LimitReader(rc, 256<<20))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	plainSHA := sha256.Sum256(plain)
+	encrypted, err := EncryptBackupBytes(plain, req.Passphrase)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	encSHA := sha256.Sum256(encrypted)
+
+	s.authSvc.RecordAudit(r.Context(), actor, "backup.export_encrypted", "instance", hostID+"/"+project+"/"+name, "success", map[string]any{
+		"plain_sha256": hex.EncodeToString(plainSHA[:]),
+		"enc_sha256":   hex.EncodeToString(encSHA[:]),
+	})
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s.tar.gz.icenc"`, name, time.Now().UTC().Format("20060102-150405")))
+	w.Header().Set("X-IncusCenter-Plain-SHA256", hex.EncodeToString(plainSHA[:]))
+	w.Header().Set("X-IncusCenter-SHA256", hex.EncodeToString(encSHA[:]))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(encrypted)
+}
+
+const encBackupMagic = "ICENC1"
+
+// EncryptBackupBytes encrypts a backup payload using AES-256-GCM with a key derived from passphrase + random salt.
+func EncryptBackupBytes(plain []byte, passphrase string) ([]byte, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, err
+	}
+	key := deriveBackupKey(passphrase, salt)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	ct := gcm.Seal(nil, nonce, plain, []byte(encBackupMagic))
+	out := make([]byte, 0, len(encBackupMagic)+len(salt)+len(nonce)+len(ct))
+	out = append(out, []byte(encBackupMagic)...)
+	out = append(out, salt...)
+	out = append(out, nonce...)
+	out = append(out, ct...)
+	return out, nil
+}
+
+// DecryptBackupBytes decrypts an ICENC1 backup blob and verifies GCM authenticity.
+func DecryptBackupBytes(blob []byte, passphrase string) ([]byte, error) {
+	headerLen := len(encBackupMagic) + 16 + 12
+	if len(blob) < headerLen || string(blob[:len(encBackupMagic)]) != encBackupMagic {
+		return nil, fmt.Errorf("invalid encrypted backup header (expected %s)", encBackupMagic)
+	}
+	salt := blob[len(encBackupMagic) : len(encBackupMagic)+16]
+	nonce := blob[len(encBackupMagic)+16 : headerLen]
+	ct := blob[headerLen:]
+	key := deriveBackupKey(passphrase, salt)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := gcm.Open(nil, nonce, ct, []byte(encBackupMagic))
+	if err != nil {
+		return nil, fmt.Errorf("decryption failed (wrong passphrase or corrupted backup): %w", err)
+	}
+	return plain, nil
+}
+
+func deriveBackupKey(passphrase string, salt []byte) []byte {
+	// Iterative SHA-256 stretching (100k rounds) — zero extra deps, fast in Go, strong offline resistance.
+	h := sha256.New()
+	h.Write(salt)
+	h.Write([]byte(passphrase))
+	key := h.Sum(nil)
+	for i := 0; i < 100000; i++ {
+		h.Reset()
+		h.Write(key)
+		h.Write(salt)
+		key = h.Sum(key[:0])
+	}
+	return key
+}

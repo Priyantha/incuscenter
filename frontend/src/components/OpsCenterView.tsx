@@ -4,6 +4,7 @@ import { api, formatBytes } from '../api';
 import { OpsP2Panel } from './OpsP2Panel';
 import { OpsP3Panel } from './OpsP3Panel';
 import { VMwareMigrateView } from './VMwareMigrateView';
+import { ProxmoxAutomationPanel } from './ProxmoxAutomationPanel';
 import type { HostSnapshot, Role } from '../types';
 
 interface OpsCenterViewProps {
@@ -15,7 +16,7 @@ interface OpsCenterViewProps {
 export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRole, onRefreshTasks }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
-  const [tab, setTab] = useState<'capacity' | 'governance' | 'vmware' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
+  const [tab, setTab] = useState<'capacity' | 'governance' | 'vmware' | 'proxmox_tools' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
   const [drift, setDrift] = useState<Awaited<ReturnType<typeof api.complianceDrift>> | null>(null);
   const [blueprints, setBlueprints] = useState<Awaited<ReturnType<typeof api.selfServiceCatalog>>['blueprints']>([]);
   const [bpHostId, setBpHostId] = useState(snapshots[0]?.host.id || '');
@@ -92,6 +93,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
           {[
             { id: 'capacity', label: 'DRS & Capacity' },
             { id: 'governance', label: 'Governance & Automation' },
+            { id: 'proxmox_tools', label: 'Proxmox, ISO, Verify & NAT' },
             { id: 'vmware', label: 'VMware ESXi Migrator' },
             { id: 'drift', label: 'Fleet Drift' },
             { id: 'catalog', label: 'Self-Service Catalog' },
@@ -589,6 +591,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
       )}
 
       {tab === 'governance' && <OpsP3Panel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
+      {tab === 'proxmox_tools' && <ProxmoxAutomationPanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'vmware' && <VMwareMigrateView snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
 
       {tab === 'health' && <OpsP2Panel snapshots={snapshots} isAdmin={isAdmin} />}

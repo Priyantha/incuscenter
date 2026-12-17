@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -31,8 +33,18 @@ func (s *Server) handleUploadISOVolume(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("id")
 	pool := r.PathValue("pool")
 
-	hc := s.getHTTPConnector(w, r, hostID)
-	if hc == nil {
+	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	type isoUploader interface {
+		UploadISOVolume(ctx context.Context, pool, name string, r io.Reader, size int64) (*incus.Operation, error)
+		WaitOperation(ctx context.Context, id string) (*incus.Operation, error)
+	}
+	uploader, ok := conn.(isoUploader)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "connector does not support ISO uploads")
 		return
 	}
 
@@ -70,7 +82,7 @@ func (s *Server) handleUploadISOVolume(w http.ResponseWriter, r *http.Request) {
 			isoName = "uploaded-iso"
 		}
 		task, _ := s.tasks.Create(r.Context(), hostID, actor, "volume.iso.upload", "default", "iso", pool+"/"+isoName)
-		op, upErr := hc.UploadISOVolume(r.Context(), pool, isoName, part, -1)
+		op, upErr := uploader.UploadISOVolume(r.Context(), pool, isoName, part, -1)
 		_ = part.Close()
 		if upErr != nil {
 			if task != nil {
@@ -82,7 +94,7 @@ func (s *Server) handleUploadISOVolume(w http.ResponseWriter, r *http.Request) {
 		opID := ""
 		if op != nil && op.ID != "" {
 			opID = op.ID
-			if _, wErr := hc.WaitOperation(r.Context(), op.ID); wErr != nil {
+			if _, wErr := uploader.WaitOperation(r.Context(), op.ID); wErr != nil {
 				if task != nil {
 					s.tasks.Complete(r.Context(), task.ID, opID, "failed", wErr.Error())
 				}

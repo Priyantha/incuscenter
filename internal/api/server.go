@@ -418,6 +418,46 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/vmware/sources/{id}/vms", s.authSvc.RequireRole(auth.RoleViewer, s.handleListVMwareVMs))
 	mux.HandleFunc("POST /api/v1/vmware/sources/{id}/migrate", s.authSvc.RequireRole(auth.RoleOperator, s.handleMigrateVMwareVM))
 
+	// Phase 31: Proxmox VE Backup Import + Instance OS Rebuild & Blank ISO VM
+	mux.HandleFunc("GET /api/v1/proxmox/imports", s.authSvc.RequireRole(auth.RoleViewer, s.handleListProxmoxImports))
+	mux.HandleFunc("POST /api/v1/proxmox/inspect", s.authSvc.RequireRole(auth.RoleOperator, s.handleInspectProxmoxBackup))
+	mux.HandleFunc("POST /api/v1/proxmox/import", s.authSvc.RequireRole(auth.RoleOperator, s.handleExecuteProxmoxImport))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/rebuild", s.authSvc.RequireRole(auth.RoleOperator, s.handleRebuildInstance))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/blank-iso-vm", s.authSvc.RequireRole(auth.RoleOperator, s.handleLaunchBlankISOVM))
+
+	// Phase 32: Automated Backup Checksum Verification, Test-Restore & Encrypted Backup Export
+	mux.HandleFunc("GET /api/v1/backups/verify-policies", s.authSvc.RequireRole(auth.RoleViewer, s.handleListBackupVerifyPolicies))
+	mux.HandleFunc("POST /api/v1/backups/verify-policies", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateBackupVerifyPolicy))
+	mux.HandleFunc("DELETE /api/v1/backups/verify-policies/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteBackupVerifyPolicy))
+	mux.HandleFunc("GET /api/v1/backups/verifications", s.authSvc.RequireRole(auth.RoleViewer, s.handleListBackupVerifications))
+	mux.HandleFunc("POST /api/v1/backups/verify-now", s.authSvc.RequireRole(auth.RoleOperator, s.handleRunBackupVerifyNow))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/backup/export-encrypted", s.authSvc.RequireRole(auth.RoleOperator, s.handleExportEncryptedBackup))
+
+	// Phase 33: Shared SSH Key & Script Library + Batch Execution
+	mux.HandleFunc("GET /api/v1/automation/ssh-keys", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAutomationSSHKeys))
+	mux.HandleFunc("POST /api/v1/automation/ssh-keys", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateAutomationSSHKey))
+	mux.HandleFunc("DELETE /api/v1/automation/ssh-keys/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteAutomationSSHKey))
+	mux.HandleFunc("POST /api/v1/automation/ssh-keys/{id}/deploy", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeployAutomationSSHKey))
+	mux.HandleFunc("GET /api/v1/automation/scripts", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAutomationScripts))
+	mux.HandleFunc("POST /api/v1/automation/scripts", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateAutomationScript))
+	mux.HandleFunc("DELETE /api/v1/automation/scripts/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteAutomationScript))
+	mux.HandleFunc("POST /api/v1/automation/scripts/{id}/execute", s.authSvc.RequireRole(auth.RoleOperator, s.handleExecuteAutomationScript))
+	mux.HandleFunc("GET /api/v1/automation/runs", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAutomationRuns))
+
+	// Phase 34: Monthly Traffic Quotas (GB/TB) & NAT Port Forwarding
+	mux.HandleFunc("GET /api/v1/traffic/quotas", s.authSvc.RequireRole(auth.RoleViewer, s.handleListTrafficQuotas))
+	mux.HandleFunc("PUT /api/v1/traffic/quotas", s.authSvc.RequireRole(auth.RoleOperator, s.handleSaveTrafficQuota))
+	mux.HandleFunc("DELETE /api/v1/traffic/quotas/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteTrafficQuota))
+	mux.HandleFunc("POST /api/v1/traffic/evaluate", s.authSvc.RequireRole(auth.RoleOperator, s.handleEvaluateTrafficQuotas))
+	mux.HandleFunc("GET /api/v1/port-forwards", s.authSvc.RequireRole(auth.RoleViewer, s.handleListPortForwards))
+	mux.HandleFunc("POST /api/v1/port-forwards", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreatePortForward))
+	mux.HandleFunc("DELETE /api/v1/port-forwards/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeletePortForward))
+
+	// Phase 35: 1-Click Self-Update (OTA) with SHA-256 Verification & Rollback
+	mux.HandleFunc("GET /api/v1/ops/ota/status", s.authSvc.RequireRole(auth.RoleAdmin, s.handleOTAStatus))
+	mux.HandleFunc("POST /api/v1/ops/ota/apply", s.authSvc.RequireRole(auth.RoleAdmin, s.handleOTAApply))
+	mux.HandleFunc("POST /api/v1/ops/ota/rollback", s.authSvc.RequireRole(auth.RoleAdmin, s.handleOTARollback))
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})

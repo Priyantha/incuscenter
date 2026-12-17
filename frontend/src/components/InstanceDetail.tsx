@@ -197,6 +197,40 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
     }
   };
 
+  const handleRebuildOS = async () => {
+    const alias = window.prompt(
+      `Rebuild "${inst.name}" from a fresh OS image (preserves instance name, IP, profiles & devices).\n\nEnter image alias (e.g. ubuntu/26.04, debian/13, alpine/3.21):`,
+      'ubuntu/26.04'
+    );
+    if (!alias || !alias.trim()) return;
+    if (!window.confirm(`WARNING: Rebuilding "${inst.name}" with "${alias.trim()}" will wipe its root filesystem (IP, name & profiles are preserved). Continue?`)) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch(
+        `/api/v1/hosts/${encodeURIComponent(snapshot.host.id)}/instances/${encodeURIComponent(inst.name)}/rebuild?project=${encodeURIComponent(inst.project)}`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            remote_alias: alias.trim(),
+            force_stop: true,
+            start_after: true,
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setNotice({ type: 'ok', text: `Instance "${inst.name}" rebuilt cleanly from ${data.image} (IP & profiles preserved).` });
+      onRefresh();
+    } catch (err) {
+      setNotice({ type: 'err', text: err instanceof Error ? err.message : 'Rebuild OS failed' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRename = async () => {
     const next = window.prompt(`Rename instance "${inst.name}" to:`, inst.name);
     if (!next || next.trim() === '' || next.trim() === inst.name) return;
@@ -592,6 +626,14 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 cursor-pointer"
             >
               <Edit3 className="w-3.5 h-3.5" /> Rename
+            </button>
+            <button
+              disabled={!canOperate || busy}
+              onClick={handleRebuildOS}
+              title="Reinstall OS from a new image while preserving instance name, IP, profiles, and devices"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-40 text-amber-800 cursor-pointer"
+            >
+              <RotateCw className="w-3.5 h-3.5" /> Rebuild OS
             </button>
             <button
               disabled={!canOperate || busy}

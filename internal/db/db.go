@@ -829,6 +829,135 @@ CREATE TABLE IF NOT EXISTS federation_providers (
 	last_heartbeat_at DATETIME,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS proxmox_imports (
+	id TEXT PRIMARY KEY,
+	filename TEXT NOT NULL,
+	source_format TEXT NOT NULL,
+	workload_type TEXT NOT NULL,
+	target_host_id TEXT NOT NULL DEFAULT '',
+	target_project TEXT NOT NULL DEFAULT 'default',
+	target_name TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'inspected',
+	message TEXT NOT NULL DEFAULT '',
+	preview_json TEXT NOT NULL DEFAULT '{}',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	finished_at DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS backup_verify_policies (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	interval_hours INTEGER NOT NULL DEFAULT 168,
+	test_restore INTEGER NOT NULL DEFAULT 1,
+	target_pool TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_run_at DATETIME,
+	last_status TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS backup_verifications (
+	id TEXT PRIMARY KEY,
+	policy_id TEXT NOT NULL DEFAULT '',
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	backup_name TEXT NOT NULL DEFAULT '',
+	sha256 TEXT NOT NULL DEFAULT '',
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	archive_entries INTEGER NOT NULL DEFAULT 0,
+	integrity_ok INTEGER NOT NULL DEFAULT 0,
+	test_restore INTEGER NOT NULL DEFAULT 0,
+	restore_ok INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'running',
+	message TEXT NOT NULL DEFAULT '',
+	started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	finished_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_backup_verifications_started ON backup_verifications(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS automation_ssh_keys (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	public_key TEXT NOT NULL,
+	fingerprint TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS automation_scripts (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	interpreter TEXT NOT NULL DEFAULT '/bin/sh',
+	body TEXT NOT NULL,
+	timeout_sec INTEGER NOT NULL DEFAULT 300,
+	created_by TEXT NOT NULL DEFAULT '',
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	ref_id TEXT NOT NULL DEFAULT '',
+	ref_name TEXT NOT NULL DEFAULT '',
+	target_count INTEGER NOT NULL DEFAULT 0,
+	success_count INTEGER NOT NULL DEFAULT 0,
+	failure_count INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'running',
+	results_json TEXT NOT NULL DEFAULT '[]',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	finished_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_created ON automation_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS traffic_quotas (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	monthly_gb INTEGER NOT NULL DEFAULT 1000,
+	direction TEXT NOT NULL DEFAULT 'both' CHECK(direction IN ('both', 'egress', 'ingress')),
+	action TEXT NOT NULL DEFAULT 'warn' CHECK(action IN ('warn', 'stop', 'throttle')),
+	throttle_mbit INTEGER NOT NULL DEFAULT 10,
+	warn_percent INTEGER NOT NULL DEFAULT 80,
+	enforced_month TEXT NOT NULL DEFAULT '',
+	warned_month TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(host_id, project, instance_name)
+);
+
+CREATE TABLE IF NOT EXISTS traffic_usage (
+	month TEXT NOT NULL,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	rx_bytes DOUBLE PRECISION NOT NULL DEFAULT 0,
+	tx_bytes DOUBLE PRECISION NOT NULL DEFAULT 0,
+	last_ts INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(month, host_id, project, instance_name)
+);
+
+CREATE TABLE IF NOT EXISTS port_forwards (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	protocol TEXT NOT NULL DEFAULT 'tcp' CHECK(protocol IN ('tcp', 'udp')),
+	host_port INTEGER NOT NULL,
+	guest_port INTEGER NOT NULL,
+	listen_address TEXT NOT NULL DEFAULT '0.0.0.0',
+	description TEXT NOT NULL DEFAULT '',
+	device_name TEXT NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(host_id, protocol, listen_address, host_port)
+);
 `
 
 func migrate(conn *sql.DB) error {
