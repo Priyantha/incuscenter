@@ -9,6 +9,7 @@
 #   sudo bash scripts/lab-3node-incus.sh down    # Cleanly remove all 3 lab VMs & iclab0
 
 set -euo pipefail
+exec </dev/null
 
 NET_NAME="iclab0"
 SUBNET_PREFIX="10.239.99"
@@ -68,11 +69,11 @@ EOF
 cmd_up() {
   require_root
   echo "==> 1. Creating isolated lab bridge ${NET_NAME} (${SUBNET_PREFIX}.1/24)..."
-  if ! incus network show "$NET_NAME" >/dev/null 2>&1; then
+  if ! incus network show "$NET_NAME" </dev/null >/dev/null 2>&1; then
     incus network create "$NET_NAME" \
       ipv4.address="${SUBNET_PREFIX}.1/24" \
       ipv4.nat=true \
-      ipv6.address=none
+      ipv6.address=none </dev/null
   fi
 
   echo "==> 2. Launching 3 nested-virtualization KVM VMs on pool '${POOL_NAME}'..."
