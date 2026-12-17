@@ -30,14 +30,14 @@ require_root() {
 
 wait_agent() {
   local vm="$1"
-  echo "  Waiting for Incus agent inside ${vm}..."
+  echo "  Waiting for Incus agent & IPv4 inside ${vm}..."
   for _ in $(seq 1 60); do
-    if incus exec "$vm" -- true >/dev/null 2>&1; then
+    if incus exec "$vm" -- sh -c "ip -4 addr show | grep -q 'inet ${SUBNET_PREFIX}\.'" >/dev/null 2>&1; then
       return 0
     fi
     sleep 2
   done
-  echo "ERROR: Timed out waiting for ${vm} agent" >&2
+  echo "ERROR: Timed out waiting for ${vm} agent/IPv4" >&2
   return 1
 }
 
@@ -74,6 +74,12 @@ cmd_up() {
       ipv4.address="${SUBNET_PREFIX}.1/24" \
       ipv4.nat=true \
       ipv6.address=none </dev/null
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+    echo "  UFW is active — allowing DHCP/DNS/forwarding on ${NET_NAME}..."
+    ufw allow in on "$NET_NAME" to any port 67 proto udp comment "incuscenter-lab" >/dev/null || true
+    ufw allow in on "$NET_NAME" to any port 53 comment "incuscenter-lab" >/dev/null || true
+    ufw route allow in on "$NET_NAME" comment "incuscenter-lab" >/dev/null || true
   fi
 
   echo "==> 2. Launching 3 nested-virtualization KVM VMs on pool '${POOL_NAME}'..."
@@ -186,6 +192,11 @@ cmd_down() {
   done
   if incus network show "$NET_NAME" >/dev/null 2>&1; then
     incus network delete "$NET_NAME"
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+    ufw delete allow in on "$NET_NAME" to any port 67 proto udp >/dev/null 2>&1 || true
+    ufw delete allow in on "$NET_NAME" to any port 53 >/dev/null 2>&1 || true
+    ufw route delete allow in on "$NET_NAME" >/dev/null 2>&1 || true
   fi
   echo "==> Lab completely removed. Production workloads untouched."
 }
