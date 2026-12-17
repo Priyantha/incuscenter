@@ -88,7 +88,7 @@ cmd_up() {
         -c limits.memory=4GiB \
         -c security.secureboot=false \
         -d root,size=30GiB
-      incus config device override "$vm" eth0 ipv4.address="$ip"
+      incus config device set "$vm" eth0 ipv4.address="$ip"
       incus start "$vm"
     else
       echo "  ${vm} already exists — ensuring it is started..."
