@@ -48,6 +48,18 @@ func (s *Server) handleMigrationExecute(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Enforce unified affinity & placement policies before executing migration.
+	if snaps, sErr := s.collector.GetAllSnapshots(r.Context()); sErr == nil {
+		tgtName := req.TargetName
+		if tgtName == "" {
+			tgtName = req.InstanceName
+		}
+		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, req.TargetHostID, tgtName); !allowed {
+			writeError(w, http.StatusConflict, reason)
+			return
+		}
+	}
+
 	action := "instance.migrate"
 	if !req.DeleteSource {
 		action = "instance.copy"

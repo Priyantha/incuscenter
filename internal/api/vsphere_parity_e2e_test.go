@@ -1,0 +1,149 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"incuscenter/internal/auth"
+)
+
+func TestPhase2VSphereParityE2E(t *testing.T) {
+	srv, authSvc, handler, cleanup := newTestAPIServer(t, "vsphere_parity_e2e")
+	defer cleanup()
+	ctx := context.Background()
+
+	if err := srv.collector.SeedDemoHosts(ctx); err != nil {
+		t.Fatalf("seed demo hosts: %v", err)
+	}
+	hosts, _ := srv.collector.ListHosts(ctx)
+	if len(hosts) < 2 {
+		t.Fatalf("expected at least 2 demo hosts, got %d", len(hosts))
+	}
+	hostA, hostB := hosts[0].ID, hosts[1].ID
+	srv.collector.PollHost(ctx, hostA)
+	srv.collector.PollHost(ctx, hostB)
+
+	adminUser, _ := authSvc.CreateUser(ctx, "admin", "Admin", "Secret1234!", auth.RoleAdmin)
+	adminTok, _, _ := authSvc.IssueSession(ctx, adminUser, "127.0.0.1", "test")
+
+	viewerUser, _ := authSvc.CreateUser(ctx, "scoped-viewer", "Viewer", "Secret1234!", auth.RoleViewer)
+	viewerTok, _, _ := authSvc.IssueSession(ctx, viewerUser, "127.0.0.1", "test")
+
+	doAs := func(tok, method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok})
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Native Incus cluster.rebalance.* config round-trip
+	rr := doAs(adminTok, http.MethodPut, "/api/v1/hosts/"+hostA+"/cluster/rebalance-config", map[string]any{
+		"interval":  "60",
+		"threshold": "15",
+		"batch":     "2",
+		"cooldown":  "5m",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("put cluster rebalance config failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = doAs(adminTok, http.MethodGet, "/api/v1/hosts/"+hostA+"/cluster/rebalance-config", nil)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"cluster.rebalance.interval":"60"`) {
+		t.Fatalf("get cluster rebalance config mismatch: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 2. Affinity / Anti-Affinity Enforcement on CreateInstance
+	rr = doAs(adminTok, http.MethodPost, "/api/v1/ops/placement-affinity", map[string]any{
+		"name":      "Forbid db-protected on hostA",
+		"kind":      "host_anti_affinity",
+		"instances": []string{"db-protected"},
+		"host_ids":  []string{hostA},
+		"enforced":  true,
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create affinity rule failed: %d %s", rr.Code, rr.Body.String())
+	}
+	// Attempting to create db-protected on forbidden hostA MUST return 409 Conflict!
+	rr = doAs(adminTok, http.MethodPost, "/api/v1/hosts/"+hostA+"/instances", map[string]any{
+		"name":         "db-protected",
+		"project":      "default",
+		"type":         "container",
+		"source_type":  "remote",
+		"remote_alias": "ubuntu/26.04",
+	})
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on forbidden hostA placement, got %d %s", rr.Code, rr.Body.String())
+	}
+	// Creating db-protected on permitted hostB MUST succeed!
+	rr = doAs(adminTok, http.MethodPost, "/api/v1/hosts/"+hostB+"/instances", map[string]any{
+		"name":         "db-protected",
+		"project":      "default",
+		"type":         "container",
+		"source_type":  "remote",
+		"remote_alias": "ubuntu/26.04",
+	})
+	if rr.Code != http.StatusCreated && rr.Code != http.StatusOK && rr.Code != http.StatusAccepted {
+		t.Fatalf("expected allowed placement on hostB to succeed, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. N+1 HA Admission Control + Maintenance Evacuate Gate
+	rr = doAs(adminTok, http.MethodGet, "/api/v1/ha/admission-control", nil)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"simulations"`) {
+		t.Fatalf("get HA admission control failed: %d %s", rr.Code, rr.Body.String())
+	}
+	// Set an aggressive 80% reserve so survivors cannot absorb hostA, and verify evacuate is BLOCKED (409)!
+	rr = doAs(adminTok, http.MethodPut, "/api/v1/ha/admission-control/config", map[string]any{
+		"reserved_host_failures": 1,
+		"cpu_reserve_pct":        80,
+		"ram_reserve_pct":        80,
+		"enforce_on_evacuate":    true,
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("save HA admission config failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = doAs(adminTok, http.MethodPost, "/api/v1/hosts/"+hostA+"/cluster/members/node1/state", map[string]any{
+		"action": "evacuate",
+	})
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict blocking evacuate under insufficient N+1 reserve, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 4. Scoped Object Permissions (user_grants): global viewer denied until granted operator on hostA/default
+	rr = doAs(viewerTok, http.MethodPost, "/api/v1/hosts/"+hostA+"/instances/app-web/state", map[string]any{
+		"project": "default",
+		"action":  "restart",
+	})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for global viewer without grant, got %d %s", rr.Code, rr.Body.String())
+	}
+	_, err := srv.db.ExecContext(ctx, `INSERT INTO user_grants (user_id, host_id, project, role) VALUES (?, ?, 'default', 'operator')`, viewerUser.ID, hostA)
+	if err != nil {
+		t.Fatalf("insert user grant: %v", err)
+	}
+	// Now allowed on hostA/default...
+	rr = doAs(viewerTok, http.MethodPost, "/api/v1/hosts/"+hostA+"/instances/app-web/state", map[string]any{
+		"project": "default",
+		"action":  "restart",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for viewer with scoped operator grant on hostA, got %d %s", rr.Code, rr.Body.String())
+	}
+	// ...still 403 Forbidden on hostB!
+	rr = doAs(viewerTok, http.MethodPost, "/api/v1/hosts/"+hostB+"/instances/app-web/state", map[string]any{
+		"project": "default",
+		"action":  "restart",
+	})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on ungranted hostB, got %d %s", rr.Code, rr.Body.String())
+	}
+}

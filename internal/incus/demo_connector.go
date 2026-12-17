@@ -30,6 +30,7 @@ type DemoConnector struct {
 	incusOSLogging map[string]any
 	incusOSNetwork map[string]any
 	incusOSApps    []IncusOSApplication
+	demoServerCfg  map[string]string
 }
 
 type demoCounterState struct {
@@ -1353,4 +1354,33 @@ func (d *DemoConnector) UploadISOVolume(_ context.Context, pool, name string, r 
 		Config:      map[string]string{"size": fmt.Sprintf("%d", n)},
 	})
 	return d.newOperationLocked("Uploading ISO "+name+" to pool "+pool, "Success"), nil
+}
+
+// GetServerConfig returns simulated /1.0 server configuration including native cluster.rebalance.* defaults.
+func (d *DemoConnector) GetServerConfig(_ context.Context) (map[string]string, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := map[string]string{
+		"cluster.rebalance.batch":     "1",
+		"cluster.rebalance.cooldown":  "10m",
+		"cluster.rebalance.interval":  "0",
+		"cluster.rebalance.threshold": "20",
+	}
+	for k, v := range d.demoServerCfg {
+		out[k] = v
+	}
+	return out, nil
+}
+
+// PatchServerConfig persists simulated /1.0 server config updates in memory on the DemoConnector.
+func (d *DemoConnector) PatchServerConfig(_ context.Context, updates map[string]string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.demoServerCfg == nil {
+		d.demoServerCfg = map[string]string{}
+	}
+	for k, v := range updates {
+		d.demoServerCfg[k] = v
+	}
+	return nil
 }

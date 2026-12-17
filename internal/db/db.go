@@ -1003,6 +1003,28 @@ CREATE TABLE IF NOT EXISTS host_overcommit_policies (
 	notes TEXT NOT NULL DEFAULT '',
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS placement_affinity_rules (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	kind TEXT NOT NULL CHECK(kind IN ('vm_affinity', 'vm_anti_affinity', 'host_affinity', 'host_anti_affinity')),
+	instances_json TEXT NOT NULL DEFAULT '[]',
+	host_ids_json TEXT NOT NULL DEFAULT '[]',
+	enforced INTEGER NOT NULL DEFAULT 1,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	notes TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ha_admission_config (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	reserved_host_failures INTEGER NOT NULL DEFAULT 1,
+	cpu_reserve_pct INTEGER NOT NULL DEFAULT 15,
+	ram_reserve_pct INTEGER NOT NULL DEFAULT 15,
+	enforce_on_create INTEGER NOT NULL DEFAULT 0,
+	enforce_on_evacuate INTEGER NOT NULL DEFAULT 1,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {

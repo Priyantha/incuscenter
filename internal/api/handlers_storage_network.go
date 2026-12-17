@@ -324,6 +324,12 @@ func (s *Server) handleClusterMemberState(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "action must be 'evacuate' or 'restore'")
 		return
 	}
+	if req.Action == "evacuate" {
+		if ok, reason := s.checkAdmissionForEvacuation(r.Context(), hostID); !ok {
+			writeError(w, http.StatusConflict, reason)
+			return
+		}
+	}
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())

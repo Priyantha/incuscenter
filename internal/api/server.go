@@ -121,7 +121,7 @@ func (s *Server) Handler() http.Handler {
 	// Inventory & instances
 	mux.HandleFunc("GET /api/v1/inventory", s.authSvc.RequireRole(auth.RoleViewer, s.handleInventory))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetInstance))
-	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/state", s.authSvc.RequireRole(auth.RoleOperator, s.handleInstanceState))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/state", s.authSvc.RequireRole(auth.RoleViewer, s.handleInstanceState))
 	mux.HandleFunc("PUT /api/v1/hosts/{id}/instances/{name}/config", s.authSvc.RequireRole(auth.RoleOperator, s.handleInstanceConfig))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/instances/{name}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteInstance))
 
@@ -474,6 +474,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/tenant/instances/{hostId}/{name}/resize", s.authSvc.RequireTenantOrRole(auth.RoleOperator, false, s.handleTenantResizeInstance))
 	mux.HandleFunc("GET /api/v1/ops/overcommit", s.authSvc.RequireRole(auth.RoleViewer, s.handleListHostOvercommit))
 	mux.HandleFunc("PUT /api/v1/ops/overcommit/{hostId}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveHostOvercommit))
+
+	// vSphere-Parity: Native cluster.rebalance.*, Affinity/Anti-Affinity Rules & N+1 HA Admission Control
+	mux.HandleFunc("GET /api/v1/hosts/{id}/cluster/rebalance-config", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetClusterRebalanceConfig))
+	mux.HandleFunc("PUT /api/v1/hosts/{id}/cluster/rebalance-config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateClusterRebalanceConfig))
+	mux.HandleFunc("GET /api/v1/ops/placement-affinity", s.authSvc.RequireRole(auth.RoleViewer, s.handleListPlacementAffinityRules))
+	mux.HandleFunc("POST /api/v1/ops/placement-affinity", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreatePlacementAffinityRule))
+	mux.HandleFunc("DELETE /api/v1/ops/placement-affinity/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeletePlacementAffinityRule))
+	mux.HandleFunc("GET /api/v1/ha/admission-control", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetHAAdmissionControl))
+	mux.HandleFunc("PUT /api/v1/ha/admission-control/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveHAAdmissionConfig))
 
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
@@ -1004,6 +1013,10 @@ func (s *Server) handleInstanceState(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Project == "" {
 		req.Project = "default"
+	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, req.Project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
 	}
 	allowed := map[string]bool{"start": true, "stop": true, "restart": true, "freeze": true, "unfreeze": true}
 	if !allowed[req.Action] {

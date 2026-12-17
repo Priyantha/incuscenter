@@ -862,3 +862,32 @@ func writeAuthError(w http.ResponseWriter, status int, msg string) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
+
+// HasObjectRole evaluates whether user satisfies minRole on (hostID, project) by combining their global role
+// with any explicit per-host / per-project RBAC overrides in user_grants.
+func (s *Service) HasObjectRole(ctx context.Context, user *User, hostID, project string, minRole Role) bool {
+	if user == nil || !user.IsActive {
+		return false
+	}
+	if RoleLevel(user.Role) >= RoleLevel(minRole) {
+		return true
+	}
+	if project == "" {
+		project = "default"
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT role FROM user_grants
+		WHERE user_id = ? AND (host_id = ? OR host_id = '*') AND (project = ? OR project = '*')
+	`, user.ID, hostID, project)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var granted string
+		if rows.Scan(&granted) == nil && RoleLevel(Role(granted)) >= RoleLevel(minRole) {
+			return true
+		}
+	}
+	return false
+}

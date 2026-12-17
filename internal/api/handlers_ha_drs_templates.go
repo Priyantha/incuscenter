@@ -427,9 +427,14 @@ func (s *Server) handleCPUEVCMatrix(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDRSRebalance(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	var req struct {
-		DryRun bool `json:"dry_run"`
+		DryRun bool   `json:"dry_run"`
+		Mode   string `json:"mode"` // "auto" (default: live for stateful VMs, cold otherwise), "live", or "cold"
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	reqMode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if reqMode != "live" && reqMode != "cold" {
+		reqMode = "auto"
+	}
 
 	snaps, _ := s.collector.GetAllSnapshots(r.Context())
 	type hostLoad struct {
@@ -452,12 +457,14 @@ func (s *Server) handleDRSRebalance(w http.ResponseWriter, r *http.Request) {
 		TargetHostName string  `json:"target_host_name"`
 		Project        string  `json:"project"`
 		InstanceName   string  `json:"instance_name"`
+		Mode           string  `json:"mode"` // "live" or "cold"
 		Reason         string  `json:"reason"`
 		SourceMemPct   float64 `json:"source_mem_pct"`
 		TargetMemPct   float64 `json:"target_mem_pct"`
 		TaskID         string  `json:"task_id,omitempty"`
 	}
 	proposals := []proposal{}
+	skipped := []string{}
 	if len(loads) >= 2 {
 		// Find highest and lowest loaded hosts
 		maxIdx, minIdx := 0, 0
@@ -476,6 +483,23 @@ func (s *Server) handleDRSRebalance(w http.ResponseWriter, r *http.Request) {
 				if inst.Status != "Running" || inst.Protected {
 					continue
 				}
+				// Enforce unified affinity & placement policies BEFORE proposing or executing!
+				if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, dst.snap.Host.ID, inst.Name); !allowed {
+					skipped = append(skipped, fmt.Sprintf("%s: %s", inst.Name, reason))
+					continue
+				}
+				isStatefulVM := inst.Type == "virtual-machine" && strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true")
+				chosenMode := migrate.ModeCold
+				if reqMode == "live" {
+					if !isStatefulVM {
+						skipped = append(skipped, fmt.Sprintf("%s: skipped in live-only mode (requires VM with migration.stateful=true)", inst.Name))
+						continue
+					}
+					chosenMode = migrate.ModeLive
+				} else if reqMode == "auto" && isStatefulVM {
+					chosenMode = migrate.ModeLive
+				}
+
 				targetPool := "default"
 				if len(dst.snap.StoragePools) > 0 {
 					targetPool = dst.snap.StoragePools[0].Name
@@ -487,7 +511,8 @@ func (s *Server) handleDRSRebalance(w http.ResponseWriter, r *http.Request) {
 					TargetHostName: dst.snap.Host.Name,
 					Project:        inst.Project,
 					InstanceName:   inst.Name,
-					Reason:         fmt.Sprintf("Memory imbalance %.1f%% vs %.1f%% (Δ %.1f%%)", src.memPct, dst.memPct, src.memPct-dst.memPct),
+					Mode:           string(chosenMode),
+					Reason:         fmt.Sprintf("Memory imbalance %.1f%% vs %.1f%% (Δ %.1f%%) · mode=%s", src.memPct, dst.memPct, src.memPct-dst.memPct, chosenMode),
 					SourceMemPct:   math.Round(src.memPct*10) / 10,
 					TargetMemPct:   math.Round(dst.memPct*10) / 10,
 				}
@@ -503,7 +528,7 @@ func (s *Server) handleDRSRebalance(w http.ResponseWriter, r *http.Request) {
 							TargetProject: inst.Project,
 							TargetName:    inst.Name,
 							TargetPool:    targetPool,
-							Mode:          migrate.ModeCold,
+							Mode:          chosenMode,
 							DeleteSource:  true,
 							StartTarget:   true,
 						}
@@ -527,9 +552,9 @@ func (s *Server) handleDRSRebalance(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !req.DryRun && len(proposals) > 0 {
-		s.authSvc.RecordAudit(r.Context(), actor, "drs.rebalance.execute", "fleet", "drs", "success", map[string]any{"moves": len(proposals)})
+		s.authSvc.RecordAudit(r.Context(), actor, "drs.rebalance.execute", "fleet", "drs", "success", map[string]any{"moves": len(proposals), "mode": reqMode})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"dry_run": req.DryRun, "proposals": proposals})
+	writeJSON(w, http.StatusOK, map[string]any{"dry_run": req.DryRun, "mode": reqMode, "proposals": proposals, "skipped": skipped})
 }
 
 // --- HA01, HA02, HA07, HA08, HA09: High Availability, Redfish Fencing, Proactive HA & Control Plane HA ---
@@ -769,10 +794,32 @@ func (s *Server) handleHAProactiveCheck(w http.ResponseWriter, r *http.Request) 
 			if strings.EqualFold(tel.Health, "Warning") || strings.EqualFold(tel.Health, "Critical") {
 				act = "Hardware degradation detected — recommend proactive evacuation"
 				if pe != 0 {
-					if conn, _, cErr := s.collector.GetConnector(r.Context(), hID); cErr == nil {
-						if members, mErr := conn.ListClusterMembers(r.Context()); mErr == nil && len(members) > 0 {
-							_, _ = conn.SetClusterMemberState(r.Context(), members[0].ServerName, "evacuate")
-							act = "Proactive evacuation triggered via cluster member evacuate"
+					// Check N+1 HA Admission Control reserve before proactive evacuation!
+					if okEvac, evacReason := s.checkAdmissionForEvacuation(r.Context(), hID); !okEvac {
+						act = "Proactive evacuation blocked by HA Admission Control: " + evacReason
+					} else if conn, hostRec, cErr := s.collector.GetConnector(r.Context(), hID); cErr == nil && hostRec != nil {
+						// Match the EXACT cluster member corresponding to this host (never guess members[0]).
+						targetMember := ""
+						if info, iErr := conn.GetServerInfo(r.Context()); iErr == nil && info != nil && info.Environment.ServerName != "" {
+							targetMember = info.Environment.ServerName
+						}
+						if members, mErr := conn.ListClusterMembers(r.Context()); mErr == nil {
+							matched := ""
+							for _, m := range members {
+								if (targetMember != "" && m.ServerName == targetMember) || m.ServerName == hostRec.Name {
+									matched = m.ServerName
+									break
+								}
+							}
+							if matched != "" {
+								if _, eErr := conn.SetClusterMemberState(r.Context(), matched, "evacuate"); eErr != nil {
+									act = "Proactive evacuation failed: " + eErr.Error()
+								} else {
+									act = fmt.Sprintf("Proactive evacuation triggered for explicitly matched cluster member %q", matched)
+								}
+							} else {
+								act = fmt.Sprintf("Proactive evacuation skipped: host %q does not match any Incus cluster member", hostRec.Name)
+							}
 						}
 					}
 				}

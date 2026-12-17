@@ -38,6 +38,7 @@ type VMInfo struct {
 	NumCPU       int32   `json:"num_cpu"`
 	MemoryMB     int32   `json:"memory_mb"`
 	Firmware     string  `json:"firmware"`
+	DiskCount    int     `json:"disk_count"`
 	TotalDiskGiB float64 `json:"total_disk_gib"`
 	Annotation   string  `json:"annotation"`
 }
@@ -137,8 +138,19 @@ func ExportPrimaryVMDK(ctx context.Context, cfg SourceConfig, vmMoRef, destPath 
 	}
 
 	fw := "bios"
-	if vmMO.Config != nil && vmMO.Config.Firmware != "" {
-		fw = vmMO.Config.Firmware
+	diskCount := 0
+	if vmMO.Config != nil {
+		if vmMO.Config.Firmware != "" {
+			fw = vmMO.Config.Firmware
+		}
+		for _, dev := range vmMO.Config.Hardware.Device {
+			if _, ok := dev.(*types.VirtualDisk); ok {
+				diskCount++
+			}
+		}
+	}
+	if diskCount > 1 {
+		return nil, fmt.Errorf("VM %q has %d virtual disks; direct single-disk VMDK migration is blocked to prevent silent loss of secondary data disks — export secondary disks separately or convert via OVF/OVA", vmMO.Summary.Config.Name, diskCount)
 	}
 	info := &VMInfo{
 		MoRef:      vmMoRef,
@@ -148,6 +160,7 @@ func ExportPrimaryVMDK(ctx context.Context, cfg SourceConfig, vmMoRef, destPath 
 		NumCPU:     vmMO.Summary.Config.NumCpu,
 		MemoryMB:   vmMO.Summary.Config.MemorySizeMB,
 		Firmware:   fw,
+		DiskCount:  diskCount,
 	}
 
 	progress(10, fmt.Sprintf("Opening vSphere HttpNfcLease for %s...", info.Name))

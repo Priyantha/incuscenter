@@ -214,3 +214,23 @@ func (c *HTTPConnector) ImportImageStream(ctx context.Context, project, contentT
 	}
 	return nil, nil
 }
+
+// GetServerConfig reads the Incus daemon's top-level /1.0 config map (including cluster.rebalance.* settings).
+func (c *HTTPConnector) GetServerConfig(ctx context.Context) (map[string]string, error) {
+	var resp struct {
+		Config map[string]string `json:"config"`
+	}
+	if _, _, err := c.doJSON(ctx, http.MethodGet, "/1.0", nil, "", &resp); err != nil {
+		return nil, err
+	}
+	if resp.Config == nil {
+		resp.Config = map[string]string{}
+	}
+	return resp.Config, nil
+}
+
+// PatchServerConfig updates Incus daemon /1.0 config keys (e.g. cluster.rebalance.*).
+func (c *HTTPConnector) PatchServerConfig(ctx context.Context, updates map[string]string) error {
+	_, _, err := c.doJSON(ctx, http.MethodPatch, "/1.0", map[string]any{"config": updates}, "", nil)
+	return err
+}
