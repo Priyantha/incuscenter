@@ -16,12 +16,16 @@ All screenshots below were taken in the built-in demo mode with simulated hosts 
 
 | | |
 |---|---|
-| ![Datacenter overview](docs/screenshots/01-datacenter-overview.png) | ![Interactive topology](docs/screenshots/02-topology.png) |
-| **Datacenter overview** across all managed hosts | **Interactive topology** of networks, workloads and volumes |
+| ![Datacenter overview](docs/screenshots/01-datacenter-overview.png) | ![Interactive topology (Dark Mode)](docs/screenshots/02-topology.png) |
+| **Datacenter overview** across all managed hosts | **Interactive topology (Dark Mode)** of networks, workloads and volumes |
 | ![Host monitoring](docs/screenshots/03-host-monitoring.png) | ![Workloads](docs/screenshots/04-workloads.png) |
 | **Performance telemetry**: CPU, memory, disk IOPS and network | **Workloads**: LXC containers, OCI applications and VMs |
 | ![Storage](docs/screenshots/05-storage.png) | ![Networks](docs/screenshots/06-networks.png) |
 | **Storage**: volumes, usage vs. quota, S3 buckets | **Networks**: bridges, OVN, forwards, ACLs, peers, load balancers, BGP |
+| ![Multi-Tenancy & Self-Service Catalog](docs/screenshots/08-tenants-catalog.png) | ![Metering, Live Cost Estimator & Billing](docs/screenshots/09-metering-billing.png) |
+| **Multi-Tenancy & Catalog**: isolated Incus projects, hard quotas & tenant accounts | **Metering & Billing**: rate cards, live cost estimator, hourly ledger & PDF invoices |
+| ![11-Channel Notifications & Inbox](docs/screenshots/10-notifications-channels.png) | ![Federation Hub & Enterprise Integrations](docs/screenshots/11-federation-hub.png) |
+| **Alerts & 11-Channel Notifications**: in-app inbox, quiet hours & delivery channels | **Enterprise Integrations & Federation**: Hub/Provider mode with Ed25519/EdDSA JWTs |
 
 ![OCI and Compose](docs/screenshots/07-oci-compose.png)
 
@@ -54,10 +58,14 @@ All screenshots below were taken in the built-in demo mode with simulated hosts 
 - **Networking & SDN:** Bridge & OVN networks, DHCP/IPAM leases, NAT port forwards, Network ACLs, **OVN Network Peers**, **OVN Load Balancers**, and **Host/Network BGP** configuration.
 - **Optional Protocol-Native Adapters:** Real API clients (no stubs) for **DMTF Redfish 1.x BMC**, **Kubernetes REST API**, **TrueNAS SCALE v2.0**, **LINSTOR v1**, and **Ceph Dashboard**.
 
-### Security, Governance & Appliance Ops
-- **Authentication & RBAC:** Local Argon2id accounts, **OIDC / OAuth2 SSO (PKCE)**, Admin/Operator/Viewer roles, active session revocation, effective permissions matrix, and immutable audit trail.
-- **Self-Backup:** Consistent online SQLite backup (`VACUUM INTO` + gzip) with 1-click download or automated scheduled uploads to Local/NFS mount, remote SSH/SFTP, or S3-compatible object storage (SigV4).
-- **Automation & IaC:** Built-in interactive REST API Explorer, OpenTofu/Terraform HCL & `incus` CLI export, Self-Service Blueprint Catalog, and vApps ordered start/stop.
+### Security, Multi-Tenancy, Billing & Federation
+- **Authentication, 2FA & RBAC:** Local Argon2id accounts, **built-in TOTP 2FA (RFC 6238)** with QR setup, 8 single-use recovery codes & admin enforcement policy, **OIDC / OAuth2 SSO (PKCE)**, scoped API tokens, active session revocation, and immutable audit trail.
+- **Hard Multi-Tenancy & Self-Service Cloud Portal:** Default-deny tenant isolation (`tenant_admin`, `tenant_user`), auto-provisioned or bound Incus projects, hard resource quotas, **VPS / IaaS / CaaS / PaaS Service Catalog**, team invitations (`/?invite=...`), and per-tenant OIDC.
+- **Hourly Usage Metering & Billing:** Idempotent hourly usage ledger, configurable rate cards, **Live Cost Estimator**, CSV exports, and **printable HTML/PDF invoices**.
+- **Optional Federation (Hub / Provider Mode):** Connect independent IncusCenter deployments using Ed25519 keypairs and signed EdDSA JWT heartbeats.
+- **11-Channel Notification Engine & UX:** Outbox dispatcher with retries & UTC quiet hours for SMTP, Webhook (HMAC-SHA256), Discord, Slack, Teams, Telegram, Matrix, Rocket.Chat, Gotify, ntfy, and Pushover, plus an in-app inbox, **`Ctrl+K` Command Palette**, **Light/Dark Mode**, and **interactive host firewall manager** (`ufw`, `firewalld`, `nftables`).
+- **Migration & Interoperability:** Direct **VMware ESXi / vCenter → Incus VM migrator** (`govmomi`), **Canonical LXD host support**, and bidirectional **LXD ↔ Incus** streaming migration.
+- **Self-Backup & Automation:** Consistent online SQLite backup (`VACUUM INTO` + gzip) with scheduled uploads to Local/NFS, SSH/SFTP, or S3, plus OpenTofu/Terraform HCL export and vApps.
 
 ---
 
