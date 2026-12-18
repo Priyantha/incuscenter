@@ -584,6 +584,18 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
                         )}
                       </div>
                     ))}
+                    {(h.details?.realized || []).map((r: any, i: number) => (
+                      <div key={`realized-${i}`} className="my-2 rounded bg-slate-50 p-2 dark:bg-slate-800 tabular-nums">
+                        <strong>{r.project}/{r.instance_name} · measured result</strong>
+                        {r.status !== 'measured' ? <div>{r.reason}</div> : (
+                          <div>
+                            Expected {r.expected_iops_gain.toFixed(1)} IOPS · absolute gap {r.absolute_gap_before.toFixed(1)} → {r.absolute_gap_after.toFixed(1)} ({r.absolute_gain_iops.toFixed(1)}) ·
+                            relative {(r.relative_gap_before * 100).toFixed(1)}% → {(r.relative_gap_after * 100).toFixed(1)}% ·
+                            total IOPS {r.total_iops_before.toFixed(1)} → {r.total_iops_after.toFixed(1)} ({r.total_iops_change.toFixed(1)})
+                          </div>
+                        )}
+                      </div>
+                    ))}
                   </details>
                 ))}
               </div>

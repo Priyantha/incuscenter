@@ -19,21 +19,24 @@ import (
 
 // HostSnapshot holds the most recent inventory collected for a single Incus host.
 type HostSnapshot struct {
-	Host           incus.HostRecord      `json:"host"`
-	ServerInfo     *incus.ServerInfo     `json:"server_info,omitempty"`
-	Resources      *incus.HostResources  `json:"resources,omitempty"`
-	ClusterMembers []incus.ClusterMember `json:"cluster_members,omitempty"`
+	Host               incus.HostRecord      `json:"host"`
+	ServerInfo         *incus.ServerInfo     `json:"server_info,omitempty"`
+	Resources          *incus.HostResources  `json:"resources,omitempty"`
+	ClusterMembers     []incus.ClusterMember `json:"cluster_members,omitempty"`
 	Projects           []incus.Project       `json:"projects"`
 	IncompleteProjects []string              `json:"incomplete_projects,omitempty"`
 	Instances          []incus.Instance      `json:"instances"`
-	StoragePools  []incus.StoragePool   `json:"storage_pools"`
-	Volumes       []incus.StorageVolume `json:"volumes"`
-	Networks      []incus.Network       `json:"networks"`
-	Profiles      []incus.Profile       `json:"profiles"`
-	CollectedAt    *time.Time            `json:"collected_at,omitempty"`
-	Error          string                `json:"error,omitempty"`
-	IsIncusOS      bool                  `json:"is_incus_os,omitempty"`
-	IncusOSVersion string                `json:"incus_os_version,omitempty"`
+	StoragePools       []incus.StoragePool   `json:"storage_pools"`
+	Volumes            []incus.StorageVolume `json:"volumes"`
+	Networks           []incus.Network       `json:"networks"`
+	Profiles           []incus.Profile       `json:"profiles"`
+	CollectedAt        *time.Time            `json:"collected_at,omitempty"`
+	Error              string                `json:"error,omitempty"`
+	IsIncusOS          bool                  `json:"is_incus_os,omitempty"`
+	IncusOSVersion     string                `json:"incus_os_version,omitempty"`
+	// MetricsFailedMembers are online members whose /1.0/metrics?target= scrape
+	// failed this poll. Their IOPS are withheld instead of treated as zero.
+	MetricsFailedMembers []string `json:"metrics_failed_members,omitempty"`
 }
 
 // MetricPoint is a single time-series data point returned to the UI.
@@ -613,20 +616,20 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 	}
 
 	snap := &HostSnapshot{
-		Host:           *h,
-		ServerInfo:     info,
-		Resources:      resources,
-		ClusterMembers: clusterMembers,
+		Host:               *h,
+		ServerInfo:         info,
+		Resources:          resources,
+		ClusterMembers:     clusterMembers,
 		Projects:           projects,
 		IncompleteProjects: incompleteProjects,
-		IsIncusOS:      isIncusOS,
-		IncusOSVersion: incusOSVer,
-		Instances:    instances,
-		StoragePools: pools,
-		Volumes:      allVolumes,
-		Networks:     networks,
-		Profiles:     profiles,
-		CollectedAt:  &now,
+		IsIncusOS:          isIncusOS,
+		IncusOSVersion:     incusOSVer,
+		Instances:          instances,
+		StoragePools:       pools,
+		Volumes:            allVolumes,
+		Networks:           networks,
+		Profiles:           profiles,
+		CollectedAt:        &now,
 	}
 
 	m.mu.Lock()
@@ -635,31 +638,45 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 
 	// Collect and store Prometheus metrics into SQLite.
 	// On clustered Incus hosts, /1.0/metrics only emits metrics for the queried member unless ?target=<member> is passed.
-	var rawMetrics string
+	// Each member is parsed on its own. A workload that appears on two members during a live
+	// move keeps the counters of the member that inventory says owns it; the copies are not added.
+	var scrapes []metricScrape
+	var failedMembers []string
 	if len(clusterMembers) > 0 {
 		if targeter, ok := conn.(interface {
 			GetMetricsRawForTarget(context.Context, string) (string, error)
 		}); ok {
-			var sb strings.Builder
+			attempted := false
 			for _, cm := range clusterMembers {
 				if !strings.EqualFold(cm.Status, "Online") || strings.TrimSpace(cm.ServerName) == "" {
 					continue
 				}
-				if part, mErr := targeter.GetMetricsRawForTarget(ctx, cm.ServerName); mErr == nil && part != "" {
-					sb.WriteString(part)
-					sb.WriteByte('\n')
+				attempted = true
+				part, mErr := targeter.GetMetricsRawForTarget(ctx, cm.ServerName)
+				if mErr != nil {
+					failedMembers = append(failedMembers, cm.ServerName)
+					log.Printf("collector: metrics for host %s member %s: %v", hostID, cm.ServerName, mErr)
+					continue
 				}
+				if part == "" {
+					continue
+				}
+				scrapes = append(scrapes, metricScrape{member: cm.ServerName, raw: part})
 			}
-			rawMetrics = sb.String()
+			if attempted {
+				m.mu.Lock()
+				snap.MetricsFailedMembers = failedMembers
+				m.mu.Unlock()
+			}
 		}
 	}
-	if rawMetrics == "" {
+	if len(scrapes) == 0 && len(failedMembers) == 0 {
 		if rm, err := conn.GetMetricsRaw(ctx); err == nil && rm != "" {
-			rawMetrics = rm
+			scrapes = append(scrapes, metricScrape{raw: rm})
 		}
 	}
-	if rawMetrics != "" {
-		m.ingestMetrics(ctx, hostID, now, resources, instances, pools, rawMetrics)
+	if len(scrapes) > 0 {
+		m.ingestMetrics(ctx, hostID, now, resources, instances, pools, scrapes)
 	}
 }
 
@@ -731,13 +748,62 @@ func (m *Manager) GetHostSnapshot(ctx context.Context, hostID string) (*HostSnap
 	}, nil
 }
 
-func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Time, res *incus.HostResources, instances []incus.Instance, pools []incus.StoragePool, raw string) {
-	parsed := incus.ParsePrometheusMetrics(raw)
+// metricScrape is one member's /1.0/metrics body. Member is empty for a standalone host.
+type metricScrape struct {
+	member string
+	raw    string
+}
+
+type parsedScrape struct {
+	member string
+	snaps  map[string]*incus.InstanceCounterSnapshot
+}
+
+// ownedCounter returns the series for the member that currently owns the workload.
+// Counters seen on any other member during a live move are ignored, never added.
+// An empty location is accepted only when exactly one member reported the workload.
+func ownedCounter(location, key string, scrapes []parsedScrape) (string, *incus.InstanceCounterSnapshot) {
+	location = strings.TrimSpace(location)
+	if location != "" {
+		for _, sc := range scrapes {
+			if strings.EqualFold(sc.member, location) {
+				if cur, ok := sc.snaps[key]; ok {
+					return sc.member, cur
+				}
+			}
+		}
+		return "", nil
+	}
+	var member string
+	var found *incus.InstanceCounterSnapshot
+	n := 0
+	for _, sc := range scrapes {
+		if cur, ok := sc.snaps[key]; ok {
+			n++
+			member = sc.member
+			found = cur
+		}
+	}
+	if n == 1 {
+		return member, found
+	}
+	return "", nil
+}
+
+func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Time, res *incus.HostResources, instances []incus.Instance, pools []incus.StoragePool, scrapes []metricScrape) {
+	parsed := make([]parsedScrape, 0, len(scrapes))
+	for _, sc := range scrapes {
+		parsed = append(parsed, parsedScrape{member: sc.member, snaps: incus.ParsePrometheusMetrics(sc.raw)})
+	}
 	ts := now.Unix()
 
 	instLookup := make(map[string]incus.Instance, len(instances))
 	for _, inst := range instances {
-		instLookup[inst.Project+"/"+inst.Name] = inst
+		proj := inst.Project
+		if proj == "" {
+			proj = "default"
+		}
+		instLookup[proj+"/"+inst.Name] = inst
 	}
 
 	m.mu.Lock()
@@ -752,21 +818,16 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 	var hostReadIOPS, hostWriteIOPS, hostReadBPS, hostWriteBPS, hostNetRx, hostNetTx float64
 	var hasDiskIOPS, hasDiskBPS, hasNet bool
 
-	for key, cur := range parsed {
-		inst, known := instLookup[key]
-		if len(instLookup) > 0 && !known {
-			continue
-		}
-		prev, hasPrev := prevMap[key]
-		prevMap[key] = prevCounterRecord{ts: now, snap: cur}
-
+	record := func(inst incus.Instance, member string, cur *incus.InstanceCounterSnapshot) {
+		key := cur.Project + "/" + cur.Name
+		prevKey := member + "/" + key
+		prev, hasPrev := prevMap[prevKey]
 		kind := inst.WorkloadKind
 		if kind == "" {
 			kind = incus.WorkloadContainer
 		}
-
 		var cpuPct, readIOPS, writeIOPS, readBPS, writeBPS, netRx, netTx *float64
-		if hasPrev {
+		if hasPrev && prev.snap != nil {
 			dt := now.Sub(prev.ts).Seconds()
 			if dt > 0.5 {
 				if cur.CPUSecondsTotal != nil && prev.snap.CPUSecondsTotal != nil {
@@ -822,7 +883,6 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 				}
 			}
 		}
-
 		var memUsed, memLimit, rootUsed *int64
 		if cur.MemTotalBytes != nil && cur.MemAvailBytes != nil {
 			u := *cur.MemTotalBytes - *cur.MemAvailBytes
@@ -845,7 +905,6 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 				rootUsed = &u
 			}
 		}
-
 		_, _ = m.db.ExecContext(ctx, `
 			INSERT INTO metric_samples_instance
 				(host_id, project, instance_name, workload_kind, ts, cpu_pct, mem_used_bytes, mem_limit_bytes,
@@ -853,6 +912,38 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, hostID, cur.Project, cur.Name, string(kind), ts, cpuPct, memUsed, memLimit,
 			readIOPS, writeIOPS, readBPS, writeBPS, netRx, netTx, rootUsed)
+	}
+
+	if len(instLookup) == 0 {
+		seen := map[string]int{}
+		for _, sc := range parsed {
+			for key := range sc.snaps {
+				seen[key]++
+			}
+		}
+		for key, n := range seen {
+			if n != 1 {
+				continue
+			}
+			for _, sc := range parsed {
+				if cur, ok := sc.snaps[key]; ok {
+					record(incus.Instance{Project: cur.Project, Name: cur.Name}, sc.member, cur)
+				}
+			}
+		}
+	} else {
+		for key, inst := range instLookup {
+			member, cur := ownedCounter(inst.Location, key, parsed)
+			if cur == nil {
+				continue
+			}
+			record(inst, member, cur)
+		}
+	}
+	for _, sc := range parsed {
+		for key, cur := range sc.snaps {
+			prevMap[sc.member+"/"+key] = prevCounterRecord{ts: now, snap: cur}
+		}
 	}
 	m.mu.Unlock()
 

@@ -169,7 +169,9 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 	cutoff := time.Now().UTC().Add(-10 * time.Minute).Unix()
 	if mRows, mErr := s.db.QueryContext(ctx, `
 		SELECT host_id, project, instance_name, AVG(COALESCE(disk_read_iops, 0) + COALESCE(disk_write_iops, 0))
-		FROM metric_samples_instance WHERE ts >= ? GROUP BY host_id, project, instance_name
+		FROM metric_samples_instance
+		WHERE ts >= ? AND (disk_read_iops IS NOT NULL OR disk_write_iops IS NOT NULL)
+		GROUP BY host_id, project, instance_name
 	`, cutoff); mErr != nil {
 		return storageDRSHistoryRecord{}, fmt.Errorf("read storage IOPS: %w", mErr)
 	} else {
@@ -187,6 +189,18 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 			return storageDRSHistoryRecord{}, err
 		}
 	}
+
+	var prior []balanceAction
+	var priorJSON string
+	if err := s.db.QueryRowContext(ctx, `SELECT details_json FROM storage_drs_run_history ORDER BY created_at DESC LIMIT 1`).Scan(&priorJSON); err == nil {
+		var prev struct {
+			Actions []balanceAction `json:"actions"`
+		}
+		if json.Unmarshal([]byte(priorJSON), &prev) == nil {
+			prior = prev.Actions
+		}
+	}
+	realized := realizeMoves(prior, iopsByInst)
 
 	for _, sn := range snaps {
 		if proposals >= cfg.MaxMigrationsPerCycle {
@@ -217,6 +231,9 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 	recID := "sdrs-" + hex.EncodeToString(rnd[:])
 	now := time.Now().UTC()
 	details := map[string]any{"actions": actions}
+	if len(realized) > 0 {
+		details["realized"] = realized
+	}
 	detB, _ := json.Marshal(details)
 	summary := fmt.Sprintf("%d proposal(s), %d executed, %d skipped (level=%s)", proposals, executed, skipped, cfg.AutomationLevel)
 

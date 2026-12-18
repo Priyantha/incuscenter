@@ -27,6 +27,9 @@ func balanceKey(pool, driver, member string) balancePath {
 type balanceLoad struct {
 	used, total int64
 	iops        float64
+	// iopsKnown is false when any running resident has no real disk rate,
+	// or its member's latest metrics scrape failed. Missing is not zero.
+	iopsKnown bool
 }
 
 func (l balanceLoad) pct() float64 { return 100 * float64(l.used) / float64(l.total) }
@@ -38,29 +41,31 @@ func measuredLoad(p incus.StoragePool) (balanceLoad, bool) {
 }
 
 type balanceAction struct {
-	HostID        string  `json:"host_id"`
-	Project       string  `json:"project"`
-	InstanceName  string  `json:"instance_name"`
-	SourceMember  string  `json:"source_member"`
-	TargetMember  string  `json:"target_cluster_member"`
-	SourcePool    string  `json:"source_pool"`
-	TargetPool    string  `json:"target_pool"`
-	RequiredBytes int64   `json:"required_bytes"`
-	Status        string  `json:"status"`
-	Reason        string  `json:"reason"`
-	TriggerKind   string  `json:"trigger_kind"`
-	DeltaPct      float64 `json:"delta_pct"`
-	SourcePct     float64 `json:"source_pct"`
-	TargetPct     float64 `json:"target_pct"`
-	SourceAfter   float64 `json:"projected_source_pct"`
-	TargetAfter   float64 `json:"projected_target_pct"`
-	WorkloadIOPS  float64 `json:"workload_iops"`
-	SourceIOPS    float64 `json:"source_iops"`
-	TargetIOPS    float64 `json:"target_iops"`
-	SpaceGain     float64 `json:"gap_reduction_pct_points"`
-	MinimumIOGain float64 `json:"minimum_gain_iops,omitempty"`
-	IOGain        float64 `json:"gap_reduction_iops"`
-	Score         float64 `json:"score"`
+	HostID          string   `json:"host_id"`
+	Project         string   `json:"project"`
+	InstanceName    string   `json:"instance_name"`
+	SourceMember    string   `json:"source_member"`
+	TargetMember    string   `json:"target_cluster_member"`
+	SourcePool      string   `json:"source_pool"`
+	TargetPool      string   `json:"target_pool"`
+	RequiredBytes   int64    `json:"required_bytes"`
+	Status          string   `json:"status"`
+	Reason          string   `json:"reason"`
+	TriggerKind     string   `json:"trigger_kind"`
+	DeltaPct        float64  `json:"delta_pct"`
+	SourcePct       float64  `json:"source_pct"`
+	TargetPct       float64  `json:"target_pct"`
+	SourceAfter     float64  `json:"projected_source_pct"`
+	TargetAfter     float64  `json:"projected_target_pct"`
+	WorkloadIOPS    float64  `json:"workload_iops"`
+	SourceIOPS      float64  `json:"source_iops"`
+	TargetIOPS      float64  `json:"target_iops"`
+	SpaceGain       float64  `json:"gap_reduction_pct_points"`
+	MinimumIOGain   float64  `json:"minimum_gain_iops,omitempty"`
+	IOGain          float64  `json:"gap_reduction_iops"`
+	Score           float64  `json:"score"`
+	SourceResidents []string `json:"source_residents,omitempty"`
+	TargetResidents []string `json:"target_residents,omitempty"`
 }
 
 // Score is the fraction of the original gap removed per GiB of transfer.
@@ -76,6 +81,14 @@ func (a *balanceAction) evaluate(cfg storageDRSConfig, src, dst balanceLoad) boo
 		a.TriggerKind = "space_threshold"
 	case a.DeltaPct >= float64(cfg.ImbalanceThresholdPct):
 		a.TriggerKind = "space_imbalance"
+	case !src.iopsKnown || !dst.iopsKnown:
+		if src.iops >= float64(cfg.IOLatencyThresholdIOPS) && src.iops > dst.iops {
+			a.TriggerKind = "io_pressure"
+			a.Status = "skipped"
+			a.Reason = "IOPS telemetry incomplete"
+			return false
+		}
+		return false
 	case src.iops >= float64(cfg.IOLatencyThresholdIOPS) && src.iops > dst.iops:
 		a.TriggerKind = "io_pressure"
 	default:
@@ -165,6 +178,12 @@ func (s *Server) balanceHost(ctx context.Context, sn collector.HostSnapshot, cfg
 		drivers[pool.Name] = pool.Driver
 	}
 	loads := map[balancePath]float64{}
+	residents := map[balancePath][]string{}
+	incomplete := map[balancePath]bool{}
+	failedMember := map[string]bool{}
+	for _, name := range sn.MetricsFailedMembers {
+		failedMember[name] = true
+	}
 	var peers []string
 	members, memberErr := conn.ListClusterMembers(ctx)
 	for _, m := range members {
@@ -179,7 +198,18 @@ func (s *Server) balanceHost(ctx context.Context, sn collector.HostSnapshot, cfg
 		if project == "" {
 			project = "default"
 		}
-		loads[balanceKey(src, drivers[src], inst.Location)] += metrics[sn.Host.ID+"/"+project+"/"+inst.Name]
+		key := sn.Host.ID + "/" + project + "/" + inst.Name
+		path := balanceKey(src, drivers[src], inst.Location)
+		measured, ok := metrics[key]
+		if !strings.EqualFold(inst.Status, "Stopped") && (!ok || failedMember[inst.Location]) {
+			incomplete[path] = true
+		}
+		if !strings.EqualFold(inst.Status, "Stopped") && src != "" {
+			residents[path] = append(residents[path], project+"/"+inst.Name)
+		}
+		if ok && !failedMember[inst.Location] {
+			loads[path] += measured
+		}
 	}
 	var actions []balanceAction
 	var options []balanceChoice
@@ -208,6 +238,7 @@ func (s *Server) balanceHost(ctx context.Context, sn collector.HostSnapshot, cfg
 				continue
 			}
 			source.iops = loads[sk]
+			source.iopsKnown = !incomplete[sk]
 			sources[sk] = source
 		}
 		if source.pct() < float64(min(cfg.SpaceThresholdPct, cfg.ImbalanceThresholdPct)) && (source.iops < float64(cfg.IOLatencyThresholdIOPS) || base.WorkloadIOPS <= 0) {
@@ -257,8 +288,14 @@ func (s *Server) balanceHost(ctx context.Context, sn collector.HostSnapshot, cfg
 					continue
 				}
 				dk := balanceKey(pool.Name, plan.driver, plan.member)
+				if failedMember[plan.member] {
+					incomplete[dk] = true
+				}
 				a.RequiredBytes = plan.size
+				a.SourceResidents = append([]string(nil), residents[sk]...)
+				a.TargetResidents = append([]string(nil), residents[dk]...)
 				dst := plan.balanceDestination(loads[dk])
+				dst.iopsKnown = !incomplete[dk]
 				if !a.evaluate(cfg, source, dst) {
 					if a.TriggerKind != "" {
 						rejection = &a
@@ -290,6 +327,7 @@ func (s *Server) balanceHost(ctx context.Context, sn collector.HostSnapshot, cfg
 			src.used = max(int64(0), src.used-outgoing[o.src])
 			src.iops += shifts[o.src]
 			dst := p.balanceDestination(loads[o.dst] + shifts[o.dst])
+			dst.iopsKnown = !incomplete[o.dst]
 			if incoming[o.dst] > p.available-p.size {
 				continue
 			}
@@ -345,9 +383,11 @@ func (s *Server) executeBalanced(ctx context.Context, cfg storageDRSConfig, epoc
 		return err
 	}
 	src.iops = a.SourceIOPS
+	src.iopsKnown = true
 	// Conservative bounds account for previous moves even if telemetry lags.
 	src.used = min(src.used, int64(math.Round(a.SourcePct/100*float64(src.total))))
 	dst := fresh.balanceDestination(a.TargetIOPS)
+	dst.iopsKnown = true
 	dst.used = max(dst.used, int64(math.Round(a.TargetPct/100*float64(dst.total))))
 	original := a.TriggerKind
 	if !a.evaluate(cfg, src, dst) || a.TriggerKind != original {
@@ -362,4 +402,100 @@ func (s *Server) executeBalanced(ctx context.Context, cfg storageDRSConfig, epoc
 		return err
 	}
 	return s.verifyMove(fresh, task, op)
+}
+
+// balanceRealization is the measured result of one executed IOPS move.
+// Absolute gain is the change in |source-target|. It can be negative when the
+// workload does more I/O after the move. Relative gain is the change in that
+// gap as a fraction of the two paths combined. Total change is reported separately.
+type balanceRealization struct {
+	HostID            string  `json:"host_id"`
+	Project           string  `json:"project"`
+	InstanceName      string  `json:"instance_name"`
+	Status            string  `json:"status"`
+	Reason            string  `json:"reason,omitempty"`
+	ExpectedIOGain    float64 `json:"expected_iops_gain"`
+	AbsoluteGapBefore float64 `json:"absolute_gap_before"`
+	AbsoluteGapAfter  float64 `json:"absolute_gap_after"`
+	AbsoluteGain      float64 `json:"absolute_gain_iops"`
+	RelativeGapBefore float64 `json:"relative_gap_before"`
+	RelativeGapAfter  float64 `json:"relative_gap_after"`
+	RelativeGain      float64 `json:"relative_gain"`
+	TotalBefore       float64 `json:"total_iops_before"`
+	TotalAfter        float64 `json:"total_iops_after"`
+	TotalChange       float64 `json:"total_iops_change"`
+}
+
+func measureBalance(beforeSrc, beforeDst, afterSrc, afterDst float64) balanceRealization {
+	gap := func(a, b float64) float64 { return math.Abs(a - b) }
+	share := func(a, b float64) float64 {
+		if a+b <= 0 {
+			return 0
+		}
+		return math.Abs(a-b) / (a + b)
+	}
+	out := balanceRealization{Status: "measured"}
+	out.AbsoluteGapBefore = gap(beforeSrc, beforeDst)
+	out.AbsoluteGapAfter = gap(afterSrc, afterDst)
+	out.AbsoluteGain = out.AbsoluteGapBefore - out.AbsoluteGapAfter
+	out.RelativeGapBefore = share(beforeSrc, beforeDst)
+	out.RelativeGapAfter = share(afterSrc, afterDst)
+	out.RelativeGain = out.RelativeGapBefore - out.RelativeGapAfter
+	out.TotalBefore = beforeSrc + beforeDst
+	out.TotalAfter = afterSrc + afterDst
+	out.TotalChange = out.TotalAfter - out.TotalBefore
+	return out
+}
+
+func realizeMoves(previous []balanceAction, metrics map[string]float64) []balanceRealization {
+	var out []balanceRealization
+	for _, a := range previous {
+		if a.Status != "executed" || a.TriggerKind != "io_pressure" || len(a.SourceResidents) == 0 {
+			continue
+		}
+		moved := a.Project + "/" + a.InstanceName
+		var srcNames []string
+		for _, name := range a.SourceResidents {
+			if name != moved {
+				srcNames = append(srcNames, name)
+			}
+		}
+		dstNames := append([]string(nil), a.TargetResidents...)
+		seen := false
+		for _, name := range dstNames {
+			if name == moved {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			dstNames = append(dstNames, moved)
+		}
+		obs := balanceRealization{HostID: a.HostID, Project: a.Project, InstanceName: a.InstanceName, ExpectedIOGain: a.IOGain, Status: "incomplete", Reason: "IOPS telemetry incomplete after move"}
+		afterSrc, okS := sumNamedIOPS(metrics, a.HostID, srcNames)
+		afterDst, okD := sumNamedIOPS(metrics, a.HostID, dstNames)
+		if !okS || !okD {
+			out = append(out, obs)
+			continue
+		}
+		measured := measureBalance(a.SourceIOPS, a.TargetIOPS, afterSrc, afterDst)
+		measured.HostID = a.HostID
+		measured.Project = a.Project
+		measured.InstanceName = a.InstanceName
+		measured.ExpectedIOGain = a.IOGain
+		out = append(out, measured)
+	}
+	return out
+}
+
+func sumNamedIOPS(metrics map[string]float64, host string, names []string) (float64, bool) {
+	var sum float64
+	for _, name := range names {
+		v, ok := metrics[host+"/"+name]
+		if !ok {
+			return 0, false
+		}
+		sum += v
+	}
+	return sum, true
 }
