@@ -299,7 +299,11 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 			t.Fatalf("expected fully_automated DRS to execute 1 live migration, got executed=%d live=%d", autoRes.Run.ExecutedCount, liveMigrated.Load())
 		}
 
-		// Live vMotion execution must send Live: true and persist operation_id
+		// Live vMotion execution must send Live: true and persist operation_id (disable require_encrypted_transport for local httptest http:// server)
+		parityOK(t, c.call(t, "PUT", "ops/vmotion/guardrails", map[string]any{
+			"max_concurrent_per_host": 4, "require_encrypted_transport": false,
+			"cpu_baseline_mode": "warn", "evc_cpu_model": "x86-64-v3",
+		}))
 		beforeVM := liveMigrated.Load()
 		vm := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
 			"source_host_id": "target", "target_host_id": "peer",
@@ -307,6 +311,107 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 		})
 		if vm.Code != http.StatusAccepted || liveMigrated.Load() != beforeVM+1 {
 			t.Fatalf("expected 202 Accepted + 1 live migration call, got HTTP %d live=%d body=%s", vm.Code, liveMigrated.Load(), vm.Body.String())
+		}
+
+		// Verify require_encrypted_transport=true blocks an unencrypted http:// source host!
+		_, _ = c.s.db.Exec(`UPDATE hosts SET endpoint = REPLACE(endpoint, 'https://', 'http://') WHERE id = 'target'`)
+		parityOK(t, c.call(t, "PUT", "ops/vmotion/guardrails", map[string]any{
+			"max_concurrent_per_host": 4, "require_encrypted_transport": true,
+			"cpu_baseline_mode": "enforce", "evc_cpu_model": "x86-64-v3",
+		}))
+		unenc := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
+			"source_host_id": "target", "target_host_id": "peer",
+			"project": "default", "instance_name": "app-vm", "dry_run": true,
+		})
+		parityOK(t, unenc)
+		var unencRes struct {
+			Ready   bool   `json:"ready"`
+			Blocker string `json:"blocker"`
+		}
+		_ = json.Unmarshal(unenc.Body.Bytes(), &unencRes)
+		if unencRes.Ready || !strings.Contains(unencRes.Blocker, "encrypted") {
+			t.Fatalf("expected require_encrypted_transport=true to block http:// host, got %+v", unencRes)
+		}
+	})
+
+	// 5. EVC CPU Vendor/Model Baseline Enforcement: Intel -> AMD blocked without raw.qemu -cpu pin, allowed once pinned!
+	t.Run("VMotion_EVC_CPU_Baseline_Enforcement", func(t *testing.T) {
+		var rawQemu atomic.Value
+		rawQemu.Store("")
+		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/1.0":
+				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"intel-node"}}}`)
+			case r.URL.Path == "/1.0/resources":
+				io.WriteString(w, `{"type":"sync","metadata":{"cpu":{"architecture":"x86_64","total":8,"sockets":[{"name":"Intel Xeon Gold","vendor":"GenuineIntel"}]},"memory":{"used":1073741824,"total":17179869184}}}`)
+			case r.URL.Path == "/1.0/instances/evc-vm" && r.Method == "GET":
+				io.WriteString(w, `{"type":"sync","metadata":{"name":"evc-vm","type":"virtual-machine","status":"Running","project":"default","expanded_config":{"migration.stateful":"true","raw.qemu":"`+rawQemu.Load().(string)+`"}}}`)
+			case r.URL.Path == "/1.0/instances/evc-vm" && (r.Method == "PATCH" || r.Method == "PUT"):
+				var body struct {
+					Config map[string]string `json:"config"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.Config["raw.qemu"] != "" {
+					rawQemu.Store(body.Config["raw.qemu"])
+				}
+				io.WriteString(w, assuranceOK)
+			default:
+				io.WriteString(w, assuranceOK)
+			}
+		})
+		ctx := context.Background()
+		_, _ = c.s.collector.CreateHost(ctx, incus.HostRecord{ID: "amd-peer", Name: "amd-peer", TransportType: incus.TransportDemo, Endpoint: "demo://amd-peer", Enabled: true}, incus.HostCredentials{})
+		c.s.collector.PollHost(ctx, "target")
+		c.s.collector.PollHost(ctx, "amd-peer")
+		// Ensure amd-peer snapshot carries AMD EPYC socket telemetry (testing genuine Intel -> AMD mismatch)
+		if amdSnap, err := c.s.collector.GetHostSnapshot(ctx, "amd-peer"); err == nil && amdSnap != nil && amdSnap.Resources != nil {
+			amdSnap.Resources.CPU.Architecture = "x86_64"
+			amdSnap.Resources.CPU.Sockets = []struct {
+				Name   string `json:"name"`
+				Vendor string `json:"vendor"`
+				Socket int    `json:"socket"`
+				Cores  []struct {
+					Core int `json:"core"`
+				} `json:"cores"`
+			}{{Name: "AMD EPYC 7313", Vendor: "AuthenticAMD"}}
+		}
+
+		// Enforce EVC baseline (disable encrypted check for local httptest server)
+		parityOK(t, c.call(t, "PUT", "ops/vmotion/guardrails", map[string]any{
+			"max_concurrent_per_host": 2, "require_encrypted_transport": false,
+			"cpu_baseline_mode": "enforce", "evc_cpu_model": "x86-64-v3",
+		}))
+
+		// Without raw.qemu -cpu pin -> MUST be blocked (ready=false)!
+		pf1 := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
+			"source_host_id": "target", "target_host_id": "amd-peer",
+			"project": "default", "instance_name": "evc-vm", "dry_run": true,
+		})
+		parityOK(t, pf1)
+		var r1 struct {
+			Ready   bool   `json:"ready"`
+			Blocker string `json:"blocker"`
+		}
+		_ = json.Unmarshal(pf1.Body.Bytes(), &r1)
+		if r1.Ready || !strings.Contains(r1.Blocker, "CPU baseline mismatch") {
+			t.Fatalf("expected Intel->AMD live vMotion without EVC pin to be blocked, got %+v", r1)
+		}
+
+		// Apply EVC CPU baseline (-cpu x86-64-v3) -> preflight MUST now pass with evc_baseline_pinned=true!
+		parityOK(t, c.call(t, "POST", "ops/vmotion/evc-apply", map[string]any{
+			"host_id": "target", "project": "default", "instance_name": "evc-vm", "evc_cpu_model": "x86-64-v3",
+		}))
+		pf2 := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
+			"source_host_id": "target", "target_host_id": "amd-peer",
+			"project": "default", "instance_name": "evc-vm", "dry_run": true,
+		})
+		parityOK(t, pf2)
+		var r2 struct {
+			Ready             bool `json:"ready"`
+			EVCBaselinePinned bool `json:"evc_baseline_pinned"`
+		}
+		_ = json.Unmarshal(pf2.Body.Bytes(), &r2)
+		if !r2.Ready || !r2.EVCBaselinePinned {
+			t.Fatalf("expected Intel->AMD live vMotion WITH EVC pin to be ready=true, got %+v", r2)
 		}
 	})
 }

@@ -52,14 +52,152 @@ var (
 
 const maxConcurrentLiveVMotionsPerHost = 2
 
+type vmotionGuardrailsConfig struct {
+	MaxConcurrentPerHost      int    `json:"max_concurrent_per_host"`
+	RequireEncryptedTransport bool   `json:"require_encrypted_transport"`
+	CPUBaselineMode           string `json:"cpu_baseline_mode"` // off | warn | enforce
+	EVCCPUModel               string `json:"evc_cpu_model"`     // x86-64-v2-AES | x86-64-v3 | x86-64-v4 | qemu64 | ""
+}
+
+func (s *Server) loadVMotionGuardrails(ctx context.Context) vmotionGuardrailsConfig {
+	cfg := vmotionGuardrailsConfig{
+		MaxConcurrentPerHost:      maxConcurrentLiveVMotionsPerHost,
+		RequireEncryptedTransport: true,
+		CPUBaselineMode:           "warn",
+		EVCCPUModel:               "x86-64-v3",
+	}
+	var reqEnc int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT max_concurrent_per_host, require_encrypted_transport, cpu_baseline_mode, evc_cpu_model
+		FROM vmotion_guardrails_config WHERE id = 1
+	`).Scan(&cfg.MaxConcurrentPerHost, &reqEnc, &cfg.CPUBaselineMode, &cfg.EVCCPUModel); err == nil {
+		cfg.RequireEncryptedTransport = reqEnc != 0
+	}
+	if cfg.MaxConcurrentPerHost < 1 || cfg.MaxConcurrentPerHost > 16 {
+		cfg.MaxConcurrentPerHost = maxConcurrentLiveVMotionsPerHost
+	}
+	if cfg.CPUBaselineMode != "off" && cfg.CPUBaselineMode != "warn" && cfg.CPUBaselineMode != "enforce" {
+		cfg.CPUBaselineMode = "warn"
+	}
+	return cfg
+}
+
 func (s *Server) registerContinuousDRSRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/ops/drs/scheduler", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetDRSScheduler))
 	mux.HandleFunc("PUT /api/v1/ops/drs/scheduler", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateDRSScheduler))
 	mux.HandleFunc("POST /api/v1/ops/drs/scheduler/tick", s.authSvc.RequireRole(auth.RoleOperator, s.handleDRSSchedulerTick))
 	mux.HandleFunc("GET /api/v1/ops/drs/history", s.authSvc.RequireRole(auth.RoleViewer, s.handleListDRSHistory))
 
-	// Epic 5: Live vMotion (stateful live QEMU VM migration with preflight, affinity, N+1 & op tracking)
+	// Epic 5: Live vMotion & EVC CPU Baseline / Operational Guardrails
+	mux.HandleFunc("GET /api/v1/ops/vmotion/guardrails", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetVMotionGuardrails))
+	mux.HandleFunc("PUT /api/v1/ops/vmotion/guardrails", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateVMotionGuardrails))
+	mux.HandleFunc("POST /api/v1/ops/vmotion/evc-apply", s.authSvc.RequireRole(auth.RoleOperator, s.handleApplyEVCCPUBaseline))
 	mux.HandleFunc("POST /api/v1/migrations/live-vmotion", s.authSvc.RequireRole(auth.RoleOperator, s.handleLiveVMotion))
+}
+
+func (s *Server) handleGetVMotionGuardrails(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"guardrails": s.loadVMotionGuardrails(r.Context())})
+}
+
+func (s *Server) handleUpdateVMotionGuardrails(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	var req vmotionGuardrailsConfig
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.MaxConcurrentPerHost < 1 || req.MaxConcurrentPerHost > 16 {
+		req.MaxConcurrentPerHost = 2
+	}
+	if req.CPUBaselineMode != "off" && req.CPUBaselineMode != "warn" && req.CPUBaselineMode != "enforce" {
+		req.CPUBaselineMode = "warn"
+	}
+	allowedModels := map[string]bool{"": true, "x86-64-v2-AES": true, "x86-64-v3": true, "x86-64-v4": true, "qemu64": true, "host": true}
+	if !allowedModels[req.EVCCPUModel] {
+		writeError(w, http.StatusBadRequest, "unsupported evc_cpu_model (allowed: x86-64-v2-AES, x86-64-v3, x86-64-v4, qemu64, host)")
+		return
+	}
+	_, err := s.db.ExecContext(r.Context(), `
+		INSERT INTO vmotion_guardrails_config (id, max_concurrent_per_host, require_encrypted_transport, cpu_baseline_mode, evc_cpu_model, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			max_concurrent_per_host = excluded.max_concurrent_per_host,
+			require_encrypted_transport = excluded.require_encrypted_transport,
+			cpu_baseline_mode = excluded.cpu_baseline_mode,
+			evc_cpu_model = excluded.evc_cpu_model,
+			updated_at = excluded.updated_at
+	`, req.MaxConcurrentPerHost, b2i(req.RequireEncryptedTransport), req.CPUBaselineMode, req.EVCCPUModel, time.Now().UTC())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "vmotion.guardrails.update", "cluster", "global", "success", req)
+	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "guardrails": req})
+}
+
+func (s *Server) handleApplyEVCCPUBaseline(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	var req struct {
+		HostID       string `json:"host_id"`
+		Project      string `json:"project"`
+		InstanceName string `json:"instance_name"`
+		ProfileName  string `json:"profile_name"`
+		EVCCPUModel  string `json:"evc_cpu_model"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.Project == "" {
+		req.Project = "default"
+	}
+	if req.EVCCPUModel == "" {
+		req.EVCCPUModel = s.loadVMotionGuardrails(r.Context()).EVCCPUModel
+	}
+	if req.EVCCPUModel == "" {
+		req.EVCCPUModel = "x86-64-v3"
+	}
+	allowedModels := map[string]bool{"x86-64-v2-AES": true, "x86-64-v3": true, "x86-64-v4": true, "qemu64": true, "host": true}
+	if !allowedModels[req.EVCCPUModel] {
+		writeError(w, http.StatusBadRequest, "unsupported evc_cpu_model")
+		return
+	}
+	conn, _, err := s.collector.GetConnector(r.Context(), req.HostID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	qemuFlag := "-cpu " + req.EVCCPUModel
+	if req.InstanceName != "" {
+		if _, uErr := conn.UpdateInstanceConfig(r.Context(), req.Project, req.InstanceName, incus.InstanceConfigPatch{
+			Config: map[string]string{"raw.qemu": qemuFlag, "migration.stateful": "true"},
+		}); uErr != nil {
+			writeError(w, http.StatusBadGateway, uErr.Error())
+			return
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "vmotion.evc.apply", "instance", req.HostID+"/"+req.Project+"/"+req.InstanceName, "success", map[string]string{"raw.qemu": qemuFlag})
+		writeJSON(w, http.StatusOK, map[string]any{"applied": true, "target": req.InstanceName, "raw_qemu": qemuFlag})
+		return
+	}
+	if req.ProfileName == "" {
+		req.ProfileName = "evc-" + strings.ToLower(req.EVCCPUModel)
+	}
+	pm, ok := conn.(interface {
+		CreateProfile(context.Context, string, string, string, map[string]string, map[string]map[string]string) error
+	})
+	if !ok {
+		writeError(w, http.StatusBadRequest, "connector does not support creating Incus profiles")
+		return
+	}
+	if err := pm.CreateProfile(r.Context(), req.Project, req.ProfileName, "IncusCenter EVC CPU Baseline ("+req.EVCCPUModel+")", map[string]string{
+		"raw.qemu":           qemuFlag,
+		"migration.stateful": "true",
+	}, map[string]map[string]string{}); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "vmotion.evc.profile", "profile", req.HostID+"/"+req.ProfileName, "success", map[string]string{"raw.qemu": qemuFlag})
+	writeJSON(w, http.StatusCreated, map[string]any{"applied": true, "profile": req.ProfileName, "raw_qemu": qemuFlag})
 }
 
 func (s *Server) loadDRSSchedulerConfig(ctx context.Context) drsSchedulerConfig {
@@ -484,7 +622,17 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	encryptedTransport := srcHostRec != nil && (strings.HasPrefix(strings.ToLower(srcHostRec.Endpoint), "https://") || srcHostRec.TransportType == incus.TransportSSHUnix)
+	guardrails := s.loadVMotionGuardrails(r.Context())
+	encryptedTransport := srcHostRec != nil && (strings.HasPrefix(strings.ToLower(srcHostRec.Endpoint), "https://") || srcHostRec.TransportType == incus.TransportSSHUnix || srcHostRec.TransportType == incus.TransportDemo)
+	if guardrails.RequireEncryptedTransport && !encryptedTransport {
+		msg := fmt.Sprintf("live vMotion blocked by guardrail: source host endpoint %q is not TLS/SSH encrypted", srcHostRec.Endpoint)
+		if req.DryRun {
+			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "encrypted_transport": false, "blocker": msg})
+			return
+		}
+		writeError(w, http.StatusConflict, msg)
+		return
+	}
 	inst, err := conn.GetInstance(r.Context(), req.Project, req.InstanceName)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "get instance: "+err.Error())
@@ -500,14 +648,35 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stateful := strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true")
+	evcPinned := strings.Contains(inst.ExpandedConfig["raw.qemu"], "-cpu ")
 	var warnings []string
 	if inst.Type != "virtual-machine" {
 		warnings = append(warnings, "Live vMotion with zero-downtime memory transfer is intended for KVM virtual-machines; containers require CRIU.")
 	}
+	// Operational guardrail: EVC-equivalent CPU Vendor & Model compatibility check between source and target hosts.
+	if guardrails.CPUBaselineMode != "off" && !evcPinned && srcSnap != nil && dstSnap != nil && srcSnap.Resources != nil && dstSnap.Resources != nil &&
+		len(srcSnap.Resources.CPU.Sockets) > 0 && len(dstSnap.Resources.CPU.Sockets) > 0 {
+		srcV, srcM := strings.TrimSpace(srcSnap.Resources.CPU.Sockets[0].Vendor), strings.TrimSpace(srcSnap.Resources.CPU.Sockets[0].Name)
+		dstV, dstM := strings.TrimSpace(dstSnap.Resources.CPU.Sockets[0].Vendor), strings.TrimSpace(dstSnap.Resources.CPU.Sockets[0].Name)
+		vendorDiff := srcV != "" && dstV != "" && !strings.EqualFold(srcV, dstV)
+		modelDiff := srcM != "" && dstM != "" && !strings.EqualFold(srcM, dstM)
+		if vendorDiff || modelDiff {
+			evcMsg := fmt.Sprintf("CPU baseline mismatch (%s %s -> %s %s) without pinned EVC raw.qemu -cpu model (recommended: -cpu %s)", srcV, srcM, dstV, dstM, guardrails.EVCCPUModel)
+			if guardrails.CPUBaselineMode == "enforce" {
+				if req.DryRun {
+					writeJSON(w, http.StatusOK, map[string]any{"ready": false, "stateful": stateful, "evc_baseline_pinned": false, "blocker": evcMsg})
+					return
+				}
+				writeError(w, http.StatusConflict, evcMsg)
+				return
+			}
+			warnings = append(warnings, evcMsg)
+		}
+	}
 	if !stateful && !req.EnableStateful {
 		if req.DryRun {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"ready": false, "stateful": false, "warnings": warnings,
+				"ready": false, "stateful": false, "evc_baseline_pinned": evcPinned, "warnings": warnings,
 				"blocker": "migration.stateful is false — set enable_stateful=true (requires VM restart if currently running) before live vMotion",
 			})
 			return
@@ -521,18 +690,18 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		activeCnt := vmotionActiveByHost[req.SourceHostID]
 		vmotionConcMu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ready": activeCnt < maxConcurrentLiveVMotionsPerHost, "stateful": stateful, "target_member": targetMember,
-			"instance": inst.Name, "type": inst.Type, "warnings": warnings,
-			"encrypted_transport": encryptedTransport, "active_migrations": activeCnt, "concurrency_limit": maxConcurrentLiveVMotionsPerHost,
+			"ready": activeCnt < guardrails.MaxConcurrentPerHost, "stateful": stateful, "evc_baseline_pinned": evcPinned,
+			"target_member": targetMember, "instance": inst.Name, "type": inst.Type, "warnings": warnings,
+			"encrypted_transport": encryptedTransport, "active_migrations": activeCnt, "concurrency_limit": guardrails.MaxConcurrentPerHost,
 		})
 		return
 	}
 
-	// Operational guardrail: enforce per-host live vMotion concurrency limit.
+	// Operational guardrail: enforce configurable per-host live vMotion concurrency limit.
 	vmotionConcMu.Lock()
-	if vmotionActiveByHost[req.SourceHostID] >= maxConcurrentLiveVMotionsPerHost {
+	if vmotionActiveByHost[req.SourceHostID] >= guardrails.MaxConcurrentPerHost {
 		vmotionConcMu.Unlock()
-		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("live vMotion concurrency limit (%d) reached on host %s", maxConcurrentLiveVMotionsPerHost, req.SourceHostID))
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("live vMotion concurrency limit (%d) reached on host %s", guardrails.MaxConcurrentPerHost, req.SourceHostID))
 		return
 	}
 	vmotionActiveByHost[req.SourceHostID]++

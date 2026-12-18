@@ -67,21 +67,28 @@ export const VSphereEnterprisePanel: React.FC<Props> = ({ snapshots, userRole, o
   });
   const [drsHistory, setDrsHistory] = useState<Array<{ id: string; trigger_source: string; automation_level: string; proposals_count: number; executed_count: number; skipped_count: number; created_at: string }>>([]);
 
-  // Live vMotion state
+  // Live vMotion & EVC Guardrails state
   const [vmSrcHost, setVmSrcHost] = useState(snapshots[0]?.host.id || '');
   const [vmDstHost, setVmDstHost] = useState(snapshots[1]?.host.id || snapshots[0]?.host.id || '');
   const [vmName, setVmName] = useState('');
   const [vmEnableStateful, setVmEnableStateful] = useState(false);
+  const [vmGuard, setVmGuard] = useState({
+    max_concurrent_per_host: 2,
+    require_encrypted_transport: true,
+    cpu_baseline_mode: 'warn',
+    evc_cpu_model: 'x86-64-v3',
+  });
 
   const loadAll = async () => {
     try {
-      const [lr, hp, sp, sc, dc, dh] = await Promise.all([
+      const [lr, hp, sp, sc, dc, dh, vg] = await Promise.all([
         reqJSON<{ runs: typeof vlcmRuns }>('/api/v1/ops/lifecycle/runs'),
         reqJSON<{ profiles: typeof profiles; compliance: typeof profileCompliance }>('/api/v1/ops/host-profiles'),
         reqJSON<{ policies: typeof spbmPolicies }>('/api/v1/ops/storage-policies'),
         reqJSON<{ bindings: typeof spbmBindings }>('/api/v1/ops/storage-policies/compliance'),
         reqJSON<{ config: typeof drsCfg }>('/api/v1/ops/drs/scheduler'),
         reqJSON<{ history: typeof drsHistory }>('/api/v1/ops/drs/history'),
+        reqJSON<{ guardrails: typeof vmGuard }>('/api/v1/ops/vmotion/guardrails'),
       ]);
       setVlcmRuns(lr.runs || []);
       setProfiles(hp.profiles || []);
@@ -90,6 +97,7 @@ export const VSphereEnterprisePanel: React.FC<Props> = ({ snapshots, userRole, o
       setSpbmBindings(sc.bindings || []);
       if (dc.config) setDrsCfg(dc.config);
       setDrsHistory(dh.history || []);
+      if (vg.guardrails) setVmGuard(vg.guardrails);
     } catch {
       /* ignore initial load errors */
     }
@@ -414,21 +422,86 @@ export const VSphereEnterprisePanel: React.FC<Props> = ({ snapshots, userRole, o
       )}
 
       {sub === 'vmotion' && (
-        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-          <h3 className="text-sm font-bold text-slate-900">Live vMotion — Stateful Live QEMU VM Migration</h3>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
-            <select value={vmSrcHost} onChange={(e) => setVmSrcHost(e.target.value)} className="border border-slate-300 rounded px-2 py-1.5">
-              {snapshots.map((s) => <option key={s.host.id} value={s.host.id}>From: {s.host.name}</option>)}
-            </select>
-            <select value={vmDstHost} onChange={(e) => setVmDstHost(e.target.value)} className="border border-slate-300 rounded px-2 py-1.5">
-              {snapshots.map((s) => <option key={s.host.id} value={s.host.id}>To: {s.host.name}</option>)}
-            </select>
-            <input value={vmName} onChange={(e) => setVmName(e.target.value)} placeholder="VM name" className="border border-slate-300 rounded px-2 py-1.5" />
-            <label className="flex items-center gap-1.5"><input type="checkbox" checked={vmEnableStateful} onChange={(e) => setVmEnableStateful(e.target.checked)} /> Auto-enable stateful</label>
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+            <h3 className="text-sm font-bold text-slate-900">Live vMotion — Stateful Live QEMU VM Migration</h3>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
+              <select value={vmSrcHost} onChange={(e) => setVmSrcHost(e.target.value)} className="border border-slate-300 rounded px-2 py-1.5">
+                {snapshots.map((s) => <option key={s.host.id} value={s.host.id}>From: {s.host.name}</option>)}
+              </select>
+              <select value={vmDstHost} onChange={(e) => setVmDstHost(e.target.value)} className="border border-slate-300 rounded px-2 py-1.5">
+                {snapshots.map((s) => <option key={s.host.id} value={s.host.id}>To: {s.host.name}</option>)}
+              </select>
+              <input value={vmName} onChange={(e) => setVmName(e.target.value)} placeholder="VM name" className="border border-slate-300 rounded px-2 py-1.5" />
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={vmEnableStateful} onChange={(e) => setVmEnableStateful(e.target.checked)} /> Auto-enable stateful</label>
+            </div>
+            <div className="flex gap-2">
+              <button disabled={!canOperate} onClick={() => triggerLiveVMotion(true)} className="px-3 py-1.5 bg-slate-800 text-white rounded text-xs font-medium">Preflight Check</button>
+              <button disabled={!canOperate} onClick={() => triggerLiveVMotion(false)} className="px-3 py-1.5 bg-teal-600 text-white rounded text-xs font-medium">Execute Live vMotion</button>
+            </div>
           </div>
-          <div className="flex gap-2">
-            <button disabled={!canOperate} onClick={() => triggerLiveVMotion(true)} className="px-3 py-1.5 bg-slate-800 text-white rounded text-xs font-medium">Preflight Check</button>
-            <button disabled={!canOperate} onClick={() => triggerLiveVMotion(false)} className="px-3 py-1.5 bg-teal-600 text-white rounded text-xs font-medium">Execute Live vMotion</button>
+
+          <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+            <h3 className="text-sm font-bold text-slate-900">vMotion Operational Guardrails & EVC CPU Baseline</h3>
+            <p className="text-xs text-slate-500">Enforce encrypted TLS/SSH migration transport, per-host concurrency limits, and EVC-equivalent QEMU CPU baselines (<code className="font-mono">raw.qemu: -cpu ...</code>) for mixed-generation x86_64 clusters.</p>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-0.5">Max Concurrent / Host</label>
+                <input type="number" min={1} max={16} value={vmGuard.max_concurrent_per_host} onChange={(e) => setVmGuard({ ...vmGuard, max_concurrent_per_host: Number(e.target.value) })} className="w-full border border-slate-300 rounded px-2 py-1.5" />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-0.5">EVC CPU Baseline Check</label>
+                <select value={vmGuard.cpu_baseline_mode} onChange={(e) => setVmGuard({ ...vmGuard, cpu_baseline_mode: e.target.value })} className="w-full border border-slate-300 rounded px-2 py-1.5">
+                  <option value="off">Off</option>
+                  <option value="warn">Warn on CPU mismatch</option>
+                  <option value="enforce">Enforce EVC baseline</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-0.5">EVC QEMU CPU Model</label>
+                <select value={vmGuard.evc_cpu_model} onChange={(e) => setVmGuard({ ...vmGuard, evc_cpu_model: e.target.value })} className="w-full border border-slate-300 rounded px-2 py-1.5">
+                  <option value="x86-64-v2-AES">x86-64-v2-AES (Broadest x86)</option>
+                  <option value="x86-64-v3">x86-64-v3 (AVX2 / Recommended)</option>
+                  <option value="x86-64-v4">x86-64-v4 (AVX-512)</option>
+                  <option value="qemu64">qemu64 (Universal)</option>
+                </select>
+              </div>
+              <label className="flex items-center gap-1.5 pt-4">
+                <input type="checkbox" checked={vmGuard.require_encrypted_transport} onChange={(e) => setVmGuard({ ...vmGuard, require_encrypted_transport: e.target.checked })} />
+                Require TLS/SSH transport
+              </label>
+            </div>
+            <div className="flex gap-2">
+              {isAdmin && (
+                <button
+                  onClick={async () => {
+                    try {
+                      await reqJSON('/api/v1/ops/vmotion/guardrails', { method: 'PUT', body: JSON.stringify(vmGuard) });
+                      notify('vMotion guardrails & EVC baseline saved.');
+                    } catch (e) { fail(e); }
+                  }}
+                  className="px-3 py-1.5 bg-teal-600 text-white rounded text-xs font-medium"
+                >
+                  Save Guardrails
+                </button>
+              )}
+              {canOperate && (
+                <button
+                  onClick={async () => {
+                    try {
+                      const res = await reqJSON<{ profile?: string; target?: string; raw_qemu: string }>('/api/v1/ops/vmotion/evc-apply', {
+                        method: 'POST',
+                        body: JSON.stringify({ host_id: vmSrcHost, instance_name: vmName.trim(), evc_cpu_model: vmGuard.evc_cpu_model }),
+                      });
+                      notify(`Applied EVC baseline (${res.raw_qemu}) to ${res.target || res.profile}.`);
+                    } catch (e) { fail(e); }
+                  }}
+                  className="px-3 py-1.5 bg-slate-800 text-white rounded text-xs font-medium"
+                >
+                  Apply EVC Baseline {vmName.trim() ? `to ${vmName.trim()}` : 'Profile'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

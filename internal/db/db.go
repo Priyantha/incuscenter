@@ -1121,6 +1121,15 @@ CREATE TABLE IF NOT EXISTS drs_run_history (
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_drs_run_history_created ON drs_run_history(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS vmotion_guardrails_config (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	max_concurrent_per_host INTEGER NOT NULL DEFAULT 2,
+	require_encrypted_transport INTEGER NOT NULL DEFAULT 1,
+	cpu_baseline_mode TEXT NOT NULL DEFAULT 'warn' CHECK(cpu_baseline_mode IN ('off', 'warn', 'enforce')),
+	evc_cpu_model TEXT NOT NULL DEFAULT 'x86-64-v3',
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 func migrate(conn *sql.DB) error {
