@@ -459,6 +459,9 @@ func (s *Server) StartContinuousDRS(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if !s.isControlPlaneLeader() {
+					continue
+				}
 				cfg := s.loadDRSSchedulerConfig(ctx)
 				if !cfg.Enabled {
 					continue

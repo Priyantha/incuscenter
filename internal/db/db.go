@@ -1201,7 +1201,96 @@ var schemaMigrations = []SchemaMigration{
 			return nil
 		},
 	},
+	{
+		Version: 4,
+		Name:    "0004_v0_6_ha_resource_pools_sdrs",
+		Apply: func(conn *sql.DB) error {
+			if _, err := conn.Exec(migration0004SQL); err != nil {
+				return fmt.Errorf("migration 0004: %w", err)
+			}
+			return nil
+		},
+	},
 }
+
+const migration0004SQL = `
+CREATE TABLE IF NOT EXISTS ha_control_plane_leases (
+	lease_name TEXT PRIMARY KEY,
+	holder_id TEXT NOT NULL,
+	holder_hostname TEXT NOT NULL DEFAULT '',
+	holder_endpoint TEXT NOT NULL DEFAULT '',
+	lease_epoch INTEGER NOT NULL DEFAULT 1,
+	acquired_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	renewed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	expires_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ha_control_plane_peers (
+	node_id TEXT PRIMARY KEY,
+	hostname TEXT NOT NULL DEFAULT '',
+	api_url TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT 'standby',
+	version TEXT NOT NULL DEFAULT '',
+	db_driver TEXT NOT NULL DEFAULT 'sqlite',
+	last_heartbeat_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS resource_pools (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	parent_id TEXT NOT NULL DEFAULT '',
+	host_id TEXT NOT NULL DEFAULT '',
+	cpu_reservation INTEGER NOT NULL DEFAULT 0,
+	cpu_limit INTEGER NOT NULL DEFAULT 0,
+	cpu_shares INTEGER NOT NULL DEFAULT 1000,
+	memory_reservation_mb INTEGER NOT NULL DEFAULT 0,
+	memory_limit_mb INTEGER NOT NULL DEFAULT 0,
+	memory_shares INTEGER NOT NULL DEFAULT 1000,
+	expandable_reservation INTEGER NOT NULL DEFAULT 1,
+	description TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS resource_pool_members (
+	id TEXT PRIMARY KEY,
+	pool_id TEXT NOT NULL,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(host_id, project, instance_name)
+);
+CREATE INDEX IF NOT EXISTS idx_resource_pool_members_pool ON resource_pool_members(pool_id);
+
+CREATE TABLE IF NOT EXISTS storage_drs_config (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	enabled INTEGER NOT NULL DEFAULT 0,
+	automation_level TEXT NOT NULL DEFAULT 'partially_automated' CHECK(automation_level IN ('manual', 'partially_automated', 'fully_automated')),
+	interval_minutes INTEGER NOT NULL DEFAULT 30,
+	space_threshold_pct INTEGER NOT NULL DEFAULT 80,
+	imbalance_threshold_pct INTEGER NOT NULL DEFAULT 15,
+	io_latency_threshold_iops INTEGER NOT NULL DEFAULT 500,
+	max_migrations_per_cycle INTEGER NOT NULL DEFAULT 2,
+	cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+	respect_spbm INTEGER NOT NULL DEFAULT 1,
+	last_run_at DATETIME,
+	last_summary TEXT NOT NULL DEFAULT '',
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS storage_drs_run_history (
+	id TEXT PRIMARY KEY,
+	trigger_source TEXT NOT NULL DEFAULT 'scheduled',
+	automation_level TEXT NOT NULL DEFAULT 'partially_automated',
+	proposals_count INTEGER NOT NULL DEFAULT 0,
+	executed_count INTEGER NOT NULL DEFAULT 0,
+	skipped_count INTEGER NOT NULL DEFAULT 0,
+	details_json TEXT NOT NULL DEFAULT '{}',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_storage_drs_run_history_created ON storage_drs_run_history(created_at DESC);
+`
 
 // SchemaVersion returns the highest applied migration version recorded in schema_migrations.
 func SchemaVersion(conn *sql.DB) (int, error) {

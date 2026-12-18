@@ -22,6 +22,7 @@ import (
 	"incuscenter/internal/collector"
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/federation"
+	"incuscenter/internal/ha"
 	"incuscenter/internal/incus"
 	"incuscenter/internal/migrate"
 	"incuscenter/internal/notifications"
@@ -43,6 +44,7 @@ type Server struct {
 	notif     *notifications.Engine
 	billing   *billing.Engine
 	fed       *federation.Engine
+	haCoord   *ha.Coordinator
 	devOrigin string
 	staticFS  fs.FS
 }
@@ -80,6 +82,11 @@ func (s *Server) BillingEngine() *billing.Engine {
 // FederationEngine returns the optional Hub/Provider federation engine.
 func (s *Server) FederationEngine() *federation.Engine {
 	return s.fed
+}
+
+// SetHACoordinator attaches the Control-Plane HA leader-election coordinator.
+func (s *Server) SetHACoordinator(coord *ha.Coordinator) {
+	s.haCoord = coord
 }
 
 // Handler returns the configured HTTP handler with CORS and security headers.
@@ -500,11 +507,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/ha/admission-control", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetHAAdmissionControl))
 	mux.HandleFunc("PUT /api/v1/ha/admission-control/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveHAAdmissionConfig))
 
-	// Strategic vCenter Enterprise Epics: vLCM Rolling Upgrades, Host Profiles, SPBM, Continuous DRS & Live vMotion
+	// Strategic Enterprise Epics: vLCM Rolling Upgrades, Host Profiles, SPBM, Continuous DRS & Live vMotion
 	s.registerVLCMRoutes(mux)
 	s.registerHostProfileRoutes(mux)
 	s.registerSPBMRoutes(mux)
 	s.registerContinuousDRSRoutes(mux)
+
+	// v0.6.0 Epics: Control-Plane HA, Live Storage vMotion, Hierarchical Resource Pools & Advanced Storage DRS
+	s.registerControlPlaneHARoutes(mux)
+	s.registerStorageVMotionRoutes(mux)
+	s.registerResourcePoolRoutes(mux)
+	s.registerStorageDRSRoutes(mux)
 
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {

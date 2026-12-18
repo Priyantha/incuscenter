@@ -18,6 +18,7 @@ import (
 	"incuscenter/internal/config"
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/db"
+	"incuscenter/internal/ha"
 	"incuscenter/internal/migrate"
 	"incuscenter/internal/notifications"
 	"incuscenter/internal/sysbackup"
@@ -124,8 +125,12 @@ func main() {
 	go sysBackupMgr.Start(ctx)
 
 	apiSrv := api.NewServer(sqlDB, vault, authSvc, col, alertEval, replSched, sysBackupMgr, cfg.StaticDevOrigin, web.DistFS())
+	haCoord := ha.NewCoordinator(sqlDB, os.Getenv("INCUSCENTER_NODE_ID"), os.Getenv("INCUSCENTER_PUBLIC_URL"), api.BuildVersion, cfg.DBDriver, 15*time.Second)
+	haCoord.Start(ctx)
+	apiSrv.SetHACoordinator(haCoord)
 	go apiSrv.ReconcileInterruptedTasks(ctx)
 	apiSrv.StartContinuousDRS(ctx)
+	apiSrv.StartStorageDRS(ctx)
 	notifEng := apiSrv.NotifEngine()
 	go notifEng.Start(ctx)
 	go apiSrv.BillingEngine().Start(ctx, col.GetAllSnapshots)

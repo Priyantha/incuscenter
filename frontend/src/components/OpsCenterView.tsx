@@ -8,6 +8,7 @@ import { ProxmoxAutomationPanel } from './ProxmoxAutomationPanel';
 import { IPAMAndOvercommitPanel } from './IPAMAndOvercommitPanel';
 import { VSphereParityPanel } from './VSphereParityPanel';
 import { VSphereEnterprisePanel } from './VSphereEnterprisePanel';
+import { V060EnterprisePanel } from './V060EnterprisePanel';
 import type { HostSnapshot, Role } from '../types';
 
 interface OpsCenterViewProps {
@@ -19,7 +20,7 @@ interface OpsCenterViewProps {
 export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRole, onRefreshTasks }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
-  const [tab, setTab] = useState<'capacity' | 'governance' | 'vmware' | 'proxmox_tools' | 'ipam_overcommit' | 'vsphere_parity' | 'vsphere_enterprise' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
+  const [tab, setTab] = useState<'capacity' | 'governance' | 'vmware' | 'proxmox_tools' | 'ipam_overcommit' | 'vsphere_parity' | 'vsphere_enterprise' | 'v060_enterprise' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
   const [drift, setDrift] = useState<Awaited<ReturnType<typeof api.complianceDrift>> | null>(null);
   const [blueprints, setBlueprints] = useState<Awaited<ReturnType<typeof api.selfServiceCatalog>>['blueprints']>([]);
   const [bpHostId, setBpHostId] = useState(snapshots[0]?.host.id || '');
@@ -97,6 +98,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
             { id: 'capacity', label: 'DRS & Capacity' },
             { id: 'vsphere_parity', label: 'Live DRS, Affinity & N+1 HA' },
             { id: 'vsphere_enterprise', label: 'vLCM, Profiles, SPBM & vMotion' },
+            { id: 'v060_enterprise', label: 'Storage vMotion, HA, Resource Pools & SDRS' },
             { id: 'governance', label: 'Governance & Automation' },
             { id: 'proxmox_tools', label: 'Proxmox, ISO, Verify & NAT' },
             { id: 'ipam_overcommit', label: 'IPAM & Overcommit' },
@@ -599,6 +601,7 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
       {tab === 'governance' && <OpsGovernancePanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'vsphere_parity' && <VSphereParityPanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'vsphere_enterprise' && <VSphereEnterprisePanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
+      {tab === 'v060_enterprise' && <V060EnterprisePanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'proxmox_tools' && <ProxmoxAutomationPanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'ipam_overcommit' && <IPAMAndOvercommitPanel snapshots={snapshots} userRole={userRole} />}
       {tab === 'vmware' && <VMwareMigrateView snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}

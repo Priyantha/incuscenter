@@ -165,6 +165,21 @@ func migratePostgres(conn *sql.DB) error {
 			return fmt.Errorf("record postgres migration 3: %w", err)
 		}
 	}
+	if !applied[4] {
+		pgDDL := TranslateSchemaToPostgres(migration0004SQL)
+		for _, stmt := range splitSQLStatements(pgDDL) {
+			if _, err := conn.Exec(stmt); err != nil {
+				preview := stmt
+				if len(preview) > 120 {
+					preview = preview[:120] + "..."
+				}
+				return fmt.Errorf("exec postgres migration 4 (%s): %w", preview, err)
+			}
+		}
+		if _, err := conn.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, 4, "0004_v0_6_ha_resource_pools_sdrs"); err != nil {
+			return fmt.Errorf("record postgres migration 4: %w", err)
+		}
+	}
 	return nil
 }
 
