@@ -62,10 +62,11 @@ type HostCredentials struct {
 
 // ServerInfo represents GET /1.0 capability and environment metadata (AU01).
 type ServerInfo struct {
-	APIExtensions []string `json:"api_extensions"`
-	APIStatus     string   `json:"api_status"`
-	APIVersion    string   `json:"api_version"`
-	Auth          string   `json:"auth"`
+	APIExtensions []string          `json:"api_extensions"`
+	APIStatus     string            `json:"api_status"`
+	APIVersion    string            `json:"api_version"`
+	Auth          string            `json:"auth"`
+	Config        map[string]string `json:"config"`
 	Environment   struct {
 		Architectures []string `json:"architectures"`
 		Driver        string   `json:"driver"`
@@ -447,6 +448,7 @@ type InstanceCreateSpec struct {
 	StatefulMigration bool     `json:"stateful_migration,omitempty"`
 	ISOPool           string   `json:"iso_pool,omitempty"`   // VM02: optional pool containing ISO volume
 	ISOVolume         string   `json:"iso_volume,omitempty"` // VM02: optional custom ISO volume to attach as boot disk
+	StoragePolicyID   string   `json:"storage_policy_id,omitempty"` // SPBM: optional enforced storage policy
 	StartNow          bool     `json:"start_now"`
 }
 

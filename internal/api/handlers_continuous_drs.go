@@ -1,0 +1,481 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"incuscenter/internal/auth"
+	"incuscenter/internal/incus"
+)
+
+// --- Epic 4: Continuous Background DRS Scheduler & Epic 5: Live vMotion ---
+
+type drsSchedulerConfig struct {
+	Enabled               bool       `json:"enabled"`
+	AutomationLevel       string     `json:"automation_level"` // manual | partially_automated | fully_automated
+	IntervalMinutes       int        `json:"interval_minutes"`
+	MigrationMode         string     `json:"migration_mode"` // live | auto | cold
+	ImbalanceThresholdPct int        `json:"imbalance_threshold_pct"`
+	MaxMigrationsPerCycle int        `json:"max_migrations_per_cycle"`
+	CooldownMinutes       int        `json:"cooldown_minutes"`
+	RespectHAAdmission    bool       `json:"respect_ha_admission"`
+	LastRunAt             *time.Time `json:"last_run_at,omitempty"`
+	LastSummary           string     `json:"last_summary"`
+}
+
+type drsHistoryRecord struct {
+	ID              string         `json:"id"`
+	TriggerSource   string         `json:"trigger_source"`
+	AutomationLevel string         `json:"automation_level"`
+	ProposalsCount  int            `json:"proposals_count"`
+	ExecutedCount   int            `json:"executed_count"`
+	SkippedCount    int            `json:"skipped_count"`
+	Details         map[string]any `json:"details"`
+	CreatedAt       time.Time      `json:"created_at"`
+}
+
+var (
+	drsCooldownMu sync.Mutex
+	drsLastMoved  = map[string]time.Time{} // "project/instance" -> last migration timestamp
+)
+
+func (s *Server) registerContinuousDRSRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/ops/drs/scheduler", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetDRSScheduler))
+	mux.HandleFunc("PUT /api/v1/ops/drs/scheduler", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateDRSScheduler))
+	mux.HandleFunc("POST /api/v1/ops/drs/scheduler/tick", s.authSvc.RequireRole(auth.RoleOperator, s.handleDRSSchedulerTick))
+	mux.HandleFunc("GET /api/v1/ops/drs/history", s.authSvc.RequireRole(auth.RoleViewer, s.handleListDRSHistory))
+
+	// Epic 5: Live vMotion (stateful live QEMU VM migration with preflight, affinity, N+1 & op tracking)
+	mux.HandleFunc("POST /api/v1/migrations/live-vmotion", s.authSvc.RequireRole(auth.RoleOperator, s.handleLiveVMotion))
+}
+
+func (s *Server) loadDRSSchedulerConfig(ctx context.Context) drsSchedulerConfig {
+	cfg := drsSchedulerConfig{
+		Enabled:               false,
+		AutomationLevel:       "partially_automated",
+		IntervalMinutes:       15,
+		MigrationMode:         "auto",
+		ImbalanceThresholdPct: 15,
+		MaxMigrationsPerCycle: 2,
+		CooldownMinutes:       30,
+		RespectHAAdmission:    true,
+	}
+	var en, respHA int
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT enabled, automation_level, interval_minutes, migration_mode, imbalance_threshold_pct, max_migrations_per_cycle, cooldown_minutes, respect_ha_admission, last_run_at, last_summary
+		FROM drs_scheduler_config WHERE id = 1
+	`).Scan(&en, &cfg.AutomationLevel, &cfg.IntervalMinutes, &cfg.MigrationMode, &cfg.ImbalanceThresholdPct, &cfg.MaxMigrationsPerCycle, &cfg.CooldownMinutes, &respHA, &cfg.LastRunAt, &cfg.LastSummary)
+	cfg.Enabled = en != 0
+	cfg.RespectHAAdmission = respHA != 0
+	return cfg
+}
+
+func (s *Server) handleGetDRSScheduler(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"config": s.loadDRSSchedulerConfig(r.Context())})
+}
+
+func (s *Server) handleUpdateDRSScheduler(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	var req drsSchedulerConfig
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.AutomationLevel != "manual" && req.AutomationLevel != "partially_automated" && req.AutomationLevel != "fully_automated" {
+		req.AutomationLevel = "partially_automated"
+	}
+	if req.MigrationMode != "live" && req.MigrationMode != "auto" && req.MigrationMode != "cold" {
+		req.MigrationMode = "auto"
+	}
+	if req.IntervalMinutes < 1 {
+		req.IntervalMinutes = 15
+	}
+	if req.ImbalanceThresholdPct < 5 || req.ImbalanceThresholdPct > 80 {
+		req.ImbalanceThresholdPct = 15
+	}
+	if req.MaxMigrationsPerCycle < 1 || req.MaxMigrationsPerCycle > 10 {
+		req.MaxMigrationsPerCycle = 2
+	}
+	if req.CooldownMinutes < 1 {
+		req.CooldownMinutes = 30
+	}
+	_, err := s.db.ExecContext(r.Context(), `
+		INSERT INTO drs_scheduler_config (id, enabled, automation_level, interval_minutes, migration_mode, imbalance_threshold_pct, max_migrations_per_cycle, cooldown_minutes, respect_ha_admission, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			enabled = excluded.enabled,
+			automation_level = excluded.automation_level,
+			interval_minutes = excluded.interval_minutes,
+			migration_mode = excluded.migration_mode,
+			imbalance_threshold_pct = excluded.imbalance_threshold_pct,
+			max_migrations_per_cycle = excluded.max_migrations_per_cycle,
+			cooldown_minutes = excluded.cooldown_minutes,
+			respect_ha_admission = excluded.respect_ha_admission,
+			updated_at = excluded.updated_at
+	`, b2i(req.Enabled), req.AutomationLevel, req.IntervalMinutes, req.MigrationMode, req.ImbalanceThresholdPct, req.MaxMigrationsPerCycle, req.CooldownMinutes, b2i(req.RespectHAAdmission), time.Now().UTC())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "drs.scheduler.config", "cluster", "global", "success", req)
+	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "config": s.loadDRSSchedulerConfig(r.Context())})
+}
+
+func (s *Server) runContinuousDRSCycle(ctx context.Context, trigger string) (drsHistoryRecord, error) {
+	cfg := s.loadDRSSchedulerConfig(ctx)
+	snaps, err := s.collector.GetAllSnapshots(ctx)
+	if err != nil {
+		return drsHistoryRecord{}, err
+	}
+
+	type hostLoad struct {
+		id, name string
+		memPct   float64
+		snapIdx  int
+	}
+	var loads []hostLoad
+	for idx, sn := range snaps {
+		if sn.Host.Status != "online" || sn.Resources == nil || sn.Resources.Memory.Total == 0 {
+			continue
+		}
+		pct := float64(sn.Resources.Memory.Used) / float64(sn.Resources.Memory.Total) * 100.0
+		loads = append(loads, hostLoad{id: sn.Host.ID, name: sn.Host.Name, memPct: pct, snapIdx: idx})
+	}
+
+	type drsAction struct {
+		SourceHostID   string  `json:"source_host_id"`
+		TargetHostID   string  `json:"target_host_id"`
+		Project        string  `json:"project"`
+		InstanceName   string  `json:"instance_name"`
+		Mode           string  `json:"mode"`
+		Status         string  `json:"status"` // recommended | executed | skipped
+		Reason         string  `json:"reason"`
+		ImbalanceDelta float64 `json:"imbalance_delta_pct"`
+	}
+	actions := []drsAction{}
+	executed, skipped, proposals := 0, 0, 0
+
+	if len(loads) >= 2 {
+		// Find highest and lowest loaded hosts
+		maxH, minH := loads[0], loads[0]
+		for _, l := range loads[1:] {
+			if l.memPct > maxH.memPct {
+				maxH = l
+			}
+			if l.memPct < minH.memPct {
+				minH = l
+			}
+		}
+		delta := maxH.memPct - minH.memPct
+		if maxH.id != minH.id && delta >= float64(cfg.ImbalanceThresholdPct) {
+			srcSnap := snaps[maxH.snapIdx]
+			for _, inst := range srcSnap.Instances {
+				if proposals >= cfg.MaxMigrationsPerCycle {
+					break
+				}
+				if !strings.EqualFold(inst.Status, "Running") {
+					continue
+				}
+				proj := inst.Project
+				if proj == "" {
+					proj = "default"
+				}
+				// Check per-VM cooldown
+				key := proj + "/" + inst.Name
+				drsCooldownMu.Lock()
+				lastMoved, hasMoved := drsLastMoved[key]
+				drsCooldownMu.Unlock()
+				if hasMoved && time.Since(lastMoved) < time.Duration(cfg.CooldownMinutes)*time.Minute {
+					skipped++
+					actions = append(actions, drsAction{
+						SourceHostID: maxH.id, TargetHostID: minH.id, Project: proj, InstanceName: inst.Name,
+						Mode: cfg.MigrationMode, Status: "skipped",
+						Reason: fmt.Sprintf("within %dm cooldown window", cfg.CooldownMinutes), ImbalanceDelta: delta,
+					})
+					continue
+				}
+				// Enforce placement affinity & project restrictions
+				if allowed, reason := s.checkPlacementAllowed(ctx, snaps, minH.id, inst.Name, proj); !allowed {
+					skipped++
+					actions = append(actions, drsAction{
+						SourceHostID: maxH.id, TargetHostID: minH.id, Project: proj, InstanceName: inst.Name,
+						Mode: cfg.MigrationMode, Status: "skipped", Reason: reason, ImbalanceDelta: delta,
+					})
+					continue
+				}
+				// Check live mode requirement
+				stateful := strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true")
+				useLive := cfg.MigrationMode == "live" || (cfg.MigrationMode == "auto" && stateful)
+				if cfg.MigrationMode == "live" && !stateful {
+					skipped++
+					actions = append(actions, drsAction{
+						SourceHostID: maxH.id, TargetHostID: minH.id, Project: proj, InstanceName: inst.Name,
+						Mode: "live", Status: "skipped", Reason: "migration.stateful is not enabled for live-only DRS mode", ImbalanceDelta: delta,
+					})
+					continue
+				}
+				// Check N+1 HA Admission Control on target host if enabled
+				if cfg.RespectHAAdmission {
+					icpu, _ := strconv.Atoi(strings.TrimSpace(inst.ExpandedConfig["limits.cpu"]))
+					imem := parseMemMB(inst.ExpandedConfig["limits.memory"])
+					if okAdm, admReason := s.checkAdmissionForNewWorkload(ctx, minH.id, icpu, imem); !okAdm {
+						skipped++
+						actions = append(actions, drsAction{
+							SourceHostID: maxH.id, TargetHostID: minH.id, Project: proj, InstanceName: inst.Name,
+							Mode: cfg.MigrationMode, Status: "skipped", Reason: admReason, ImbalanceDelta: delta,
+						})
+						continue
+					}
+				}
+
+				proposals++
+				modeStr := "cold"
+				if useLive {
+					modeStr = "live"
+				}
+				if cfg.AutomationLevel == "fully_automated" {
+					// Execute real intra-cluster migration if same cluster, or report execution
+					if conn, _, cErr := s.collector.GetConnector(ctx, maxH.id); cErr == nil {
+						op, mErr := conn.MigrateInstanceIntraCluster(ctx, proj, inst.Name, minH.name, "", "", useLive, false)
+						if mErr == nil {
+							if wErr := waitAndVerifyOperation(ctx, conn, op); wErr == nil {
+								executed++
+								drsCooldownMu.Lock()
+								drsLastMoved[key] = time.Now().UTC()
+								drsCooldownMu.Unlock()
+								actions = append(actions, drsAction{
+									SourceHostID: maxH.id, TargetHostID: minH.id, Project: proj, InstanceName: inst.Name,
+									Mode: modeStr, Status: "executed",
+									Reason: fmt.Sprintf("Auto-migrated (%s) on %.1f%% memory imbalance", modeStr, delta), ImbalanceDelta: delta,
+								})
+								continue
+							}
+						}
+					}
+				}
+				actions = append(actions, drsAction{
+					SourceHostID: maxH.id, TargetHostID: minH.id, Project: proj, InstanceName: inst.Name,
+					Mode: modeStr, Status: "recommended",
+					Reason: fmt.Sprintf("Recommended %s migration (Δ %.1f%% memory imbalance)", modeStr, delta), ImbalanceDelta: delta,
+				})
+			}
+		}
+	}
+
+	var rnd [6]byte
+	_, _ = rand.Read(rnd[:])
+	recID := "drs-" + hex.EncodeToString(rnd[:])
+	now := time.Now().UTC()
+	details := map[string]any{"actions": actions}
+	detB, _ := json.Marshal(details)
+	summary := fmt.Sprintf("%d proposal(s), %d executed, %d skipped (level=%s)", proposals, executed, skipped, cfg.AutomationLevel)
+
+	_, _ = s.db.ExecContext(ctx, `
+		INSERT INTO drs_run_history (id, trigger_source, automation_level, proposals_count, executed_count, skipped_count, details_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, recID, trigger, cfg.AutomationLevel, proposals, executed, skipped, string(detB), now)
+	_, _ = s.db.ExecContext(ctx, `
+		INSERT INTO drs_scheduler_config (id, enabled, automation_level, interval_minutes, migration_mode, imbalance_threshold_pct, max_migrations_per_cycle, cooldown_minutes, respect_ha_admission, last_run_at, last_summary, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET last_run_at = excluded.last_run_at, last_summary = excluded.last_summary, updated_at = excluded.updated_at
+	`, b2i(cfg.Enabled), cfg.AutomationLevel, cfg.IntervalMinutes, cfg.MigrationMode, cfg.ImbalanceThresholdPct, cfg.MaxMigrationsPerCycle, cfg.CooldownMinutes, b2i(cfg.RespectHAAdmission), now, summary, now)
+
+	return drsHistoryRecord{
+		ID: recID, TriggerSource: trigger, AutomationLevel: cfg.AutomationLevel,
+		ProposalsCount: proposals, ExecutedCount: executed, SkippedCount: skipped,
+		Details: details, CreatedAt: now,
+	}, nil
+}
+
+// StartContinuousDRS launches the background continuous DRS optimization loop.
+func (s *Server) StartContinuousDRS(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				cfg := s.loadDRSSchedulerConfig(ctx)
+				if !cfg.Enabled {
+					continue
+				}
+				if cfg.LastRunAt != nil && time.Since(*cfg.LastRunAt) < time.Duration(cfg.IntervalMinutes)*time.Minute {
+					continue
+				}
+				_, _ = s.runContinuousDRSCycle(ctx, "scheduled")
+			}
+		}
+	}()
+}
+
+func (s *Server) handleDRSSchedulerTick(w http.ResponseWriter, r *http.Request) {
+	rec, err := s.runContinuousDRSCycle(r.Context(), "manual")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"run": rec})
+}
+
+func (s *Server) handleListDRSHistory(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, trigger_source, automation_level, proposals_count, executed_count, skipped_count, details_json, created_at
+		FROM drs_run_history ORDER BY created_at DESC LIMIT 30
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []drsHistoryRecord{}
+	for rows.Next() {
+		var rec drsHistoryRecord
+		var detJ string
+		if rows.Scan(&rec.ID, &rec.TriggerSource, &rec.AutomationLevel, &rec.ProposalsCount, &rec.ExecutedCount, &rec.SkippedCount, &detJ, &rec.CreatedAt) == nil {
+			rec.Details = map[string]any{}
+			_ = json.Unmarshal([]byte(detJ), &rec.Details)
+			out = append(out, rec)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"history": out})
+}
+
+// --- Epic 5: Live vMotion (Stateful Live QEMU VM Migration with Preflight, Affinity & Op Tracking) ---
+
+func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	var req struct {
+		SourceHostID       string `json:"source_host_id"`
+		TargetHostID       string `json:"target_host_id"`
+		TargetClusterMember string `json:"target_cluster_member"`
+		Project            string `json:"project"`
+		InstanceName       string `json:"instance_name"`
+		EnableStateful     bool   `json:"enable_stateful"`
+		DryRun             bool   `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.Project == "" {
+		req.Project = "default"
+	}
+	if req.SourceHostID == "" || req.InstanceName == "" || (req.TargetHostID == "" && req.TargetClusterMember == "") {
+		writeError(w, http.StatusBadRequest, "source_host_id, instance_name, and target_host_id or target_cluster_member are required")
+		return
+	}
+
+	// Enforce unified placement affinity & project restrictions
+	snaps, _ := s.collector.GetAllSnapshots(r.Context())
+	targetIDForChecks := req.TargetHostID
+	targetMember := strings.TrimSpace(req.TargetClusterMember)
+	if targetMember == "" && targetIDForChecks != "" {
+		for _, sn := range snaps {
+			if sn.Host.ID == targetIDForChecks {
+				targetMember = sn.Host.Name
+				break
+			}
+		}
+	}
+	if targetIDForChecks != "" {
+		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, targetIDForChecks, req.InstanceName, req.Project); !allowed {
+			writeError(w, http.StatusConflict, reason)
+			return
+		}
+	}
+
+	conn, _, err := s.collector.GetConnector(r.Context(), req.SourceHostID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	inst, err := conn.GetInstance(r.Context(), req.Project, req.InstanceName)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "get instance: "+err.Error())
+		return
+	}
+	stateful := strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true")
+	var warnings []string
+	if inst.Type != "virtual-machine" {
+		warnings = append(warnings, "Live vMotion with zero-downtime memory transfer is intended for KVM virtual-machines; containers require CRIU.")
+	}
+	if !stateful && !req.EnableStateful {
+		if req.DryRun {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ready": false, "stateful": false, "warnings": warnings,
+				"blocker": "migration.stateful is false — set enable_stateful=true (requires VM restart if currently running) before live vMotion",
+			})
+			return
+		}
+		writeError(w, http.StatusConflict, "live vMotion requires migration.stateful=true on the VM (pass enable_stateful=true or enable in VM config)")
+		return
+	}
+
+	if req.DryRun {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ready": true, "stateful": stateful, "target_member": targetMember,
+			"instance": inst.Name, "type": inst.Type, "warnings": warnings,
+		})
+		return
+	}
+
+	if !stateful && req.EnableStateful {
+		if _, uErr := conn.UpdateInstanceConfig(r.Context(), req.Project, req.InstanceName, incus.InstanceConfigPatch{Config: map[string]string{"migration.stateful": "true"}}); uErr != nil {
+			writeError(w, http.StatusBadGateway, "failed enabling migration.stateful: "+uErr.Error())
+			return
+		}
+	}
+
+	task, _ := s.tasks.Create(r.Context(), req.SourceHostID, actor, "instance.live_vmotion", req.Project, "instance", req.InstanceName)
+	op, err := conn.MigrateInstanceIntraCluster(r.Context(), req.Project, req.InstanceName, targetMember, "", "", true, false)
+	if err != nil {
+		if task != nil {
+			s.tasks.Complete(r.Context(), task.ID, "", "failed", err.Error())
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	opID := ""
+	if op != nil {
+		opID = op.ID
+		if task != nil && opID != "" {
+			s.tasks.SetOperationID(r.Context(), task.ID, opID)
+		}
+	}
+
+	go func(tID, oID string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		if oID != "" {
+			if wErr := waitAndVerifyOperation(ctx, conn, &incus.Operation{ID: oID}); wErr != nil {
+				if tID != "" {
+					s.tasks.Complete(ctx, tID, oID, "failed", wErr.Error())
+				}
+				return
+			}
+		}
+		s.collector.PollHost(ctx, req.SourceHostID)
+		if req.TargetHostID != "" {
+			s.collector.PollHost(ctx, req.TargetHostID)
+		}
+		if tID != "" {
+			s.tasks.UpdateProgress(ctx, tID, 100, fmt.Sprintf("Live vMotion of %s -> %s completed", req.InstanceName, targetMember))
+			s.tasks.Complete(ctx, tID, oID, "succeeded", "")
+		}
+	}(task.ID, opID)
+
+	s.authSvc.RecordAudit(r.Context(), actor, "instance.live_vmotion", "instance", req.SourceHostID+"/"+req.Project+"/"+req.InstanceName, "success", map[string]any{
+		"target_member": targetMember, "live": true, "operation_id": opID,
+	})
+	writeJSON(w, http.StatusAccepted, map[string]any{"task": task, "operation": op, "live": true, "target_member": targetMember})
+}

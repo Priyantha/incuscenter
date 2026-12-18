@@ -484,6 +484,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/ha/admission-control", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetHAAdmissionControl))
 	mux.HandleFunc("PUT /api/v1/ha/admission-control/config", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveHAAdmissionConfig))
 
+	// Strategic vCenter Enterprise Epics: vLCM Rolling Upgrades, Host Profiles, SPBM, Continuous DRS & Live vMotion
+	s.registerVLCMRoutes(mux)
+	s.registerHostProfileRoutes(mux)
+	s.registerSPBMRoutes(mux)
+	s.registerContinuousDRSRoutes(mux)
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})

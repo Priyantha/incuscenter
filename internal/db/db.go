@@ -1025,6 +1025,102 @@ CREATE TABLE IF NOT EXISTS ha_admission_config (
 	enforce_on_evacuate INTEGER NOT NULL DEFAULT 1,
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS cluster_upgrade_runs (
+	id TEXT PRIMARY KEY,
+	cluster_host_id TEXT NOT NULL,
+	strategy TEXT NOT NULL DEFAULT 'rolling_maintenance' CHECK(strategy IN ('incusos_update', 'rolling_maintenance', 'package_upgrade')),
+	target_channel TEXT NOT NULL DEFAULT 'stable',
+	members_json TEXT NOT NULL DEFAULT '[]',
+	current_member TEXT NOT NULL DEFAULT '',
+	current_step TEXT NOT NULL DEFAULT 'preflight',
+	status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'paused', 'completed', 'failed', 'aborted')),
+	dry_run INTEGER NOT NULL DEFAULT 0,
+	log_json TEXT NOT NULL DEFAULT '[]',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_cluster_upgrade_runs_created ON cluster_upgrade_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS host_profiles (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	desired_incus_config_json TEXT NOT NULL DEFAULT '{}',
+	required_networks_json TEXT NOT NULL DEFAULT '[]',
+	required_storage_pools_json TEXT NOT NULL DEFAULT '[]',
+	required_profiles_json TEXT NOT NULL DEFAULT '[]',
+	attached_host_ids_json TEXT NOT NULL DEFAULT '[]',
+	auto_remediate INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS host_profile_compliance (
+	profile_id TEXT NOT NULL REFERENCES host_profiles(id) ON DELETE CASCADE,
+	host_id TEXT NOT NULL,
+	compliant INTEGER NOT NULL DEFAULT 0,
+	drift_items_json TEXT NOT NULL DEFAULT '[]',
+	checked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	remediated_at DATETIME,
+	PRIMARY KEY(profile_id, host_id)
+);
+
+CREATE TABLE IF NOT EXISTS storage_policies (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	tier TEXT NOT NULL DEFAULT 'silver-zfs',
+	required_drivers_json TEXT NOT NULL DEFAULT '[]',
+	min_free_gb INTEGER NOT NULL DEFAULT 0,
+	max_iops_read INTEGER NOT NULL DEFAULT 0,
+	max_iops_write INTEGER NOT NULL DEFAULT 0,
+	max_mbps_read INTEGER NOT NULL DEFAULT 0,
+	max_mbps_write INTEGER NOT NULL DEFAULT 0,
+	require_encryption INTEGER NOT NULL DEFAULT 0,
+	require_replication INTEGER NOT NULL DEFAULT 0,
+	enforced INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS instance_storage_policies (
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	policy_id TEXT NOT NULL REFERENCES storage_policies(id) ON DELETE CASCADE,
+	compliant INTEGER NOT NULL DEFAULT 1,
+	violations_json TEXT NOT NULL DEFAULT '[]',
+	last_checked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY(host_id, project, instance_name)
+);
+
+CREATE TABLE IF NOT EXISTS drs_scheduler_config (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	enabled INTEGER NOT NULL DEFAULT 0,
+	automation_level TEXT NOT NULL DEFAULT 'partially_automated' CHECK(automation_level IN ('manual', 'partially_automated', 'fully_automated')),
+	interval_minutes INTEGER NOT NULL DEFAULT 15,
+	migration_mode TEXT NOT NULL DEFAULT 'auto' CHECK(migration_mode IN ('live', 'auto', 'cold')),
+	imbalance_threshold_pct INTEGER NOT NULL DEFAULT 15,
+	max_migrations_per_cycle INTEGER NOT NULL DEFAULT 2,
+	cooldown_minutes INTEGER NOT NULL DEFAULT 30,
+	respect_ha_admission INTEGER NOT NULL DEFAULT 1,
+	last_run_at DATETIME,
+	last_summary TEXT NOT NULL DEFAULT '',
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS drs_run_history (
+	id TEXT PRIMARY KEY,
+	trigger_source TEXT NOT NULL DEFAULT 'scheduled',
+	automation_level TEXT NOT NULL DEFAULT 'partially_automated',
+	proposals_count INTEGER NOT NULL DEFAULT 0,
+	executed_count INTEGER NOT NULL DEFAULT 0,
+	skipped_count INTEGER NOT NULL DEFAULT 0,
+	details_json TEXT NOT NULL DEFAULT '{}',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_drs_run_history_created ON drs_run_history(created_at DESC);
 `
 
 func migrate(conn *sql.DB) error {

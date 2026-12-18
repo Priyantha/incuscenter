@@ -110,6 +110,11 @@ func (s *Server) handleCreateInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, admReason)
 		return
 	}
+	// Enforce Storage Policy Based Management (SPBM) when a storage_policy_id is attached.
+	if okSPBM, spbmReason := s.checkStoragePolicyForCreate(r.Context(), hostID, spec.Pool, spec.StoragePolicyID); !okSPBM {
+		writeError(w, http.StatusConflict, spbmReason)
+		return
+	}
 
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
 	if err != nil {

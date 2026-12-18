@@ -1,0 +1,236 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"incuscenter/internal/incus"
+)
+
+func TestStrategicVCenterEpicsE2E(t *testing.T) {
+	// 1. Epic 1 (vLCM): Preflight blocks rolling upgrade when N+1 is violated; dry-run & live rolling wave succeed when compliant.
+	t.Run("vLCM_Preflight_And_RollingWave", func(t *testing.T) {
+		var evacCalls, restoreCalls atomic.Int32
+		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/1.0":
+				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"node1","server_clustered":true},"config":{"images.auto_update_interval":"24"}}}`)
+			case r.URL.Path == "/1.0/resources":
+				io.WriteString(w, `{"type":"sync","metadata":{"cpu":{"total":8},"memory":{"used":1073741824,"total":17179869184}}}`)
+			case r.URL.Path == "/1.0/cluster/members":
+				io.WriteString(w, `{"type":"sync","metadata":[{"server_name":"node1","url":"https://10.1.0.1:8443","status":"Online"},{"server_name":"node2","url":"https://10.1.0.2:8443","status":"Online"}]}`)
+			case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/state"):
+				var body struct{ Action string }
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.Action == "evacuate" {
+					evacCalls.Add(1)
+				} else if body.Action == "restore" {
+					restoreCalls.Add(1)
+				}
+				io.WriteString(w, assuranceOK)
+			default:
+				io.WriteString(w, assuranceOK)
+			}
+		})
+		ctx := context.Background()
+		c.s.collector.PollHost(ctx, "target")
+
+		// Enforce N+1 on evacuate: only 1 registered host snapshot -> preflight MUST report not ready & block live run with 409!
+		parityOK(t, c.call(t, "PUT", "ha/admission-control/config", haAdmissionConfig{ReservedHostFailures: 1, EnforceOnEvacuate: true}))
+		pf := c.call(t, "POST", "ops/lifecycle/preflight", map[string]any{"cluster_host_id": "target"})
+		parityOK(t, pf)
+		var pfRes struct {
+			Ready    bool     `json:"ready"`
+			Blockers []string `json:"blockers"`
+		}
+		_ = json.Unmarshal(pf.Body.Bytes(), &pfRes)
+		if pfRes.Ready || len(pfRes.Blockers) == 0 {
+			t.Fatalf("expected vLCM preflight to block single-host cluster under N+1, got %+v", pfRes)
+		}
+		blocked := c.call(t, "POST", "ops/lifecycle/runs", map[string]any{"cluster_host_id": "target", "strategy": "rolling_maintenance", "dry_run": false})
+		if blocked.Code != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict when preflight fails, got %d %s", blocked.Code, blocked.Body.String())
+		}
+
+		// Disable N+1 evacuate block so we can verify full sequential evacuate -> upgrade -> restore wave across both members
+		parityOK(t, c.call(t, "PUT", "ha/admission-control/config", haAdmissionConfig{ReservedHostFailures: 1, EnforceOnEvacuate: false}))
+		live := c.call(t, "POST", "ops/lifecycle/runs", map[string]any{"cluster_host_id": "target", "strategy": "rolling_maintenance", "dry_run": false})
+		if live.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted for rolling run, got %d %s", live.Code, live.Body.String())
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if evacCalls.Load() >= 2 && restoreCalls.Load() >= 2 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if evacCalls.Load() != 2 || restoreCalls.Load() != 2 {
+			t.Fatalf("expected 2 evacuates and 2 restores across 2-node cluster, got evac=%d restore=%d", evacCalls.Load(), restoreCalls.Load())
+		}
+	})
+
+	// 2. Epic 2 (Host Profiles): Detects real /1.0 config drift, auto-remediates via PATCH /1.0, and confirms compliance.
+	t.Run("HostProfiles_Drift_And_AutoRemediate", func(t *testing.T) {
+		var currentVal atomic.Value
+		currentVal.Store("24")
+		var patches atomic.Int32
+		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/1.0":
+				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"node1"},"config":{"images.auto_update_interval":"`+currentVal.Load().(string)+`"}}}`)
+			case r.Method == "PATCH" && r.URL.Path == "/1.0":
+				var body struct{ Config map[string]string }
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if v, ok := body.Config["images.auto_update_interval"]; ok {
+					currentVal.Store(v)
+					patches.Add(1)
+				}
+				io.WriteString(w, assuranceOK)
+			default:
+				io.WriteString(w, assuranceOK)
+			}
+		})
+		rr := c.call(t, "POST", "ops/host-profiles", map[string]any{
+			"name":                 "prod-baseline",
+			"desired_incus_config": map[string]string{"images.auto_update_interval": "6"},
+			"attached_host_ids":    []string{"target"},
+		})
+		parityOK(t, rr)
+		var created struct{ Profile hostProfile }
+		_ = json.Unmarshal(rr.Body.Bytes(), &created)
+
+		// Check drift -> must detect 24 != 6
+		chk := c.call(t, "POST", "ops/host-profiles/"+created.Profile.ID+"/check", map[string]any{})
+		parityOK(t, chk)
+		var chkRes struct {
+			AllCompliant bool `json:"all_compliant"`
+		}
+		_ = json.Unmarshal(chk.Body.Bytes(), &chkRes)
+		if chkRes.AllCompliant {
+			t.Fatal("expected config drift (24 != 6) to be detected")
+		}
+
+		// Remediate -> must PATCH /1.0 and return compliant=true!
+		rem := c.call(t, "POST", "ops/host-profiles/"+created.Profile.ID+"/remediate", map[string]any{})
+		parityOK(t, rem)
+		if patches.Load() != 1 || currentVal.Load().(string) != "6" {
+			t.Fatalf("expected 1 PATCH setting value to '6', got patches=%d val=%q", patches.Load(), currentVal.Load().(string))
+		}
+		chk2 := c.call(t, "POST", "ops/host-profiles/"+created.Profile.ID+"/check", map[string]any{})
+		_ = json.Unmarshal(chk2.Body.Bytes(), &chkRes)
+		if !chkRes.AllCompliant {
+			t.Fatal("expected host to be compliant after remediation")
+		}
+	})
+
+	// 3. Epic 3 (SPBM): Enforced storage policy blocks non-compliant pool driver (409) and allows compliant pool.
+	t.Run("SPBM_Enforcement_And_Compliance", func(t *testing.T) {
+		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/1.0":
+				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"node1"}}}`)
+			case "/1.0/storage-pools":
+				io.WriteString(w, `{"type":"sync","metadata":[{"name":"slow-dir","driver":"dir"},{"name":"fast-zfs","driver":"zfs"}]}`)
+			default:
+				io.WriteString(w, assuranceOK)
+			}
+		})
+		c.s.collector.PollHost(context.Background(), "target")
+
+		pr := c.call(t, "POST", "ops/storage-policies", map[string]any{
+			"name":             "gold-zfs-only",
+			"tier":             "gold-nvme",
+			"required_drivers": []string{"zfs"},
+			"max_iops_read":    3000,
+			"enforced":         true,
+		})
+		parityOK(t, pr)
+		var pol struct{ Policy storagePolicy }
+		_ = json.Unmarshal(pr.Body.Bytes(), &pol)
+
+		// Attempt creating instance on 'slow-dir' with gold-zfs-only policy -> MUST return 409 Conflict!
+		bad := c.call(t, "POST", "hosts/target/instances", map[string]any{
+			"name": "db-01", "project": "default", "type": "container",
+			"source_type": "remote", "remote_alias": "alpine/3.21",
+			"pool": "slow-dir", "storage_policy_id": pol.Policy.ID,
+		})
+		if bad.Code != http.StatusConflict || !strings.Contains(bad.Body.String(), "SPBM") {
+			t.Fatalf("expected 409 Conflict from SPBM on dir pool, got %d %s", bad.Code, bad.Body.String())
+		}
+
+		// Creating on 'fast-zfs' MUST pass SPBM check!
+		good := c.call(t, "POST", "hosts/target/instances", map[string]any{
+			"name": "db-01", "project": "default", "type": "container",
+			"source_type": "remote", "remote_alias": "alpine/3.21",
+			"pool": "fast-zfs", "storage_policy_id": pol.Policy.ID,
+		})
+		if good.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted on compliant zfs pool, got %d %s", good.Code, good.Body.String())
+		}
+	})
+
+	// 4. Epic 4 (Continuous DRS) & Epic 5 (Live vMotion): Scheduler tick + Live vMotion stateful enforcement & live=true!
+	t.Run("ContinuousDRS_And_LiveVMotion", func(t *testing.T) {
+		var liveMigrated atomic.Int32
+		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/1.0":
+				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"source"}}}`)
+			case r.URL.Path == "/1.0/resources":
+				io.WriteString(w, `{"type":"sync","metadata":{"cpu":{"total":16},"memory":{"used":15032385536,"total":17179869184}}}`)
+			case r.URL.Path == "/1.0/instances":
+				io.WriteString(w, `{"type":"sync","metadata":[{"name":"app-vm","type":"virtual-machine","status":"Running","project":"default","expanded_config":{"migration.stateful":"true","limits.cpu":"1","limits.memory":"2GiB"}}]}`)
+			case r.URL.Path == "/1.0/instances/app-vm" && r.Method == "GET":
+				io.WriteString(w, `{"type":"sync","metadata":{"name":"app-vm","type":"virtual-machine","status":"Running","project":"default","expanded_config":{"migration.stateful":"true"}}}`)
+			case r.URL.Path == "/1.0/instances/app-vm" && r.Method == "POST":
+				var body struct {
+					Migration bool `json:"migration"`
+					Live      bool `json:"live"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.Migration && body.Live {
+					liveMigrated.Add(1)
+				}
+				w.WriteHeader(202)
+				io.WriteString(w, assuranceAsync)
+			case r.URL.Path == "/1.0/operations/check-op":
+				io.WriteString(w, assuranceDone)
+			default:
+				io.WriteString(w, assuranceOK)
+			}
+		})
+		ctx := context.Background()
+		_, _ = c.s.collector.CreateHost(ctx, incus.HostRecord{ID: "peer", Name: "peer", TransportType: incus.TransportDemo, Endpoint: "demo://peer", Enabled: true}, incus.HostCredentials{})
+		c.s.collector.PollHost(ctx, "target")
+		c.s.collector.PollHost(ctx, "peer")
+
+		// Configure Continuous DRS scheduler and trigger manual cycle
+		parityOK(t, c.call(t, "PUT", "ops/drs/scheduler", map[string]any{
+			"enabled": true, "automation_level": "partially_automated", "interval_minutes": 10,
+			"migration_mode": "live", "imbalance_threshold_pct": 15, "respect_ha_admission": false,
+		}))
+		tick := c.call(t, "POST", "ops/drs/scheduler/tick", map[string]any{})
+		parityOK(t, tick)
+		var tickRes struct{ Run drsHistoryRecord }
+		_ = json.Unmarshal(tick.Body.Bytes(), &tickRes)
+		if tickRes.Run.ProposalsCount != 1 {
+			t.Fatalf("expected 1 live DRS proposal from continuous scheduler, got %+v", tickRes.Run)
+		}
+
+		// Live vMotion execution must send Live: true and persist operation_id
+		vm := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
+			"source_host_id": "target", "target_host_id": "peer",
+			"project": "default", "instance_name": "app-vm",
+		})
+		if vm.Code != http.StatusAccepted || liveMigrated.Load() != 1 {
+			t.Fatalf("expected 202 Accepted + 1 live migration call, got HTTP %d live=%d body=%s", vm.Code, liveMigrated.Load(), vm.Body.String())
+		}
+	})
+}

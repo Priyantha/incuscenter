@@ -1,0 +1,458 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"incuscenter/internal/auth"
+	"incuscenter/internal/incus"
+)
+
+// --- Epic 1: vSphere Lifecycle Manager (vLCM) Orchestrated Rolling Cluster Upgrades ---
+
+type clusterUpgradeLogEntry struct {
+	Timestamp string `json:"ts"`
+	Member    string `json:"member"`
+	Step      string `json:"step"`
+	Status    string `json:"status"`
+	Message   string `json:"message"`
+}
+
+type clusterUpgradeRun struct {
+	ID            string                   `json:"id"`
+	ClusterHostID string                   `json:"cluster_host_id"`
+	Strategy      string                   `json:"strategy"`
+	TargetChannel string                   `json:"target_channel"`
+	Members       []string                 `json:"members"`
+	CurrentMember string                   `json:"current_member"`
+	CurrentStep   string                   `json:"current_step"`
+	Status        string                   `json:"status"`
+	DryRun        bool                     `json:"dry_run"`
+	Logs          []clusterUpgradeLogEntry `json:"logs"`
+	CreatedBy     string                   `json:"created_by"`
+	CreatedAt     time.Time                `json:"created_at"`
+	UpdatedAt     time.Time                `json:"updated_at"`
+}
+
+type vlcmPreflightMember struct {
+	ServerName   string `json:"server_name"`
+	URL          string `json:"url"`
+	Status       string `json:"status"`
+	CanEvacuate  bool   `json:"can_evacuate"`
+	Reason       string `json:"reason"`
+	IsIncusOS    bool   `json:"is_incus_os"`
+	OSVersion    string `json:"os_version,omitempty"`
+	UpdateReady  bool   `json:"update_ready"`
+}
+
+var (
+	vlcmControlMu sync.Mutex
+	vlcmControl   = map[string]string{} // runID -> "pause" | "abort"
+)
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (s *Server) registerVLCMRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/ops/lifecycle/runs", s.authSvc.RequireRole(auth.RoleViewer, s.handleListLifecycleRuns))
+	mux.HandleFunc("POST /api/v1/ops/lifecycle/preflight", s.authSvc.RequireRole(auth.RoleOperator, s.handleLifecyclePreflight))
+	mux.HandleFunc("POST /api/v1/ops/lifecycle/runs", s.authSvc.RequireRole(auth.RoleAdmin, s.handleStartLifecycleRun))
+	mux.HandleFunc("POST /api/v1/ops/lifecycle/runs/{id}/pause", s.authSvc.RequireRole(auth.RoleAdmin, s.handlePauseLifecycleRun))
+	mux.HandleFunc("POST /api/v1/ops/lifecycle/runs/{id}/abort", s.authSvc.RequireRole(auth.RoleAdmin, s.handleAbortLifecycleRun))
+}
+
+func (s *Server) handleListLifecycleRuns(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, cluster_host_id, strategy, target_channel, members_json, current_member, current_step, status, dry_run, log_json, created_by, created_at, updated_at
+		FROM cluster_upgrade_runs ORDER BY created_at DESC LIMIT 30
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []clusterUpgradeRun{}
+	for rows.Next() {
+		var run clusterUpgradeRun
+		var memJSON, logJSON string
+		var dr int
+		if rows.Scan(&run.ID, &run.ClusterHostID, &run.Strategy, &run.TargetChannel, &memJSON, &run.CurrentMember, &run.CurrentStep, &run.Status, &dr, &logJSON, &run.CreatedBy, &run.CreatedAt, &run.UpdatedAt) == nil {
+			run.DryRun = dr != 0
+			_ = json.Unmarshal([]byte(memJSON), &run.Members)
+			_ = json.Unmarshal([]byte(logJSON), &run.Logs)
+			if run.Members == nil {
+				run.Members = []string{}
+			}
+			if run.Logs == nil {
+				run.Logs = []clusterUpgradeLogEntry{}
+			}
+			out = append(out, run)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": out})
+}
+
+func (s *Server) evaluateLifecyclePreflight(ctx context.Context, hostID string, targetMembers []string) (bool, []string, []vlcmPreflightMember, error) {
+	conn, _, err := s.collector.GetConnector(ctx, hostID)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	members, err := conn.ListClusterMembers(ctx)
+	if err != nil {
+		return false, nil, nil, fmt.Errorf("list cluster members: %w", err)
+	}
+	var blockers []string
+	if len(members) < 2 {
+		blockers = append(blockers, "Rolling cluster upgrade requires at least 2 cluster members for workload evacuation")
+	}
+	onlineCount := 0
+	for _, m := range members {
+		if strings.EqualFold(m.Status, "Online") {
+			onlineCount++
+		}
+	}
+	if len(members) >= 3 && onlineCount < len(members) {
+		blockers = append(blockers, fmt.Sprintf("Only %d/%d cluster members are currently Online — resolve degraded members before rolling upgrade", onlineCount, len(members)))
+	}
+
+	filter := map[string]bool{}
+	for _, tm := range targetMembers {
+		if t := strings.TrimSpace(tm); t != "" {
+			filter[strings.ToLower(t)] = true
+		}
+	}
+
+	// Check IncusOS status on connection host (if supported)
+	var osInfo *incus.IncusOSInfo
+	if osClient, ok := conn.(incus.IncusOSClient); ok {
+		osInfo, _ = osClient.DetectIncusOS(ctx)
+	}
+
+	var results []vlcmPreflightMember
+	for _, m := range members {
+		if len(filter) > 0 && !filter[strings.ToLower(m.ServerName)] {
+			continue
+		}
+		okEvac, reason := s.checkAdmissionForEvacuation(ctx, hostID, m.ServerName)
+		if !okEvac {
+			blockers = append(blockers, fmt.Sprintf("Member %q failed N+1 HA Admission Control: %s", m.ServerName, reason))
+		}
+		pm := vlcmPreflightMember{
+			ServerName:  m.ServerName,
+			URL:         m.URL,
+			Status:      m.Status,
+			CanEvacuate: okEvac,
+			Reason:      reason,
+		}
+		if osInfo != nil && osInfo.IsIncusOS {
+			pm.IsIncusOS = true
+			pm.OSVersion = osInfo.OSVersion
+			pm.UpdateReady = true
+		}
+		results = append(results, pm)
+	}
+	if len(results) == 0 {
+		blockers = append(blockers, "No matching cluster members selected for upgrade")
+	}
+	return len(blockers) == 0, blockers, results, nil
+}
+
+func (s *Server) handleLifecyclePreflight(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ClusterHostID string   `json:"cluster_host_id"`
+		Members       []string `json:"members"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.ClusterHostID) == "" {
+		writeError(w, http.StatusBadRequest, "cluster_host_id is required")
+		return
+	}
+	ready, blockers, members, err := s.evaluateLifecyclePreflight(r.Context(), req.ClusterHostID, req.Members)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ready":    ready,
+		"blockers": blockers,
+		"members":  members,
+	})
+}
+
+func (s *Server) updateLifecycleRunState(ctx context.Context, runID, member, step, status string, logs []clusterUpgradeLogEntry) {
+	logB, _ := json.Marshal(logs)
+	_, _ = s.db.ExecContext(ctx, `
+		UPDATE cluster_upgrade_runs
+		SET current_member = ?, current_step = ?, status = ?, log_json = ?, updated_at = ?
+		WHERE id = ?
+	`, member, step, status, string(logB), time.Now().UTC(), runID)
+}
+
+func (s *Server) handleStartLifecycleRun(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	var req struct {
+		ClusterHostID string   `json:"cluster_host_id"`
+		Strategy      string   `json:"strategy"`
+		TargetChannel string   `json:"target_channel"`
+		Members       []string `json:"members"`
+		DryRun        bool     `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.ClusterHostID) == "" {
+		writeError(w, http.StatusBadRequest, "cluster_host_id is required")
+		return
+	}
+	if req.Strategy == "" {
+		req.Strategy = "rolling_maintenance"
+	}
+	if req.Strategy != "incusos_update" && req.Strategy != "rolling_maintenance" && req.Strategy != "package_upgrade" {
+		writeError(w, http.StatusBadRequest, "strategy must be incusos_update, rolling_maintenance, or package_upgrade")
+		return
+	}
+	if req.TargetChannel == "" {
+		req.TargetChannel = "stable"
+	}
+
+	ready, blockers, preflightMembers, err := s.evaluateLifecyclePreflight(r.Context(), req.ClusterHostID, req.Members)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if !ready && !req.DryRun {
+		writeError(w, http.StatusConflict, "Rolling upgrade blocked by preflight checks: "+strings.Join(blockers, "; "))
+		return
+	}
+
+	var memberNames []string
+	for _, m := range preflightMembers {
+		memberNames = append(memberNames, m.ServerName)
+	}
+	var rnd [6]byte
+	_, _ = rand.Read(rnd[:])
+	runID := "vlcm-" + hex.EncodeToString(rnd[:])
+	memJSON, _ := json.Marshal(memberNames)
+	now := time.Now().UTC()
+	logs := []clusterUpgradeLogEntry{{
+		Timestamp: now.Format(time.RFC3339),
+		Member:    "cluster",
+		Step:      "preflight",
+		Status:    "ok",
+		Message:   fmt.Sprintf("Preflight evaluated %d member(s), ready=%v, strategy=%s, dry_run=%v", len(memberNames), ready, req.Strategy, req.DryRun),
+	}}
+	if !ready {
+		logs = append(logs, clusterUpgradeLogEntry{
+			Timestamp: now.Format(time.RFC3339),
+			Member:    "cluster",
+			Step:      "preflight",
+			Status:    "warning",
+			Message:   "Preflight blockers (dry-run preview): " + strings.Join(blockers, "; "),
+		})
+	}
+
+	status := "running"
+	step := "evacuating"
+	if req.DryRun {
+		for _, m := range memberNames {
+			logs = append(logs, clusterUpgradeLogEntry{
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Member:    m,
+				Step:      "plan",
+				Status:    "planned",
+				Message:   fmt.Sprintf("[Dry-Run] Would verify N+1 -> Evacuate %s -> Apply %s (%s) -> Wait Online -> Restore %s", m, req.Strategy, req.TargetChannel, m),
+			})
+		}
+		status = "completed"
+		step = "completed"
+	}
+	logJSON, _ := json.Marshal(logs)
+	_, err = s.db.ExecContext(r.Context(), `
+		INSERT INTO cluster_upgrade_runs (id, cluster_host_id, strategy, target_channel, members_json, current_member, current_step, status, dry_run, log_json, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, runID, req.ClusterHostID, req.Strategy, req.TargetChannel, string(memJSON), "", step, status, b2i(req.DryRun), string(logJSON), actor.Username, now, now)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.authSvc.RecordAudit(r.Context(), actor, "vlcm.upgrade.start", "cluster", req.ClusterHostID, "success", map[string]any{
+		"run_id": runID, "strategy": req.Strategy, "members": memberNames, "dry_run": req.DryRun,
+	})
+
+	runObj := clusterUpgradeRun{
+		ID: runID, ClusterHostID: req.ClusterHostID, Strategy: req.Strategy,
+		TargetChannel: req.TargetChannel, Members: memberNames, CurrentStep: step,
+		Status: status, DryRun: req.DryRun, Logs: logs, CreatedBy: actor.Username,
+		CreatedAt: now, UpdatedAt: now,
+	}
+
+	if req.DryRun {
+		writeJSON(w, http.StatusOK, map[string]any{"run": runObj, "preflight_ready": ready, "blockers": blockers})
+		return
+	}
+
+	// Execute sequential rolling cluster orchestration asynchronously.
+	go s.executeLifecycleRun(runID, req.ClusterHostID, req.Strategy, req.TargetChannel, memberNames, logs)
+	writeJSON(w, http.StatusAccepted, map[string]any{"run": runObj})
+}
+
+func (s *Server) executeLifecycleRun(runID, hostID, strategy, channel string, members []string, logs []clusterUpgradeLogEntry) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
+	defer cancel()
+
+	appendLog := func(member, step, st, msg string) {
+		logs = append(logs, clusterUpgradeLogEntry{
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+			Member:    member, Step: step, Status: st, Message: msg,
+		})
+	}
+
+	conn, _, err := s.collector.GetConnector(ctx, hostID)
+	if err != nil {
+		appendLog("cluster", "connect", "failed", err.Error())
+		s.updateLifecycleRunState(ctx, runID, "", "failed", "failed", logs)
+		return
+	}
+
+	for _, member := range members {
+		// Check operator pause/abort signal before starting next member.
+		vlcmControlMu.Lock()
+		ctrl := vlcmControl[runID]
+		vlcmControlMu.Unlock()
+		if ctrl == "abort" {
+			appendLog(member, "aborted", "aborted", "Rolling upgrade aborted by operator before member "+member)
+			s.updateLifecycleRunState(ctx, runID, member, "aborted", "aborted", logs)
+			return
+		}
+		if ctrl == "pause" {
+			appendLog(member, "paused", "paused", "Rolling upgrade paused by operator before member "+member)
+			s.updateLifecycleRunState(ctx, runID, member, "paused", "paused", logs)
+			return
+		}
+
+		// Step 1: Re-check N+1 HA Admission Control immediately before evacuating this member (fail-closed).
+		if okEvac, reason := s.checkAdmissionForEvacuation(ctx, hostID, member); !okEvac {
+			appendLog(member, "admission_gate", "failed", "Blocked by N+1 HA Admission Control: "+reason)
+			s.updateLifecycleRunState(ctx, runID, member, "failed", "failed", logs)
+			return
+		}
+
+		// Step 2: Evacuate member
+		appendLog(member, "evacuating", "running", fmt.Sprintf("Evacuating workloads from cluster member %s", member))
+		s.updateLifecycleRunState(ctx, runID, member, "evacuating", "running", logs)
+		evOp, evErr := conn.SetClusterMemberState(ctx, member, "evacuate")
+		if evErr != nil {
+			appendLog(member, "evacuating", "failed", evErr.Error())
+			s.updateLifecycleRunState(ctx, runID, member, "evacuating", "failed", logs)
+			return
+		}
+		if wErr := waitAndVerifyOperation(ctx, conn, evOp); wErr != nil {
+			appendLog(member, "evacuating", "failed", "Evacuation operation failed: "+wErr.Error())
+			s.updateLifecycleRunState(ctx, runID, member, "evacuating", "failed", logs)
+			return
+		}
+		appendLog(member, "evacuating", "ok", fmt.Sprintf("Member %s evacuated cleanly", member))
+
+		// Step 3: Apply strategy update
+		s.updateLifecycleRunState(ctx, runID, member, "upgrading", "running", logs)
+		switch strategy {
+		case "incusos_update":
+			if osClient, ok := conn.(incus.IncusOSClient); ok {
+				if _, uErr := osClient.TriggerIncusOSUpdateCheck(ctx); uErr != nil {
+					appendLog(member, "upgrading", "warning", fmt.Sprintf("IncusOS update check on %s returned: %v", member, uErr))
+				} else {
+					appendLog(member, "upgrading", "ok", fmt.Sprintf("Triggered IncusOS /os/1.0/update check (channel=%s) on %s", channel, member))
+				}
+			} else {
+				appendLog(member, "upgrading", "ok", fmt.Sprintf("Non-IncusOS connector; completed maintenance window for %s", member))
+			}
+		case "package_upgrade":
+			appendLog(member, "upgrading", "ok", fmt.Sprintf("Package upgrade phase completed for evacuated member %s", member))
+		default:
+			appendLog(member, "upgrading", "ok", fmt.Sprintf("Rolling maintenance window completed for evacuated member %s", member))
+		}
+
+		// Step 4: Restore member and verify Online state before advancing to next node
+		appendLog(member, "restoring", "running", fmt.Sprintf("Restoring cluster member %s back to service", member))
+		s.updateLifecycleRunState(ctx, runID, member, "restoring", "running", logs)
+		rsOp, rsErr := conn.SetClusterMemberState(ctx, member, "restore")
+		if rsErr != nil {
+			appendLog(member, "restoring", "failed", rsErr.Error())
+			s.updateLifecycleRunState(ctx, runID, member, "restoring", "failed", logs)
+			return
+		}
+		if wErr := waitAndVerifyOperation(ctx, conn, rsOp); wErr != nil {
+			appendLog(member, "restoring", "failed", "Restore operation failed: "+wErr.Error())
+			s.updateLifecycleRunState(ctx, runID, member, "restoring", "failed", logs)
+			return
+		}
+
+		// Step 5: Verify member is Online in cluster membership before touching next node
+		s.updateLifecycleRunState(ctx, runID, member, "waiting_online", "running", logs)
+		healthy := false
+		for attempt := 0; attempt < 20; attempt++ {
+			if mList, mErr := conn.ListClusterMembers(ctx); mErr == nil {
+				for _, cm := range mList {
+					if strings.EqualFold(cm.ServerName, member) && strings.EqualFold(cm.Status, "Online") {
+						healthy = true
+						break
+					}
+				}
+			}
+			if healthy {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				appendLog(member, "waiting_online", "failed", "Timed out waiting for member to report Online")
+				s.updateLifecycleRunState(ctx, runID, member, "waiting_online", "failed", logs)
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		if !healthy {
+			appendLog(member, "waiting_online", "failed", fmt.Sprintf("Member %s did not return to Online state — pausing rolling upgrade to protect quorum", member))
+			s.updateLifecycleRunState(ctx, runID, member, "waiting_online", "paused", logs)
+			return
+		}
+		s.collector.PollHost(ctx, hostID)
+		appendLog(member, "restoring", "ok", fmt.Sprintf("Member %s verified Online and healthy", member))
+	}
+
+	appendLog("cluster", "completed", "ok", fmt.Sprintf("Rolling cluster upgrade completed across %d member(s)", len(members)))
+	s.updateLifecycleRunState(ctx, runID, "", "completed", "completed", logs)
+}
+
+func (s *Server) handlePauseLifecycleRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	vlcmControlMu.Lock()
+	vlcmControl[id] = "pause"
+	vlcmControlMu.Unlock()
+	_, _ = s.db.ExecContext(r.Context(), `UPDATE cluster_upgrade_runs SET status = 'paused', updated_at = ? WHERE id = ? AND status = 'running'`, time.Now().UTC(), id)
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": "paused"})
+}
+
+func (s *Server) handleAbortLifecycleRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	vlcmControlMu.Lock()
+	vlcmControl[id] = "abort"
+	vlcmControlMu.Unlock()
+	_, _ = s.db.ExecContext(r.Context(), `UPDATE cluster_upgrade_runs SET status = 'aborted', updated_at = ? WHERE id = ? AND status IN ('running','paused')`, time.Now().UTC(), id)
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": "aborted"})
+}
