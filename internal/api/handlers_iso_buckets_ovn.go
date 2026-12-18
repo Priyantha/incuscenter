@@ -196,6 +196,10 @@ func (s *Server) handleListStorageBucketKeys(w http.ResponseWriter, r *http.Requ
 	if keys == nil {
 		keys = []incus.StorageBucketKey{}
 	}
+	// Never return S3 secret-key values on list; secrets are only returned once on creation.
+	for i := range keys {
+		keys[i].SecretKey = ""
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
 }
 

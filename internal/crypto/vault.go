@@ -45,6 +45,13 @@ func HashPassword(password string) (string, error) {
 	), nil
 }
 
+// DummyPasswordHash returns a fixed Argon2id PHC string using the exact same parameters
+// as HashPassword (m=65536, t=2, p=2, 32-byte key) so unknown or inactive logins
+// execute the same Argon2id work as active accounts without leaking user existence.
+func DummyPasswordHash() string {
+	return "$argon2id$v=19$m=65536,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+}
+
 // VerifyPassword checks a plaintext password against an Argon2id PHC string.
 func VerifyPassword(password, encoded string) bool {
 	parts := strings.Split(encoded, "$")

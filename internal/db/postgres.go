@@ -157,6 +157,14 @@ func migratePostgres(conn *sql.DB) error {
 			return fmt.Errorf("record postgres migration 2: %w", err)
 		}
 	}
+	if !applied[3] {
+		if _, err := conn.Exec(`ALTER TABLE users ADD COLUMN IF NOT EXISTS oidc_sub TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("exec postgres migration 3: %w", err)
+		}
+		if _, err := conn.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, 3, "0003_users_oidc_sub"); err != nil {
+			return fmt.Errorf("record postgres migration 3: %w", err)
+		}
+	}
 	return nil
 }
 

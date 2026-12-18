@@ -1188,6 +1188,19 @@ var schemaMigrations = []SchemaMigration{
 			return nil
 		},
 	},
+	{
+		Version: 3,
+		Name:    "0003_users_oidc_sub",
+		Apply: func(conn *sql.DB) error {
+			if _, err := conn.Exec(`ALTER TABLE users ADD COLUMN oidc_sub TEXT NOT NULL DEFAULT ''`); err != nil {
+				msg := strings.ToLower(err.Error())
+				if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") {
+					return fmt.Errorf("migration 0003: %w", err)
+				}
+			}
+			return nil
+		},
+	},
 }
 
 // SchemaVersion returns the highest applied migration version recorded in schema_migrations.

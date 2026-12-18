@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -143,6 +143,8 @@ func (s *Server) handleDeleteAutomationSSHKey(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
+var validPOSIXUserRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+
 func (s *Server) handleDeployAutomationSSHKey(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	keyID := r.PathValue("id")
@@ -168,12 +170,20 @@ func (s *Server) handleDeployAutomationSSHKey(w http.ResponseWriter, r *http.Req
 	if targetUser == "" {
 		targetUser = "root"
 	}
+	if !validPOSIXUserRe.MatchString(targetUser) {
+		writeError(w, http.StatusBadRequest, "invalid target_user: must match ^[a-z_][a-z0-9_-]{0,31}$")
+		return
+	}
 	sshDir := "/root/.ssh"
 	if targetUser != "root" {
 		sshDir = "/home/" + targetUser + "/.ssh"
 	}
-	escapedKey := strings.ReplaceAll(pubKey, "'", `'\''`)
-	cmd := []string{"/bin/sh", "-c", fmt.Sprintf("mkdir -p %s && chmod 700 %s && grep -qxF '%s' %s/authorized_keys 2>/dev/null || echo '%s' >> %s/authorized_keys && chmod 600 %s/authorized_keys", sshDir, sshDir, escapedKey, sshDir, escapedKey, sshDir, sshDir)}
+	// Pass sshDir and pubKey strictly as positional arguments ($1, $2) — never interpolate into shell code.
+	cmd := []string{
+		"/bin/sh", "-c",
+		`mkdir -p -- "$1" && chmod 700 -- "$1" && (grep -qxF -- "$2" "$1/authorized_keys" 2>/dev/null || printf '%s\n' "$2" >> "$1/authorized_keys") && chmod 600 -- "$1/authorized_keys"`,
+		"_", sshDir, pubKey,
+	}
 
 	run := s.runBatchAcrossInstances(r.Context(), actor, "ssh_key_deploy", keyID, keyName, req.Targets, cmd, 30*time.Second)
 	s.authSvc.RecordAudit(r.Context(), actor, "automation.ssh_key.deploy", "ssh_key", keyName, run.Status, map[string]any{"targets": run.TargetCount, "succeeded": run.SuccessCount})

@@ -155,6 +155,7 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 			s.authSvc.RecordAudit(r.Context(), user, "auth.totp.enroll", "user", user.Username, "failed", map[string]any{"ip": ip, "failures": failCount, "locked": lockedNow})
 			if lockedNow {
 				_, _ = s.db.ExecContext(r.Context(), `DELETE FROM totp_challenges WHERE token_hash = ?`, tokenHash)
+				w.Header().Set("Retry-After", "300")
 				writeError(w, http.StatusTooManyRequests, auth.ErrLoginThrottled.Error())
 				return
 			}
@@ -187,6 +188,7 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 			s.authSvc.RecordAudit(r.Context(), user, "auth.login.totp", "user", user.Username, "failed", map[string]any{"ip": ip, "failures": failCount, "locked": lockedNow})
 			if lockedNow {
 				_, _ = s.db.ExecContext(r.Context(), `DELETE FROM totp_challenges WHERE token_hash = ?`, tokenHash)
+				w.Header().Set("Retry-After", "300")
 				writeError(w, http.StatusTooManyRequests, auth.ErrLoginThrottled.Error())
 				return
 			}

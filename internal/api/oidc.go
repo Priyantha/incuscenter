@@ -30,9 +30,34 @@ type oidcConfigRecord struct {
 }
 
 type oidcDiscovery struct {
+	Issuer                string `json:"issuer"`
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
 	UserinfoEndpoint      string `json:"userinfo_endpoint"`
+}
+
+func validateOIDCIssuerURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("issuer_url must be a valid https:// URL")
+	}
+	return nil
+}
+
+func validateOIDCRedirectURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("redirect_url must be a valid URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	isLoopback := host == "localhost" || host == "127.0.0.1"
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback) {
+		return fmt.Errorf("redirect_url must use https:// (or http:// only for localhost/127.0.0.1)")
+	}
+	if u.Path != "/api/v1/auth/oidc/callback" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("redirect_url path must be exact /api/v1/auth/oidc/callback with no query or fragment")
+	}
+	return nil
 }
 
 func (s *Server) loadOIDCConfig(ctx context.Context) (*oidcConfigRecord, error) {
@@ -92,6 +117,22 @@ func (s *Server) handleUpdateOIDCConfig(w http.ResponseWriter, r *http.Request) 
 	if strings.TrimSpace(req.ProviderName) == "" {
 		req.ProviderName = "SSO (OIDC)"
 	}
+	req.IssuerURL = strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/")
+	req.RedirectURL = strings.TrimSpace(req.RedirectURL)
+	if req.Enabled {
+		if err := validateOIDCIssuerURL(req.IssuerURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validateOIDCRedirectURL(req.RedirectURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if strings.TrimSpace(req.ClientID) == "" {
+			writeError(w, http.StatusBadRequest, "client_id is required when OIDC is enabled")
+			return
+		}
+	}
 	existing, err := s.loadOIDCConfig(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -141,7 +182,11 @@ func (s *Server) handleUpdateOIDCConfig(w http.ResponseWriter, r *http.Request) 
 }
 
 func fetchOIDCDiscovery(ctx context.Context, issuer string) (*oidcDiscovery, error) {
-	discURL := strings.TrimRight(issuer, "/") + "/.well-known/openid-configuration"
+	if err := validateOIDCIssuerURL(issuer); err != nil {
+		return nil, err
+	}
+	normIssuer := strings.TrimRight(strings.TrimSpace(issuer), "/")
+	discURL := normIssuer + "/.well-known/openid-configuration"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discURL, nil)
 	if err != nil {
 		return nil, err
@@ -159,6 +204,9 @@ func fetchOIDCDiscovery(ctx context.Context, issuer string) (*oidcDiscovery, err
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
 		return nil, err
 	}
+	if strings.TrimRight(strings.TrimSpace(d.Issuer), "/") != normIssuer {
+		return nil, fmt.Errorf("OIDC discovery issuer mismatch: got %q, expected %q", d.Issuer, normIssuer)
+	}
 	if d.AuthorizationEndpoint == "" || d.TokenEndpoint == "" {
 		return nil, fmt.Errorf("incomplete OIDC discovery metadata")
 	}
@@ -171,31 +219,35 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "OIDC SSO is not enabled or configured")
 		return
 	}
+	if err := validateOIDCRedirectURL(cfg.RedirectURL); err != nil {
+		writeError(w, http.StatusBadRequest, "OIDC redirect_url is not configured validly: "+err.Error())
+		return
+	}
 	disc, err := fetchOIDCDiscovery(r.Context(), cfg.IssuerURL)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "OIDC discovery failed: "+err.Error())
 		return
 	}
 
-	state, _ := crypto.RandomHex(16)
-	verifier, _ := crypto.RandomHex(32)
+	state, err := crypto.RandomHex(16)
+	if err != nil || state == "" {
+		writeError(w, http.StatusInternalServerError, "failed to generate OIDC state")
+		return
+	}
+	verifier, err := crypto.RandomHex(32)
+	if err != nil || verifier == "" {
+		writeError(w, http.StatusInternalServerError, "failed to generate PKCE verifier")
+		return
+	}
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 
-	redirectURL := cfg.RedirectURL
-	if redirectURL == "" {
-		scheme := "https"
-		if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
-			scheme = "http"
-		}
-		redirectURL = fmt.Sprintf("%s://%s/api/v1/auth/oidc/callback", scheme, r.Host)
-	}
+	redirectURL := strings.TrimSpace(cfg.RedirectURL)
 
-	// Store state + PKCE verifier in an encrypted short-lived HttpOnly cookie.
+	// Store only state + PKCE verifier in an encrypted short-lived HttpOnly cookie (never redirect_uri).
 	cookieBlob, _ := json.Marshal(map[string]string{
 		"state":    state,
 		"verifier": verifier,
-		"redirect": redirectURL,
 	})
 	encCookie, err := s.vault.Encrypt(cookieBlob)
 	if err != nil {
@@ -207,6 +259,7 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    encCookie,
 		Path:     "/api/v1/auth/oidc/",
 		HttpOnly: true,
+		Secure:   s.authSvc.CookieSecure(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   300,
 	})
@@ -229,13 +282,25 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "OIDC is disabled", http.StatusBadRequest)
 		return
 	}
+	if err := validateOIDCRedirectURL(cfg.RedirectURL); err != nil {
+		http.Error(w, "OIDC redirect_url is not configured validly", http.StatusBadRequest)
+		return
+	}
 	c, err := r.Cookie("incuscenter_oidc")
 	if err != nil {
 		http.Error(w, "Missing OIDC state cookie", http.StatusBadRequest)
 		return
 	}
-	// Clear one-time state cookie.
-	http.SetCookie(w, &http.Cookie{Name: "incuscenter_oidc", Value: "", Path: "/api/v1/auth/oidc/", MaxAge: -1, HttpOnly: true})
+	// Clear one-time state cookie with matching Secure and SameSite attributes.
+	http.SetCookie(w, &http.Cookie{
+		Name:     "incuscenter_oidc",
+		Value:    "",
+		Path:     "/api/v1/auth/oidc/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   s.authSvc.CookieSecure(),
+		SameSite: http.SameSiteLaxMode,
+	})
 
 	plain, err := s.vault.Decrypt(c.Value)
 	if err != nil {
@@ -266,7 +331,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
-		"redirect_uri":  {st["redirect"]},
+		"redirect_uri":  {strings.TrimSpace(cfg.RedirectURL)},
 		"client_id":     {cfg.ClientID},
 		"code_verifier": {st["verifier"]},
 	}
@@ -315,26 +380,37 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid userinfo JSON", http.StatusBadGateway)
 		return
 	}
+	sub := strings.TrimSpace(claims.Sub)
+	if sub == "" {
+		http.Error(w, "OIDC userinfo missing required sub claim", http.StatusBadRequest)
+		return
+	}
 	username := strings.ToLower(strings.TrimSpace(claims.PreferredUsername))
 	if username == "" {
 		username = strings.ToLower(strings.TrimSpace(claims.Email))
 	}
 	if username == "" {
-		username = strings.ToLower(strings.TrimSpace(claims.Sub))
-	}
-	if username == "" {
-		http.Error(w, "OIDC userinfo missing username/email/sub", http.StatusBadRequest)
-		return
+		username = strings.ToLower(sub)
 	}
 
-	user, err := s.authSvc.GetUserByUsername(r.Context(), username)
+	// Strictly match existing users by OIDC sub — NEVER silently hijack a local account (e.g. "admin") via preferred_username!
+	user, err := s.authSvc.GetUserByOIDCSub(r.Context(), sub)
 	if err != nil {
+		if existingLocal, lErr := s.authSvc.GetUserByUsername(r.Context(), username); lErr == nil && existingLocal != nil {
+			s.authSvc.RecordAudit(r.Context(), nil, "auth.oidc.login", "user", username, "denied", map[string]string{"reason": "local account not bound to OIDC sub"})
+			http.Error(w, "Local account "+username+" is not linked to this OIDC subject; refusing implicit takeover.", http.StatusForbidden)
+			return
+		}
 		if !cfg.AutoCreateUsers {
 			s.authSvc.RecordAudit(r.Context(), nil, "auth.oidc.login", "user", username, "denied", map[string]string{"reason": "user not pre-provisioned"})
 			http.Error(w, "Account "+username+" is not registered in IncusCenter (ask an admin to create it or enable OIDC auto-provisioning).", http.StatusForbidden)
 			return
 		}
-		randPass, _ := crypto.RandomHex(24)
+		randPass, rErr := crypto.RandomHex(24)
+		if rErr != nil {
+			http.Error(w, "Failed to generate random password", http.StatusInternalServerError)
+			return
+		}
 		disp := claims.Name
 		if disp == "" {
 			disp = username
@@ -344,6 +420,14 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Failed to provision OIDC user: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if err := s.authSvc.SetUserOIDCSub(r.Context(), user.ID, sub); err != nil {
+			http.Error(w, "Failed to bind OIDC subject: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	if !user.IsActive {
+		http.Error(w, "Account is disabled", http.StatusForbidden)
+		return
 	}
 
 	token, _, err := s.authSvc.IssueSession(r.Context(), user, clientIP(r), r.UserAgent())

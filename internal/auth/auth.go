@@ -323,7 +323,12 @@ func (s *Service) VerifyCredentials(ctx context.Context, username, password stri
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, display_name, COALESCE(email, ''), password_hash, role, tenant_id, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users WHERE username = ?`, username,
 	).Scan(&id, &displayName, &email, &hash, &role, &tenantID, &active, &totpEnabled, &createdAt, &lastLogin)
-	if err != nil || active != 1 || !crypto.VerifyPassword(password, hash) {
+	candidateHash := hash
+	if err != nil || candidateHash == "" {
+		candidateHash = crypto.DummyPasswordHash()
+	}
+	pwOK := crypto.VerifyPassword(password, candidateHash)
+	if err != nil || active != 1 || !pwOK {
 		return nil, errors.New("invalid username or password")
 	}
 	u := &User{
@@ -382,6 +387,15 @@ func (s *Service) RecordLoginFailure(username, ipAddr string) (bool, int) {
 	}
 	key := throttleKey(username, ipAddr)
 	now := time.Now()
+	// Bound memory under username-spray attacks by sweeping expired entries.
+	if len(s.loginAttempts) > 128 {
+		for k, v := range s.loginAttempts {
+			if (v.lockedUntil.IsZero() && now.Sub(v.firstFailed) > loginFailureWindow) ||
+				(!v.lockedUntil.IsZero() && now.After(v.lockedUntil)) {
+				delete(s.loginAttempts, k)
+			}
+		}
+	}
 	st, ok := s.loginAttempts[key]
 	if !ok || now.Sub(st.firstFailed) > loginFailureWindow {
 		st = &loginAttemptState{failures: 0, firstFailed: now}
@@ -405,6 +419,45 @@ func (s *Service) ResetLoginThrottle(username, ipAddr string) {
 	}
 }
 
+// CookieSecure reports whether session and auth cookies should carry the Secure attribute.
+func (s *Service) CookieSecure() bool {
+	return s.cookieSecure
+}
+
+// GetUserByOIDCSub resolves an active user bound explicitly to the given OIDC subject identifier.
+func (s *Service) GetUserByOIDCSub(ctx context.Context, sub string) (*User, error) {
+	sub = strings.TrimSpace(sub)
+	if sub == "" {
+		return nil, sql.ErrNoRows
+	}
+	var id int64
+	var username, displayName, role string
+	var active int
+	var createdAt time.Time
+	var lastLogin sql.NullTime
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, username, display_name, role, is_active, created_at, last_login_at FROM users WHERE oidc_sub = ?`, sub,
+	).Scan(&id, &username, &displayName, &role, &active, &createdAt, &lastLogin)
+	if err != nil {
+		return nil, err
+	}
+	u := &User{
+		ID: id, Username: username, DisplayName: displayName,
+		Role: Role(role), IsActive: active == 1, CreatedAt: createdAt,
+	}
+	if lastLogin.Valid {
+		t := lastLogin.Time
+		u.LastLoginAt = &t
+	}
+	return u, nil
+}
+
+// SetUserOIDCSub binds a user account to an OIDC subject identifier.
+func (s *Service) SetUserOIDCSub(ctx context.Context, userID int64, sub string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE users SET oidc_sub = ? WHERE id = ?`, strings.TrimSpace(sub), userID)
+	return err
+}
+
 // Authenticate verifies credentials and returns a newly created session token and user.
 func (s *Service) Authenticate(ctx context.Context, username, password, ipAddr, userAgent string) (*User, string, string, error) {
 	username = strings.TrimSpace(strings.ToLower(username))
@@ -419,7 +472,12 @@ func (s *Service) Authenticate(ctx context.Context, username, password, ipAddr, 
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, display_name, password_hash, role, is_active, created_at FROM users WHERE username = ?`, username,
 	).Scan(&id, &displayName, &hash, &role, &active, &createdAt)
-	if err != nil || active != 1 || !crypto.VerifyPassword(password, hash) {
+	candidateHash := hash
+	if err != nil || candidateHash == "" {
+		candidateHash = crypto.DummyPasswordHash()
+	}
+	pwOK := crypto.VerifyPassword(password, candidateHash)
+	if err != nil || active != 1 || !pwOK {
 		lockedNow, count := s.RecordLoginFailure(username, ipAddr)
 		if lockedNow {
 			s.RecordAudit(ctx, nil, "auth.login.lockout", "user", username, "throttled", map[string]any{"ip": ipAddr, "failures": count})

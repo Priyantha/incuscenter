@@ -53,3 +53,33 @@ func TestLoginThrottling(t *testing.T) {
 		t.Fatalf("expected login from different IP to succeed, got user=%v err=%v", u, err)
 	}
 }
+
+func TestArgon2DummyHashRunsForUnknownUser(t *testing.T) {
+	sqlDB, err := db.Open(filepath.Join(t.TempDir(), "timing.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer sqlDB.Close()
+
+	svc := NewService(sqlDB, time.Hour, false)
+	ctx := context.Background()
+	if _, err := svc.CreateUser(ctx, "known", "Known", "CorrectPass123!", RoleViewer); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	t0 := time.Now()
+	if _, err := svc.VerifyCredentials(ctx, "does-not-exist", "wrong"); err == nil {
+		t.Fatal("expected error for unknown user")
+	}
+	dUnknown := time.Since(t0)
+
+	t1 := time.Now()
+	if _, err := svc.VerifyCredentials(ctx, "known", "wrong"); err == nil {
+		t.Fatal("expected error for wrong password")
+	}
+	dKnown := time.Since(t1)
+
+	if dUnknown < 20*time.Millisecond || dKnown < 20*time.Millisecond {
+		t.Fatalf("expected Argon2id work (>=20ms) for both unknown (%v) and known (%v) users", dUnknown, dKnown)
+	}
+}

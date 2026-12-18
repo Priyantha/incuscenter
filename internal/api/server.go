@@ -248,7 +248,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/integrations", s.authSvc.RequireRole(auth.RoleViewer, s.handleListIntegrations))
 	mux.HandleFunc("POST /api/v1/integrations", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateIntegration))
 	mux.HandleFunc("DELETE /api/v1/integrations/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteIntegration))
-	mux.HandleFunc("GET /api/v1/integrations/{id}/query", s.authSvc.RequireRole(auth.RoleViewer, s.handleQueryIntegration))
+	mux.HandleFunc("GET /api/v1/integrations/{id}/query", s.authSvc.RequireRole(auth.RoleOperator, s.handleQueryIntegration))
 
 	// Phase 11 & 12: Hardware Passthrough Inventory, OCI Scaling/Rolling Updates, Fleet Drift, Self-Service Catalog & API Explorer
 	mux.HandleFunc("GET /api/v1/hosts/{id}/hardware-devices", s.authSvc.RequireRole(auth.RoleViewer, s.handleHostHardwareDevices))
@@ -266,7 +266,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/hosts/{id}/storage-pools/{pool}/buckets", s.authSvc.RequireRole(auth.RoleViewer, s.handleListStorageBuckets))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/storage-pools/{pool}/buckets", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateStorageBucket))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/storage-pools/{pool}/buckets/{bucket}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteStorageBucket))
-	mux.HandleFunc("GET /api/v1/hosts/{id}/storage-pools/{pool}/buckets/{bucket}/keys", s.authSvc.RequireRole(auth.RoleViewer, s.handleListStorageBucketKeys))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/storage-pools/{pool}/buckets/{bucket}/keys", s.authSvc.RequireRole(auth.RoleOperator, s.handleListStorageBucketKeys))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/storage-pools/{pool}/buckets/{bucket}/keys", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateStorageBucketKey))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/storage-pools/{pool}/buckets/{bucket}/keys/{key}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteStorageBucketKey))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/networks/{name}/peers", s.authSvc.RequireRole(auth.RoleViewer, s.handleListNetworkPeers))
@@ -312,7 +312,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/hosts/{id}/traffic-classes", s.authSvc.RequireRole(auth.RoleAdmin, s.handlePatchHostTrafficClasses))
 
 	// Phase 16: P3 Group 1 (API Tokens, Webhooks, Tag Sync, Governance Policies, Affinity, Forecast, Showback, Leases, DR Runbooks, OCI Self-Heal/HPA, Redfish Power)
-	mux.HandleFunc("GET /api/v1/auth/tokens", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAPITokens))
+	mux.HandleFunc("GET /api/v1/auth/tokens", s.authSvc.RequireRole(auth.RoleAdmin, s.handleListAPITokens))
 	mux.HandleFunc("POST /api/v1/auth/tokens", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateAPIToken))
 	mux.HandleFunc("DELETE /api/v1/auth/tokens/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleRevokeAPIToken))
 	mux.HandleFunc("GET /api/v1/webhooks", s.authSvc.RequireRole(auth.RoleViewer, s.handleListWebhooks))
@@ -454,11 +454,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/automation/ssh-keys", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateAutomationSSHKey))
 	mux.HandleFunc("DELETE /api/v1/automation/ssh-keys/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteAutomationSSHKey))
 	mux.HandleFunc("POST /api/v1/automation/ssh-keys/{id}/deploy", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeployAutomationSSHKey))
-	mux.HandleFunc("GET /api/v1/automation/scripts", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAutomationScripts))
+	mux.HandleFunc("GET /api/v1/automation/scripts", s.authSvc.RequireRole(auth.RoleOperator, s.handleListAutomationScripts))
 	mux.HandleFunc("POST /api/v1/automation/scripts", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateAutomationScript))
 	mux.HandleFunc("DELETE /api/v1/automation/scripts/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteAutomationScript))
 	mux.HandleFunc("POST /api/v1/automation/scripts/{id}/execute", s.authSvc.RequireRole(auth.RoleOperator, s.handleExecuteAutomationScript))
-	mux.HandleFunc("GET /api/v1/automation/runs", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAutomationRuns))
+	mux.HandleFunc("GET /api/v1/automation/runs", s.authSvc.RequireRole(auth.RoleOperator, s.handleListAutomationRuns))
 
 	// Phase 34: Monthly Traffic Quotas (GB/TB) & NAT Port Forwarding
 	mux.HandleFunc("GET /api/v1/traffic/quotas", s.authSvc.RequireRole(auth.RoleViewer, s.handleListTrafficQuotas))

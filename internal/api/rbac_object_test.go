@@ -90,6 +90,11 @@ func TestViewerObjectRBAC(t *testing.T) {
 		{http.MethodGet, "/api/v1/hosts/" + hostA + "/instances/app-web/logs?project=default", nil},
 		{http.MethodGet, "/api/v1/hosts/" + hostA + "/instances/app-web/logs/qemu.log?project=default", nil},
 		{http.MethodGet, "/api/v1/guest-scripts", nil},
+		{http.MethodGet, "/api/v1/automation/scripts", nil},
+		{http.MethodGet, "/api/v1/automation/runs", nil},
+		{http.MethodGet, "/api/v1/hosts/" + hostA + "/storage-pools/default/buckets/demo/keys", nil},
+		{http.MethodGet, "/api/v1/auth/tokens", nil},
+		{http.MethodGet, "/api/v1/integrations/1/query", nil},
 	}
 	for _, c := range denied {
 		rr := doAs(viewerTok, c.method, c.path, c.body)
