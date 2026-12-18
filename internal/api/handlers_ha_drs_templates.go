@@ -842,26 +842,19 @@ func (s *Server) handleHAProactiveCheck(w http.ResponseWriter, r *http.Request) 
 				act = "Hardware degradation detected — recommend proactive evacuation"
 				if pe != 0 {
 					if conn, hostRec, cErr := s.collector.GetConnector(r.Context(), hID); cErr == nil && hostRec != nil {
-						// Use Incus's authoritative /1.0 environment.server_name strictly (never fall back to local display name on conflict).
+						// Require Incus's authoritative /1.0 environment.server_name strictly (never fall back to local display name).
 						targetMember := ""
 						if info, iErr := conn.GetServerInfo(r.Context()); iErr == nil && info != nil {
 							targetMember = strings.TrimSpace(info.Environment.ServerName)
 						}
-						if members, mErr := conn.ListClusterMembers(r.Context()); mErr == nil {
+						if targetMember == "" {
+							act = fmt.Sprintf("Proactive evacuation skipped: authoritative Incus /1.0 server_name unavailable for host %q", hostRec.Name)
+						} else if members, mErr := conn.ListClusterMembers(r.Context()); mErr == nil {
 							matched := ""
-							if targetMember != "" {
-								for _, m := range members {
-									if m.ServerName == targetMember {
-										matched = m.ServerName
-										break
-									}
-								}
-							} else {
-								for _, m := range members {
-									if m.ServerName == hostRec.Name {
-										matched = m.ServerName
-										break
-									}
+							for _, m := range members {
+								if m.ServerName == targetMember {
+									matched = m.ServerName
+									break
 								}
 							}
 							if matched != "" {
@@ -873,7 +866,7 @@ func (s *Server) handleHAProactiveCheck(w http.ResponseWriter, r *http.Request) 
 									act = fmt.Sprintf("Proactive evacuation triggered for explicitly matched cluster member %q", matched)
 								}
 							} else {
-								act = fmt.Sprintf("Proactive evacuation skipped: host %q does not match any Incus cluster member", hostRec.Name)
+								act = fmt.Sprintf("Proactive evacuation skipped: authoritative server_name %q does not match any Incus cluster member", targetMember)
 							}
 						}
 					}

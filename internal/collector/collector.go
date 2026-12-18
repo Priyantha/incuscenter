@@ -23,8 +23,9 @@ type HostSnapshot struct {
 	ServerInfo     *incus.ServerInfo     `json:"server_info,omitempty"`
 	Resources      *incus.HostResources  `json:"resources,omitempty"`
 	ClusterMembers []incus.ClusterMember `json:"cluster_members,omitempty"`
-	Projects       []incus.Project       `json:"projects"`
-	Instances     []incus.Instance      `json:"instances"`
+	Projects           []incus.Project       `json:"projects"`
+	IncompleteProjects []string              `json:"incomplete_projects,omitempty"`
+	Instances          []incus.Instance      `json:"instances"`
 	StoragePools  []incus.StoragePool   `json:"storage_pools"`
 	Volumes       []incus.StorageVolume `json:"volumes"`
 	Networks      []incus.Network       `json:"networks"`
@@ -480,14 +481,34 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 		return
 	}
 
+	prevSnap, _ := m.GetHostSnapshot(ctx, hostID)
 	resources, _ := conn.GetResources(ctx)
 	projects, _ := conn.ListProjects(ctx)
 	var instances []incus.Instance
+	var incompleteProjects []string
 	if len(projects) > 0 {
 		seenInst := map[string]bool{}
 		for _, proj := range projects {
 			pInsts, pErr := conn.ListInstances(ctx, proj.Name)
 			if pErr != nil {
+				incompleteProjects = append(incompleteProjects, proj.Name)
+				// Preserve previously known instances for this project so a transient poll error
+				// never drops measured tenant usage to zero and bypasses quotas.
+				if prevSnap != nil {
+					for _, oldInst := range prevSnap.Instances {
+						oldProj := oldInst.Project
+						if oldProj == "" {
+							oldProj = "default"
+						}
+						if oldProj == proj.Name {
+							key := oldProj + "/" + oldInst.Name
+							if !seenInst[key] {
+								seenInst[key] = true
+								instances = append(instances, oldInst)
+							}
+						}
+					}
+				}
 				continue
 			}
 			for _, inst := range pInsts {
@@ -502,7 +523,7 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 			}
 		}
 	}
-	if len(instances) == 0 {
+	if len(instances) == 0 && len(incompleteProjects) == 0 {
 		instances, _ = conn.ListInstances(ctx, "")
 	}
 	pools, _ := conn.ListStoragePools(ctx)
@@ -589,7 +610,8 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 		ServerInfo:     info,
 		Resources:      resources,
 		ClusterMembers: clusterMembers,
-		Projects:       projects,
+		Projects:           projects,
+		IncompleteProjects: incompleteProjects,
 		IsIncusOS:      isIncusOS,
 		IncusOSVersion: incusOSVer,
 		Instances:    instances,

@@ -208,6 +208,9 @@ func RedfishPowerAction(ctx context.Context, cfg ClientConfig, resetType string)
 	if len(sysCol.Members) == 0 {
 		return fmt.Errorf("redfish: no computer systems found")
 	}
+	if len(sysCol.Members) > 1 {
+		return fmt.Errorf("redfish: multiple computer systems found (%d); bind a unique system URI to prevent fencing the wrong host", len(sysCol.Members))
+	}
 
 	sysPath := strings.TrimRight(sysCol.Members[0].ODataID, "/")
 	actionURL := base + sysPath + "/Actions/ComputerSystem.Reset"
@@ -239,11 +242,32 @@ func RedfishPowerAction(ctx context.Context, cfg ClientConfig, resetType string)
 				monURL = base + "/" + strings.TrimLeft(loc, "/")
 			}
 			for attempt := 0; attempt < 15; attempt++ {
+				mReq, mErr := http.NewRequestWithContext(ctx, http.MethodGet, monURL, nil)
+				if mErr != nil {
+					return fmt.Errorf("redfish async task monitor request failed: %w", mErr)
+				}
+				mReq.Header.Set("Accept", "application/json")
+				if cfg.Username != "" {
+					mReq.SetBasicAuth(cfg.Username, cfg.Secret)
+				}
+				mResp, mErr := client.Do(mReq)
+				if mErr != nil {
+					return fmt.Errorf("redfish async task monitor failed: %w", mErr)
+				}
+				mBody, _ := io.ReadAll(io.LimitReader(mResp.Body, 8192))
+				mResp.Body.Close()
+				if mResp.StatusCode >= 400 {
+					return fmt.Errorf("redfish async task monitor HTTP %d: %s", mResp.StatusCode, strings.TrimSpace(string(mBody)))
+				}
+				// HTTP 204 No Content (or empty 200) is a valid Redfish task-monitor completion response.
+				if mResp.StatusCode == http.StatusNoContent || strings.TrimSpace(string(mBody)) == "" {
+					break
+				}
 				var taskResp struct {
 					TaskState string `json:"TaskState"`
 				}
-				if mErr := doGetJSON(ctx, client, monURL, "", cfg.Username, cfg.Secret, &taskResp); mErr != nil {
-					return fmt.Errorf("redfish async task monitor failed: %w", mErr)
+				if uErr := json.Unmarshal(mBody, &taskResp); uErr != nil {
+					return fmt.Errorf("redfish async task monitor decode failed: %w", uErr)
 				}
 				switch strings.ToLower(strings.TrimSpace(taskResp.TaskState)) {
 				case "completed":
@@ -263,8 +287,9 @@ func RedfishPowerAction(ctx context.Context, cfg ClientConfig, resetType string)
 		}
 	}
 
-	// For ForceOff fencing (202 Accepted), actively poll & verify PowerState == "Off" before returning success!
-	if resetType == "ForceOff" && resp.StatusCode == http.StatusAccepted {
+	// For ALL ForceOff fencing calls (whether Reset returned 200, 202, or 204), actively verify PowerState == "Off"
+	// before returning success so contradictory controller responses can never cause split-brain.
+	if resetType == "ForceOff" {
 		var lastPowerState string
 		for attempt := 0; attempt < 10; attempt++ {
 			var sysState struct {

@@ -415,11 +415,20 @@ func (s *Server) executeBackupVerification(ctx context.Context, policyID, hostID
 					return finish("failed", shaHex, sizeBytes, entries, true, false, "test-restore wait failed: "+wErr.Error()), nil
 				}
 			}
-			// Clean up temporary restored instance immediately.
-			if delOp, dErr := conn.DeleteInstance(ctx, project, tmpInst); dErr == nil && delOp != nil && delOp.ID != "" {
-				_, _ = conn.WaitOperation(ctx, delOp.ID)
+			// Clean up temporary restored instance immediately and surface any cleanup failure.
+			var cleanErr error
+			if delOp, dErr := conn.DeleteInstance(ctx, project, tmpInst); dErr != nil {
+				cleanErr = dErr
+			} else if delOp != nil && delOp.ID != "" {
+				if _, wErr := conn.WaitOperation(ctx, delOp.ID); wErr != nil {
+					cleanErr = wErr
+				}
 			}
 			restoreOK = true
+			if cleanErr != nil {
+				return finish("failed", shaHex, sizeBytes, entries, true, true,
+					fmt.Sprintf("Checksum verified (%s…) and live test-restore %q succeeded, but cleanup of temporary instance %q failed: %v", shaHex[:12], tmpInst, tmpInst, cleanErr)), nil
+			}
 			restoreMsg = fmt.Sprintf("Checksum verified (%s…) and live test-restore %q succeeded & cleaned up.", shaHex[:12], tmpInst)
 		} else {
 			// Demo connector: simulate test-restore round-trip cleanly.

@@ -421,7 +421,75 @@ func (s *Server) loadHAAdmissionConfig(ctx context.Context) haAdmissionConfig {
 	return cfg
 }
 
+// partitionSnapshotsByCluster splits a multi-host inventory into independent cluster groups
+// (plus one group for standalone non-clustered hosts) so the global N+1 report never borrows
+// failover capacity across separate clusters.
+func partitionSnapshotsByCluster(snaps []collector.HostSnapshot) [][]collector.HostSnapshot {
+	visited := make([]bool, len(snaps))
+	var groups [][]collector.HostSnapshot
+	for i := range snaps {
+		if visited[i] {
+			continue
+		}
+		if len(snaps[i].ClusterMembers) > 0 {
+			grp := scopeSnapshotsForHost(snaps, snaps[i].Host.ID)
+			idSet := map[string]bool{}
+			for _, g := range grp {
+				idSet[g.Host.ID] = true
+			}
+			for j := range snaps {
+				if idSet[snaps[j].Host.ID] {
+					visited[j] = true
+				}
+			}
+			groups = append(groups, grp)
+		}
+	}
+	var standalone []collector.HostSnapshot
+	for i := range snaps {
+		if !visited[i] {
+			standalone = append(standalone, snaps[i])
+		}
+	}
+	if len(standalone) > 0 {
+		groups = append(groups, standalone)
+	}
+	return groups
+}
+
 func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector.HostSnapshot) haAdmissionReport {
+	groups := partitionSnapshotsByCluster(snaps)
+	if len(groups) > 1 {
+		cfg := s.loadHAAdmissionConfig(ctx)
+		agg := haAdmissionReport{
+			Compliant:              true,
+			SurvivableHostFailures: 99,
+			Config:                 cfg,
+			Simulations:            []hostFailureSim{},
+		}
+		for _, grp := range groups {
+			sub := s.computeGroupHAAdmissionReport(ctx, grp)
+			agg.OnlineHosts += sub.OnlineHosts
+			if sub.SurvivableHostFailures < agg.SurvivableHostFailures {
+				agg.SurvivableHostFailures = sub.SurvivableHostFailures
+				if sub.WorstCaseHost != "" {
+					agg.WorstCaseHost = sub.WorstCaseHost
+				}
+			}
+			if !sub.Compliant {
+				agg.Compliant = false
+			}
+			agg.Simulations = append(agg.Simulations, sub.Simulations...)
+		}
+		if agg.SurvivableHostFailures == 99 {
+			agg.SurvivableHostFailures = 0
+		}
+		return agg
+	}
+	return s.computeGroupHAAdmissionReport(ctx, snaps)
+}
+
+func (s *Server) computeGroupHAAdmissionReport(ctx context.Context, snaps []collector.HostSnapshot) haAdmissionReport {
 	cfg := s.loadHAAdmissionConfig(ctx)
 
 	// Load per-host overcommit ratios
@@ -439,9 +507,10 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 	}
 
 	type vmNeed struct {
-		name   string
-		cpu    int
-		ramGiB float64
+		name    string
+		project string
+		cpu     int
+		ramGiB  float64
 	}
 	type hostCap struct {
 		id, name     string
@@ -510,7 +579,11 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 			imemMB := parseMemMB(inst.ExpandedConfig["limits.memory"])
 			usedCPU += icpu
 			usedRAMMB += imemMB
-			vms = append(vms, vmNeed{name: inst.Name, cpu: icpu, ramGiB: float64(imemMB) / 1024.0})
+			proj := inst.Project
+			if proj == "" {
+				proj = "default"
+			}
+			vms = append(vms, vmNeed{name: inst.Name, project: proj, cpu: icpu, ramGiB: float64(imemMB) / 1024.0})
 		}
 		usedRAMGiB := float64(usedRAMMB) / 1024.0
 		freeCPU := effCPU - usedCPU
@@ -556,6 +629,9 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 			placed := false
 			for i := range survivors {
 				if remCPU[i] >= vm.cpu && remRAM[i]+1e-6 >= vm.ramGiB {
+					if allowed, _ := s.checkPlacementAllowed(ctx, snaps, survivors[i].id, vm.name, vm.project); !allowed {
+						continue
+					}
 					remCPU[i] -= vm.cpu
 					remRAM[i] -= vm.ramGiB
 					placed = true
@@ -563,7 +639,7 @@ func (s *Server) computeHAAdmissionReport(ctx context.Context, snaps []collector
 				}
 			}
 			if !placed {
-				return false, fmt.Sprintf("workload %q (%d vCPU, %.1f GiB RAM) cannot fit intact on any single surviving host", vm.name, vm.cpu, vm.ramGiB)
+				return false, fmt.Sprintf("workload %q (%d vCPU, %.1f GiB RAM) cannot fit intact on any allowed surviving host", vm.name, vm.cpu, vm.ramGiB)
 			}
 		}
 		return true, ""

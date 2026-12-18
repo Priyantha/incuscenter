@@ -135,6 +135,9 @@ func (s *Server) handleCreateInstance(w http.ResponseWriter, r *http.Request) {
 	opID := ""
 	if op != nil {
 		opID = op.ID
+		if opID != "" {
+			s.tasks.SetOperationID(r.Context(), task.ID, opID)
+		}
 	}
 
 	go func(tID, oID, hID string, sp incus.InstanceCreateSpec, u *auth.User) {
@@ -142,7 +145,7 @@ func (s *Server) handleCreateInstance(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		if oID != "" {
 			s.tasks.UpdateProgress(ctx, tID, 45, "Downloading image & provisioning root disk...")
-			if _, wErr := conn.WaitOperation(ctx, oID); wErr != nil {
+			if wErr := waitAndVerifyOperation(ctx, conn, &incus.Operation{ID: oID}); wErr != nil {
 				s.tasks.Complete(ctx, tID, oID, "failed", wErr.Error())
 				s.authSvc.RecordAudit(ctx, u, "instance.create", "instance", hID+"/"+sp.Name, "failed", map[string]any{"error": wErr.Error()})
 				return
