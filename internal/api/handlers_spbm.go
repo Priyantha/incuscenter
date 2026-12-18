@@ -202,7 +202,7 @@ func evaluatePoolAgainstStoragePolicy(p *storagePolicy, pool *incus.StoragePool,
 }
 
 // checkStoragePolicyForCreate enforces an optional StoragePolicyID during instance provisioning.
-func (s *Server) checkStoragePolicyForCreate(ctx context.Context, hostID, poolName, policyID string) (bool, string) {
+func (s *Server) checkStoragePolicyForCreate(ctx context.Context, hostID, instanceName, poolName, policyID string) (bool, string) {
 	if strings.TrimSpace(policyID) == "" {
 		return true, ""
 	}
@@ -224,7 +224,14 @@ func (s *Server) checkStoragePolicyForCreate(ctx context.Context, hostID, poolNa
 			break
 		}
 	}
-	ok, violations := evaluatePoolAgainstStoragePolicy(p, targetPool, true)
+	hasRepl := false
+	if instanceName != "" {
+		var cnt int
+		if s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM replication_jobs WHERE source_host_id = ? AND instance_name = ? AND enabled = 1`, hostID, instanceName).Scan(&cnt) == nil && cnt > 0 {
+			hasRepl = true
+		}
+	}
+	ok, violations := evaluatePoolAgainstStoragePolicy(p, targetPool, hasRepl)
 	if !ok {
 		return false, fmt.Sprintf("provisioning blocked by SPBM policy %q: %s", p.Name, strings.Join(violations, "; "))
 	}

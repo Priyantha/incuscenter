@@ -375,20 +375,48 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce unified placement affinity & project restrictions
+	// Verify target host or cluster member exists and is online before proceeding or reporting ready=true.
 	snaps, _ := s.collector.GetAllSnapshots(r.Context())
-	targetIDForChecks := req.TargetHostID
+	targetIDForChecks := strings.TrimSpace(req.TargetHostID)
 	targetMember := strings.TrimSpace(req.TargetClusterMember)
-	if targetMember == "" && targetIDForChecks != "" {
+	if targetIDForChecks != "" {
+		foundTarget := false
+		targetOnline := false
 		for _, sn := range snaps {
 			if sn.Host.ID == targetIDForChecks {
-				targetMember = sn.Host.Name
+				foundTarget = true
+				targetOnline = sn.Host.Status == "online"
+				if targetMember == "" {
+					targetMember = sn.Host.Name
+				}
 				break
 			}
 		}
-	}
-	if targetIDForChecks != "" {
+		if !foundTarget {
+			if req.DryRun {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ready": false, "blocker": fmt.Sprintf("target host %q does not exist", targetIDForChecks),
+				})
+				return
+			}
+			writeError(w, http.StatusNotFound, fmt.Sprintf("target host %q not found", targetIDForChecks))
+			return
+		}
+		if !targetOnline {
+			if req.DryRun {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ready": false, "blocker": fmt.Sprintf("target host %q is not online", targetIDForChecks),
+				})
+				return
+			}
+			writeError(w, http.StatusConflict, fmt.Sprintf("target host %q is not online", targetIDForChecks))
+			return
+		}
 		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, targetIDForChecks, req.InstanceName, req.Project); !allowed {
+			if req.DryRun {
+				writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": reason})
+				return
+			}
 			writeError(w, http.StatusConflict, reason)
 			return
 		}
@@ -398,6 +426,29 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
+	}
+	if targetIDForChecks == "" && targetMember != "" {
+		members, mErr := conn.ListClusterMembers(r.Context())
+		foundMember := false
+		onlineMember := false
+		if mErr == nil {
+			for _, m := range members {
+				if strings.EqualFold(m.ServerName, targetMember) {
+					foundMember = true
+					onlineMember = strings.EqualFold(m.Status, "Online")
+					break
+				}
+			}
+		}
+		if !foundMember || !onlineMember {
+			msg := fmt.Sprintf("target cluster member %q not found or offline", targetMember)
+			if req.DryRun {
+				writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": msg})
+				return
+			}
+			writeError(w, http.StatusNotFound, msg)
+			return
+		}
 	}
 	inst, err := conn.GetInstance(r.Context(), req.Project, req.InstanceName)
 	if err != nil {

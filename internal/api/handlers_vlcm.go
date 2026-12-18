@@ -383,7 +383,22 @@ func (s *Server) executeLifecycleRun(runID, hostID, strategy, channel string, me
 				appendLog(member, "upgrading", "ok", fmt.Sprintf("Non-IncusOS connector; completed maintenance window for %s", member))
 			}
 		case "package_upgrade":
-			appendLog(member, "upgrading", "ok", fmt.Sprintf("Package upgrade phase completed for evacuated member %s", member))
+			// Fail-closed: only report a package upgrade if we actually execute it via Host SSH.
+			sshRunner, hasSSH := conn.(interface {
+				RunHostSSH(context.Context, string) (string, error)
+			})
+			if !hasSSH {
+				appendLog(member, "upgrading", "failed", fmt.Sprintf("package_upgrade requires SSH host access on %s (use incusos_update for IncusOS or rolling_maintenance for manual maintenance)", member))
+				s.updateLifecycleRunState(ctx, runID, member, "upgrading", "failed", logs)
+				return
+			}
+			cmd := "if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; sudo -n apt-get update -qq && sudo -n apt-get upgrade -y -qq; elif command -v dnf >/dev/null 2>&1; then sudo -n dnf upgrade -y -q; else echo 'no supported package manager' >&2; exit 1; fi"
+			if out, uErr := sshRunner.RunHostSSH(ctx, cmd); uErr != nil {
+				appendLog(member, "upgrading", "failed", fmt.Sprintf("Host package upgrade failed on %s: %v (%s)", member, uErr, strings.TrimSpace(out)))
+				s.updateLifecycleRunState(ctx, runID, member, "upgrading", "failed", logs)
+				return
+			}
+			appendLog(member, "upgrading", "ok", fmt.Sprintf("Executed OS package upgrade cleanly on %s", member))
 		default:
 			appendLog(member, "upgrading", "ok", fmt.Sprintf("Rolling maintenance window completed for evacuated member %s", member))
 		}

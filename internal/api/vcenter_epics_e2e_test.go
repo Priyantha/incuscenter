@@ -74,6 +74,25 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 		if evacCalls.Load() != 2 || restoreCalls.Load() != 2 {
 			t.Fatalf("expected 2 evacuates and 2 restores across 2-node cluster, got evac=%d restore=%d", evacCalls.Load(), restoreCalls.Load())
 		}
+
+		// package_upgrade on a non-SSH connector MUST fail-closed (never falsely report success without upgrading packages)
+		pkgRun := c.call(t, "POST", "ops/lifecycle/runs", map[string]any{"cluster_host_id": "target", "strategy": "package_upgrade", "dry_run": false})
+		if pkgRun.Code == http.StatusAccepted {
+			var pObj struct{ Run clusterUpgradeRun }
+			_ = json.Unmarshal(pkgRun.Body.Bytes(), &pObj)
+			dl := time.Now().Add(3 * time.Second)
+			var st string
+			for time.Now().Before(dl) {
+				_ = c.s.db.QueryRow(`SELECT status FROM cluster_upgrade_runs WHERE id = ?`, pObj.Run.ID).Scan(&st)
+				if st == "failed" || st == "completed" {
+					break
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+			if st != "failed" {
+				t.Fatalf("expected package_upgrade without SSH host access to fail-closed, got status=%q", st)
+			}
+		}
 	})
 
 	// 2. Epic 2 (Host Profiles): Detects real /1.0 config drift, auto-remediates via PATCH /1.0, and confirms compliance.
@@ -174,6 +193,26 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 		if good.Code != http.StatusAccepted {
 			t.Fatalf("expected 202 Accepted on compliant zfs pool, got %d %s", good.Code, good.Body.String())
 		}
+
+		// Enforced SPBM policy with require_replication=true MUST block provisioning when no replication job exists!
+		prRepl := c.call(t, "POST", "ops/storage-policies", map[string]any{
+			"name":                "replicated-gold",
+			"tier":                "gold-nvme",
+			"required_drivers":    []string{"zfs"},
+			"require_replication": true,
+			"enforced":            true,
+		})
+		parityOK(t, prRepl)
+		var polRepl struct{ Policy storagePolicy }
+		_ = json.Unmarshal(prRepl.Body.Bytes(), &polRepl)
+		noRepl := c.call(t, "POST", "hosts/target/instances", map[string]any{
+			"name": "unreplicated-db", "project": "default", "type": "container",
+			"source_type": "remote", "remote_alias": "alpine/3.21",
+			"pool": "fast-zfs", "storage_policy_id": polRepl.Policy.ID,
+		})
+		if noRepl.Code != http.StatusConflict || !strings.Contains(noRepl.Body.String(), "replication") {
+			t.Fatalf("expected 409 Conflict blocking workload without replication job, got %d %s", noRepl.Code, noRepl.Body.String())
+		}
 	})
 
 	// 4. Epic 4 (Continuous DRS) & Epic 5 (Live vMotion): Scheduler tick + Live vMotion stateful enforcement & live=true!
@@ -222,6 +261,21 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 		_ = json.Unmarshal(tick.Body.Bytes(), &tickRes)
 		if tickRes.Run.ProposalsCount != 1 {
 			t.Fatalf("expected 1 live DRS proposal from continuous scheduler, got %+v", tickRes.Run)
+		}
+
+		// Live vMotion preflight with non-existent target host MUST report ready=false!
+		missingTarget := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
+			"source_host_id": "target", "target_host_id": "non-existent-host",
+			"project": "default", "instance_name": "app-vm", "dry_run": true,
+		})
+		parityOK(t, missingTarget)
+		var mtRes struct {
+			Ready   bool   `json:"ready"`
+			Blocker string `json:"blocker"`
+		}
+		_ = json.Unmarshal(missingTarget.Body.Bytes(), &mtRes)
+		if mtRes.Ready || mtRes.Blocker == "" {
+			t.Fatalf("expected live vMotion preflight with non-existent target host to report ready=false, got %+v", mtRes)
 		}
 
 		// Live vMotion execution must send Live: true and persist operation_id
