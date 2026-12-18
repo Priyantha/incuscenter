@@ -332,35 +332,44 @@ func (s *Server) handleStartLifecycleRun(w http.ResponseWriter, r *http.Request)
 
 // resolveMemberSSHConnector resolves a dedicated, identity-verified ssh_unix HostSSHExecutor
 // for a specific cluster member so rolling package_upgrade never executes on the wrong node.
+// When memberURL is provided, an exact, unique normalized endpoint match is required (no name fallback).
+// Live GetServerInfo() identity verification is strictly fail-closed.
 func (s *Server) resolveMemberSSHConnector(ctx context.Context, memberName, memberURL string) (incus.HostSSHExecutor, string, error) {
 	snaps, err := s.collector.GetAllSnapshots(ctx)
 	if err != nil {
 		return nil, "", fmt.Errorf("load host snapshots: %w", err)
 	}
 	normURL := strings.ToLower(strings.TrimRight(strings.TrimSpace(memberURL), "/"))
-	var matchedHostID string
-	for _, sn := range snaps {
-		if normURL != "" && strings.ToLower(strings.TrimRight(strings.TrimSpace(sn.Host.Endpoint), "/")) == normURL {
-			matchedHostID = sn.Host.ID
-			break
-		}
-		if sn.ServerInfo != nil && strings.TrimSpace(sn.ServerInfo.Environment.ServerName) != "" &&
-			strings.EqualFold(strings.TrimSpace(sn.ServerInfo.Environment.ServerName), memberName) {
-			matchedHostID = sn.Host.ID
-			break
-		}
-	}
-	if matchedHostID == "" && normURL == "" {
+	var matches []string
+	if normURL != "" {
+		// Strict exact endpoint URL match only — never let a name match in another cluster hijack this node.
 		for _, sn := range snaps {
-			if strings.EqualFold(strings.TrimSpace(sn.Host.Name), memberName) {
-				matchedHostID = sn.Host.ID
-				break
+			if strings.ToLower(strings.TrimRight(strings.TrimSpace(sn.Host.Endpoint), "/")) == normURL {
+				matches = append(matches, sn.Host.ID)
+			}
+		}
+	} else {
+		for _, sn := range snaps {
+			if sn.ServerInfo != nil && strings.TrimSpace(sn.ServerInfo.Environment.ServerName) != "" &&
+				strings.EqualFold(strings.TrimSpace(sn.ServerInfo.Environment.ServerName), memberName) {
+				matches = append(matches, sn.Host.ID)
+			}
+		}
+		if len(matches) == 0 {
+			for _, sn := range snaps {
+				if strings.EqualFold(strings.TrimSpace(sn.Host.Name), memberName) {
+					matches = append(matches, sn.Host.ID)
+				}
 			}
 		}
 	}
-	if matchedHostID == "" {
+	if len(matches) == 0 {
 		return nil, "", fmt.Errorf("no dedicated registered host found for cluster member %q (url=%s)", memberName, memberURL)
 	}
+	if len(matches) > 1 {
+		return nil, "", fmt.Errorf("ambiguous match: %d registered hosts match cluster member %q (url=%s): %v", len(matches), memberName, memberURL, matches)
+	}
+	matchedHostID := matches[0]
 	mConn, mHost, err := s.collector.GetConnector(ctx, matchedHostID)
 	if err != nil || mHost == nil {
 		return nil, "", fmt.Errorf("load connector for member %q (host %s): %v", memberName, matchedHostID, err)
@@ -372,12 +381,17 @@ func (s *Server) resolveMemberSSHConnector(ctx context.Context, memberName, memb
 	if !ok {
 		return nil, "", fmt.Errorf("connector for host %q (%s) does not implement HostSSHExecutor", mHost.Name, matchedHostID)
 	}
-	// Verify remote identity matches the evacuated member before executing any OS command.
-	if si, siErr := mConn.GetServerInfo(ctx); siErr == nil && si != nil {
-		srvName := strings.TrimSpace(si.Environment.ServerName)
-		if srvName != "" && !strings.EqualFold(srvName, memberName) {
-			return nil, "", fmt.Errorf("identity mismatch: host %q reports server_name %q, expected %q", mHost.Name, srvName, memberName)
-		}
+	// Fail-closed live identity check: server info MUST be reachable and server_name MUST be non-empty and match memberName.
+	si, siErr := mConn.GetServerInfo(ctx)
+	if siErr != nil || si == nil {
+		return nil, "", fmt.Errorf("unable to verify live server identity for host %q (%s): %v", mHost.Name, matchedHostID, siErr)
+	}
+	srvName := strings.TrimSpace(si.Environment.ServerName)
+	if srvName == "" {
+		return nil, "", fmt.Errorf("host %q (%s) returned empty server_name during live identity verification", mHost.Name, matchedHostID)
+	}
+	if !strings.EqualFold(srvName, memberName) {
+		return nil, "", fmt.Errorf("identity mismatch: host %q reports server_name %q, expected %q", mHost.Name, srvName, memberName)
 	}
 	return sshExec, matchedHostID, nil
 }
