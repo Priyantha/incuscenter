@@ -1883,3 +1883,16 @@ func RootDiskSize(inst *Instance) int64 {
 	quota, _ := parseSizeBytes(inst.ExpandedDevices["root"]["size"])
 	return max(usage, quota)
 }
+
+// ResourcesOn queries the destination, which may differ from the API endpoint.
+func (c *HTTPConnector) ResourcesOn(ctx context.Context, member string) (*HostResources, error) {
+	var res HostResources
+	_, _, err := c.doJSON(ctx, http.MethodGet, "/1.0/resources?target="+url.QueryEscape(member), nil, "", &res)
+	return &res, err
+}
+
+// MemoryLimitBytes returns zero when no explicit byte quantity is available.
+func MemoryLimitBytes(inst *Instance) int64 {
+	n, _ := parseSizeBytes(inst.ExpandedConfig["limits.memory"])
+	return n
+}

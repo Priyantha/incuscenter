@@ -60,6 +60,8 @@ func TestV060EpicsE2E(t *testing.T) {
 				io.WriteString(w, `{"type":"sync","metadata":{"space":{"used":80000000000,"total":100000000000}}}`)
 			case r.URL.Path == "/1.0/storage-pools/fast-zfs/resources":
 				io.WriteString(w, `{"type":"sync","metadata":{"space":{"used":10000000000,"total":100000000000}}}`)
+			case r.URL.Path == "/1.0/resources":
+				io.WriteString(w, `{"type":"sync","metadata":{"cpu":{"architecture":"x86_64"},"memory":{"total":8589934592}}}`)
 			case r.URL.Path == "/1.0/cluster/members":
 				io.WriteString(w, `{"type":"sync","metadata":[{"server_name":"a","status":"Online"},{"server_name":"b","status":"Online","architecture":"x86_64"}]}`)
 			case r.URL.Path == "/1.0/instances/db-vm" && r.Method == "GET":
@@ -68,7 +70,7 @@ func TestV060EpicsE2E(t *testing.T) {
 					pool, member = "fast-zfs", "b"
 					verified.Store(true)
 				}
-				io.WriteString(w, `{"type":"sync","metadata":{"name":"db-vm","architecture":"x86_64","location":"`+member+`","type":"virtual-machine","status":"Running","project":"default","expanded_config":{"migration.stateful":"true"},"expanded_devices":{"root":{"type":"disk","path":"/","pool":"`+pool+`","size":"2GiB"}}}}`)
+				io.WriteString(w, `{"type":"sync","metadata":{"name":"db-vm","architecture":"x86_64","location":"`+member+`","type":"virtual-machine","status":"Running","project":"default","expanded_config":{"migration.stateful":"true","limits.memory":"2GiB"},"expanded_devices":{"root":{"type":"disk","path":"/","pool":"`+pool+`","size":"2GiB"}}}}`)
 			case r.URL.Path == "/1.0/instances/db-vm" && r.Method == "POST":
 				var body struct {
 					Migration bool   `json:"migration"`

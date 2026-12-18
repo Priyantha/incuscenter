@@ -24,38 +24,30 @@ func (s *Server) registerStorageVMotionRoutes(mux *http.ServeMux) {
 }
 
 type storageRequest struct {
-	HostID          string `json:"host_id"`
-	Project         string `json:"project"`
-	InstanceName    string `json:"instance_name"`
-	TargetPool      string `json:"target_pool"`
-	TargetMember    string `json:"target_cluster_member"`
-	StoragePolicyID string `json:"storage_policy_id"`
-	Live            *bool  `json:"live"`
-	DryRun          bool   `json:"dry_run"`
-	expectedSource  string
+	HostID                         string `json:"host_id"`
+	Project                        string `json:"project"`
+	InstanceName                   string `json:"instance_name"`
+	TargetPool                     string `json:"target_pool"`
+	TargetMember                   string `json:"target_cluster_member"`
+	StoragePolicyID                string `json:"storage_policy_id"`
+	Live                           *bool  `json:"live"`
+	DryRun                         bool   `json:"dry_run"`
+	expectedSource                 string
+	expectedMember, expectedStatus string
 }
 
 type storagePlan struct {
+	minimumFree int64
 	storageRequest
-	conn                           incus.Connector
-	source, member, status, driver string
-	live                           bool
-	epoch, free, size              int64
-	active                         int
-}
-
-func (s *Server) storageEpoch() int64 {
-	if s.haCoord == nil {
-		return 0
-	}
-	return s.haCoord.Epoch()
-}
-func (s *Server) storageOwner(ctx context.Context, epoch int64) bool {
-	return ctx.Err() == nil && s.controlSlot.Valid() && (s.haCoord == nil || s.haCoord.Owns(ctx, epoch))
+	conn                                                 incus.Connector
+	source, member, status, driver                       string
+	live                                                 bool
+	epoch, free, size, available, memoryFree, memoryNeed int64
+	active                                               int
 }
 
 func (s *Server) planStorage(ctx context.Context, r storageRequest) (*storagePlan, error) {
-	epoch := s.storageEpoch()
+	epoch := s.controlEpoch()
 	conn, _, err := s.collector.GetConnector(ctx, r.HostID)
 	if err != nil {
 		return nil, err
@@ -66,6 +58,9 @@ func (s *Server) planStorage(ctx context.Context, r storageRequest) (*storagePla
 	}
 	if inst == nil || inst.Name != r.InstanceName || inst.Project != r.Project {
 		return nil, errors.New("instance identity unavailable")
+	}
+	if r.expectedStatus != "" && (inst.Location != r.expectedMember || inst.Status != r.expectedStatus) {
+		return nil, errors.New("source location or state changed since planning")
 	}
 	src := inst.ExpandedDevices["root"]["pool"]
 	if src == "" || src == r.TargetPool || r.expectedSource != "" && src != r.expectedSource {
@@ -112,16 +107,36 @@ func (s *Server) planStorage(ctx context.Context, r storageRequest) (*storagePla
 		if e != nil {
 			return nil, e
 		}
-		targetID := r.HostID
+		targetID := ""
 		for _, sn := range snaps {
 			if dst.URL != "" && strings.EqualFold(strings.TrimRight(sn.Host.Endpoint, "/"), strings.TrimRight(dst.URL, "/")) {
+				if targetID != "" {
+					return nil, errors.New("ambiguous destination registration")
+				}
 				targetID = sn.Host.ID
+			}
+		}
+		if targetID == "" {
+			for _, rule := range s.loadPlacementAffinityRules(ctx) {
+				if !rule.Enabled || !rule.Enforced {
+					continue
+				}
+				for _, name := range rule.Instances {
+					if name == inst.Name {
+						return nil, errors.New("cannot establish destination identity for enforced affinity")
+					}
+				}
 			}
 		}
 		if ok, reason := s.checkPlacementAllowed(ctx, snaps, targetID, inst.Name, r.Project); !ok {
 			return nil, errors.New(reason)
 		}
 		p.member = dst.ServerName
+		if p.live {
+			if e := p.checkCompute(ctx, inst); e != nil {
+				return nil, e
+			}
+		}
 	}
 	for key, d := range inst.ExpandedDevices {
 		if key != "root" && d["type"] == "disk" && d["pool"] != "" && p.TargetMember != "" {
@@ -186,6 +201,7 @@ func (s *Server) storagePolicies(ctx context.Context, p *storagePlan, target *in
 			if policy.MinFreeGB > 0 && (target.SpaceUsed == nil || target.SpaceTotal == nil) {
 				return errors.New("cannot verify SPBM capacity")
 			}
+			p.minimumFree = max(p.minimumFree, int64(policy.MinFreeGB)<<30)
 			if ok, msg := s.checkPoolPolicy(ctx, p.HostID, p.Project, p.InstanceName, target, policy); !ok {
 				return errors.New(msg)
 			}
@@ -237,7 +253,8 @@ func (p *storagePlan) slot(ctx context.Context, d *sql.DB, owner string) error {
 	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(reserved_bytes),0) FROM storage_moves WHERE target_path=? AND expires_at>?", dst, now).Scan(&used); err != nil {
 		return err
 	}
-	if p.free-used < p.size {
+	p.available = p.free - used - p.minimumFree
+	if p.available < p.size {
 		return errors.New("insufficient unreserved capacity")
 	}
 	if owner == "" {
@@ -274,7 +291,7 @@ func (s *Server) startMove(ctx context.Context, p *storagePlan, user *auth.User)
 		s.finishMove(p, task.ID, "", err)
 		return nil, nil, err
 	}
-	if !s.storageOwner(ctx, p.epoch) {
+	if !s.ownsControlTerm(ctx, p.epoch) {
 		err = errors.New("lost control-plane ownership")
 		s.finishMove(p, task.ID, "", err)
 		return nil, nil, err

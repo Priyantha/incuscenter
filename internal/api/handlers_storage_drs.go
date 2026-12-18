@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"incuscenter/internal/auth"
+	"incuscenter/internal/incus"
 )
 
 // --- v0.6.0 Epic 4: Advanced Storage DRS (Space + I/O Balancing, Auto-Execution & Pool Evacuation) ---
@@ -142,19 +144,23 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 		return storageDRSHistoryRecord{}, err
 	}
 
+	epoch := s.controlEpoch()
 	type sdrsAction struct {
-		HostID       string  `json:"host_id"`
-		Project      string  `json:"project"`
-		InstanceName string  `json:"instance_name"`
-		SourcePool   string  `json:"source_pool"`
-		TargetPool   string  `json:"target_pool"`
-		Reason       string  `json:"reason"`
-		TriggerKind  string  `json:"trigger_kind"` // space_threshold | space_imbalance | io_pressure
-		DeltaPct     float64 `json:"delta_pct"`
-		Status       string  `json:"status"` // recommended | executed | skipped
+		TargetMember  string  `json:"target_cluster_member,omitempty"`
+		RequiredBytes int64   `json:"required_bytes,omitempty"`
+		HostID        string  `json:"host_id"`
+		Project       string  `json:"project"`
+		InstanceName  string  `json:"instance_name"`
+		SourcePool    string  `json:"source_pool"`
+		TargetPool    string  `json:"target_pool"`
+		Reason        string  `json:"reason"`
+		TriggerKind   string  `json:"trigger_kind"` // space_threshold | space_imbalance | io_pressure
+		DeltaPct      float64 `json:"delta_pct"`
+		Status        string  `json:"status"` // recommended | executed | skipped
 	}
 
 	actions := []sdrsAction{}
+	budget := newStorageBudget()
 	proposals, executed, skipped := 0, 0, 0
 
 	// Query recent per-instance disk IOPS (read+write) from metric_samples_instance (last 10 minutes) for I/O pressure detection.
@@ -302,46 +308,22 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 				continue
 			}
 
-			// Optional SPBM check if instance is bound to a storage policy.
-			if cfg.RespectSPBM {
-				var policyID string
-				policyErr := s.db.QueryRowContext(ctx, `
-					SELECT policy_id FROM instance_storage_policies
-					WHERE host_id = ? AND project = ? AND instance_name = ? LIMIT 1
-				`, sn.Host.ID, proj, inst.Name).Scan(&policyID)
-				if policyErr != nil && policyErr != sql.ErrNoRows {
-					return storageDRSHistoryRecord{}, policyErr
-				}
-				if policyID != "" {
-					if okSP, reason := s.checkStoragePolicyForCreate(ctx, sn.Host.ID, proj, inst.Name, coolPool.name, policyID); !okSP {
-						skipped++
-						actions = append(actions, sdrsAction{
-							HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name,
-							SourcePool: hotPool.name, TargetPool: coolPool.name, TriggerKind: triggerKind, DeltaPct: delta,
-							Status: "skipped", Reason: "SPBM blocked: " + reason,
-						})
-						continue
-					}
-				}
-			}
-
 			proposals++
 			reason := fmt.Sprintf("%s: %s (%.1f%%, %.0f IOPS) -> %s (%.1f%%, %.0f IOPS)",
 				triggerKind, hotPool.name, hotPool.usedPct, hotPool.iops, coolPool.name, coolPool.usedPct, coolPool.iops)
 
 			status := "recommended"
-			if !strings.EqualFold(inst.Status, "Stopped") {
-				reason += "; manual selection of another member or explicit shutdown required"
+			var member string
+			var required int64
+			request := storageRequest{HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name, TargetPool: coolPool.name, expectedSource: hotPool.name}
+			plan, e := s.selectStorage(ctx, request, budget)
+			if e == nil {
+				member = plan.member
+				required = plan.size
 			}
 			if cfg.AutomationLevel == "fully_automated" {
-				request := storageRequest{HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name, TargetPool: coolPool.name, expectedSource: hotPool.name}
-				plan, e := s.planStorage(ctx, request)
 				if e == nil {
-					task, op, err := s.startMove(ctx, plan, nil)
-					e = err
-					if e == nil {
-						e = s.verifyMove(plan, task, op)
-					}
+					e = s.dispatchStorage(ctx, plan.storageRequest, epoch, nil)
 				}
 				if e != nil {
 					skipped++
@@ -351,11 +333,14 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 					executed++
 					status = "executed"
 				}
+			} else if e != nil {
+				status = "blocked"
+				reason += "; " + e.Error()
 			}
 			actions = append(actions, sdrsAction{
 				HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name,
 				SourcePool: hotPool.name, TargetPool: coolPool.name, TriggerKind: triggerKind, DeltaPct: delta,
-				Status: status, Reason: reason,
+				Status: status, Reason: reason, TargetMember: member, RequiredBytes: required,
 			})
 		}
 	}
@@ -448,7 +433,7 @@ func (s *Server) handleListStorageDRSHistory(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"history": out})
 }
 
-// handleEvacuateStoragePool plans or executes moving all instances off a maintenance storage pool to peer pools on the same host.
+// handleEvacuateStoragePool plans or executes moving all instances off a maintenance storage pool to a peer pool, selecting a destination member for running VMs.
 func (s *Server) handleEvacuateStoragePool(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	var req struct {
@@ -496,14 +481,32 @@ func (s *Server) handleEvacuateStoragePool(w http.ResponseWriter, r *http.Reques
 	}
 
 	type evacItem struct {
-		Project      string `json:"project"`
-		InstanceName string `json:"instance_name"`
-		SourcePool   string `json:"source_pool"`
-		TargetPool   string `json:"target_pool"`
-		Status       string `json:"status"`
-		Error        string `json:"error,omitempty"`
+		TargetMember  string `json:"target_cluster_member,omitempty"`
+		Live          bool   `json:"live"`
+		RequiredBytes int64  `json:"required_bytes"`
+		pinned        storageRequest
+		Project       string `json:"project"`
+		InstanceName  string `json:"instance_name"`
+		SourcePool    string `json:"source_pool"`
+		TargetPool    string `json:"target_pool"`
+		Status        string `json:"status"`
+		Error         string `json:"error,omitempty"`
 	}
 	plan := []evacItem{}
+	if snap.Host.Status != "online" {
+		writeError(w, 409, "host inventory unavailable")
+		return
+	}
+	sourceFound := false
+	for _, p := range snap.StoragePools {
+		if p.Name == req.SourcePool {
+			sourceFound = true
+		}
+	}
+	if !sourceFound {
+		writeError(w, 409, "source pool unavailable")
+		return
+	}
 	for _, inst := range snap.Instances {
 		if rootDev, ok := inst.ExpandedDevices["root"]; ok && rootDev["pool"] == req.SourcePool {
 			proj := inst.Project
@@ -511,26 +514,26 @@ func (s *Server) handleEvacuateStoragePool(w http.ResponseWriter, r *http.Reques
 				proj = "default"
 			}
 			plan = append(plan, evacItem{
-				Project: proj, InstanceName: inst.Name,
+				Project: proj, InstanceName: inst.Name, RequiredBytes: incus.RootDiskSize(&inst),
 				SourcePool: req.SourcePool, TargetPool: req.TargetPool, Status: "planned",
 			})
 		}
 	}
 
-	epoch := s.storageEpoch()
-	request := func(item evacItem) storageRequest {
-		return storageRequest{HostID: req.HostID, Project: item.Project, InstanceName: item.InstanceName, TargetPool: req.TargetPool, expectedSource: req.SourcePool}
-	}
+	epoch := s.controlEpoch()
+	sort.SliceStable(plan, func(i, j int) bool { return plan[i].RequiredBytes > plan[j].RequiredBytes })
+	budget := newStorageBudget()
 	var bytes int64
 	blocked := false
 	for i, item := range plan {
-		p, e := s.planStorage(r.Context(), request(item))
+		request := storageRequest{HostID: req.HostID, Project: item.Project, InstanceName: item.InstanceName, TargetPool: req.TargetPool, expectedSource: req.SourcePool}
+		p, e := s.selectStorage(r.Context(), request, budget)
 		if e == nil {
-			if p.free-bytes < p.size {
-				e = fmt.Errorf("insufficient cumulative capacity")
-			} else {
-				bytes += p.size
-			}
+			plan[i].pinned = p.storageRequest
+			plan[i].TargetMember = p.member
+			plan[i].Live = p.live
+			plan[i].RequiredBytes = p.size
+			bytes += p.size
 		}
 		if e != nil {
 			plan[i].Status = "blocked"
@@ -561,20 +564,12 @@ func (s *Server) handleEvacuateStoragePool(w http.ResponseWriter, r *http.Reques
 		moved := 0
 		failures := []string{}
 		for i, item := range plan {
-			if !s.storageOwner(ctx, epoch) {
+			if !s.ownsControlTerm(ctx, epoch) {
 				failures = append(failures, "lost leadership; remaining moves cancelled")
 				break
 			}
 			moveCtx, cancel := context.WithTimeout(ctx, storageTimeout)
-			p, e := s.planStorage(moveCtx, request(item))
-			if e == nil {
-				p.epoch = epoch
-				child, op, startErr := s.startMove(moveCtx, p, actor)
-				e = startErr
-				if e == nil {
-					e = s.verifyMove(p, child, op)
-				}
-			}
+			e := s.dispatchStorage(moveCtx, item.pinned, epoch, actor)
 			cancel()
 			if e != nil {
 				failures = append(failures, item.Project+"/"+item.InstanceName+": "+e.Error())

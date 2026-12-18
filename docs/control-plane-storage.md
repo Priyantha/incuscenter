@@ -45,11 +45,26 @@ Before upgrading, back up the database and vault key together.
   Use one inventory registration for a cluster when relying on this limit.
   Reserved slots expire after 46 minutes if the process dies. Review any
   unresolved Incus operation before restarting a move.
-* Storage DRS and pool evacuation do not choose a different compute member
-  automatically. Move running VMs explicitly first. Evacuation checks the
-  planned root disks and cumulative capacity, then returns HTTP 202. Follow
-  the parent task and individual move tasks. Verify custom volumes separately
-  before removing a pool.
+* Storage DRS and evacuation can select another online member for a running
+  stateful VM. They check architecture, explicit VM memory, available RAM,
+  placement, root size, capacity and enforced storage policies. Candidates
+  are ranked by remaining storage. Evacuation plans larger disks first.
+  This greedy heuristic may reject a batch that would fit with a different
+  assignment. Local dir, ZFS, Btrfs and LVM pools are budgeted per member.
+  Other drivers share one capacity budget. Validate actual backing storage
+  before using automation, especially for shared mounts.
+* Dry-run returns each destination and blocker. Execution makes a new plan.
+  A blocked batch returns 409 before dispatch. HTTP 202 starts a parent
+  task. Each child rechecks its pinned destination and the original leader
+  term. If a later child fails, earlier moves remain in place. Check the
+  actual volume inventory before removing any pool, including custom disks.
+* Use an explicit destination pool when member-local layouts differ.
+  Automatic pool selection starts from the registered host snapshot.
+  For a running VM, specify a byte quantity such as `2GiB` in
+  `limits.memory`. Running containers must be stopped separately.
+* Send OIDC login and callback to the leader through the same public host.
+  Both nodes need the same vault key. A callback that loses leadership
+  during provider exchange can return HTTP 503. Start a fresh login.
 
 ## Acceptance checks
 

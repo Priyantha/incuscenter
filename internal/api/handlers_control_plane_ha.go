@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -135,4 +136,15 @@ func (s *Server) allowControlRequest(w http.ResponseWriter, r *http.Request) boo
 	}
 	writeJSON(w, http.StatusServiceUnavailable, result)
 	return false
+}
+
+func (s *Server) controlEpoch() int64 {
+	if s.haCoord == nil {
+		return 0
+	}
+	return s.haCoord.Epoch()
+}
+
+func (s *Server) ownsControlTerm(ctx context.Context, epoch int64) bool {
+	return ctx.Err() == nil && s.controlSlot.Valid() && (s.haCoord == nil || s.haCoord.Owns(ctx, epoch))
 }

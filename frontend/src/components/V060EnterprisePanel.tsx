@@ -495,16 +495,17 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
 
           <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 space-y-3 text-xs">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Storage Pool Maintenance Evacuation</h3>
+            <p>Running stateful VMs move to another online member. Stopped workloads stay on their member. Stop containers first. Execution recalculates the plan.</p>
             <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
               <select value={evHost} onChange={(e) => { setEvHost(e.target.value); setEvSrcPool(''); setEvDstPool(''); setEvPlan(null); }} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100">
                 <option value="">Select host...</option>
                 {snapshots.map((s) => <option key={s.host.id} value={s.host.id}>{s.host.name}</option>)}
               </select>
-              <select value={evSrcPool} onChange={(e) => setEvSrcPool(e.target.value)} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100">
+              <select value={evSrcPool} onChange={(e) => { setEvSrcPool(e.target.value); setEvDstPool(''); setEvPlan(null); }} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100">
                 <option value="">Pool to evacuate...</option>
                 {(selectedEvSnap?.storage_pools || []).map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
               </select>
-              <select value={evDstPool} onChange={(e) => setEvDstPool(e.target.value)} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100">
+              <select value={evDstPool} onChange={(e) => { setEvDstPool(e.target.value); setEvPlan(null); }} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100">
                 <option value="">Auto-select target pool</option>
                 {(selectedEvSnap?.storage_pools || []).filter((p) => p.name !== evSrcPool).map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
               </select>
@@ -541,7 +542,9 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
             {evPlan && (
               <div className="p-2.5 rounded bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200">
                 Target pool: <strong>{evPlan.target_pool}</strong> · Workloads: {(evPlan.workloads || []).length}
-                {evPlan.workloads?.filter((item: any) => item.error).map((item: any) => <p key={item.project + '/' + item.instance_name}>{item.project}/{item.instance_name} — {item.error}</p>)}
+                {evPlan.workloads?.map((item: any) => <p key={item.project + '/' + item.instance_name} className="mt-1">
+                  {item.project}/{item.instance_name} — {item.error || `${item.live ? 'Live' : 'Offline'} → ${item.target_cluster_member || 'current member'} · ${(item.required_bytes / 2 ** 30).toFixed(2)} GiB`}
+                </p>)}
               </div>
             )}
           </div>

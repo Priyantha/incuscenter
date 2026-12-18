@@ -32,22 +32,23 @@ import (
 
 // Server wires HTTP routes for the REST API and embedded frontend.
 type Server struct {
-	db          *sql.DB
-	vault       *crypto.Vault
-	authSvc     *auth.Service
-	collector   *collector.Manager
-	tasks       *TaskStore
-	ociClient   *oci.Client
-	alertEval   *alerts.Evaluator
-	repl        *migrate.ReplicationScheduler
-	sysBackup   *sysbackup.Manager
-	notif       *notifications.Engine
-	billing     *billing.Engine
-	fed         *federation.Engine
-	haCoord     *ha.Coordinator
-	controlSlot *ha.Slot
-	devOrigin   string
-	staticFS    fs.FS
+	db            *sql.DB
+	vault         *crypto.Vault
+	authSvc       *auth.Service
+	collector     *collector.Manager
+	tasks         *TaskStore
+	ociClient     *oci.Client
+	alertEval     *alerts.Evaluator
+	repl          *migrate.ReplicationScheduler
+	sysBackup     *sysbackup.Manager
+	notif         *notifications.Engine
+	billing       *billing.Engine
+	fed           *federation.Engine
+	haCoord       *ha.Coordinator
+	controlSlot   *ha.Slot
+	oidcTransport http.RoundTripper
+	devOrigin     string
+	staticFS      fs.FS
 }
 
 // NewServer constructs an API Server.

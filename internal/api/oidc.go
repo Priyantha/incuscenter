@@ -18,15 +18,15 @@ import (
 )
 
 type oidcConfigRecord struct {
-	Enabled             bool      `json:"enabled"`
-	ProviderName        string    `json:"provider_name"`
-	IssuerURL           string    `json:"issuer_url"`
-	ClientID            string    `json:"client_id"`
-	HasClientSecret     bool      `json:"has_client_secret"`
-	RedirectURL         string    `json:"redirect_url"`
-	DefaultRole         auth.Role `json:"default_role"`
-	AutoCreateUsers     bool      `json:"auto_create_users"`
-	encryptedSecret     string
+	Enabled         bool      `json:"enabled"`
+	ProviderName    string    `json:"provider_name"`
+	IssuerURL       string    `json:"issuer_url"`
+	ClientID        string    `json:"client_id"`
+	HasClientSecret bool      `json:"has_client_secret"`
+	RedirectURL     string    `json:"redirect_url"`
+	DefaultRole     auth.Role `json:"default_role"`
+	AutoCreateUsers bool      `json:"auto_create_users"`
+	encryptedSecret string
 }
 
 type oidcDiscovery struct {
@@ -181,7 +181,7 @@ func (s *Server) handleUpdateOIDCConfig(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"oidc": updated})
 }
 
-func fetchOIDCDiscovery(ctx context.Context, issuer string) (*oidcDiscovery, error) {
+func (s *Server) fetchOIDCDiscovery(ctx context.Context, issuer string) (*oidcDiscovery, error) {
 	if err := validateOIDCIssuerURL(issuer); err != nil {
 		return nil, err
 	}
@@ -191,7 +191,7 @@ func fetchOIDCDiscovery(ctx context.Context, issuer string) (*oidcDiscovery, err
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Transport: s.oidcTransport, Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -223,7 +223,7 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "OIDC redirect_url is not configured validly: "+err.Error())
 		return
 	}
-	disc, err := fetchOIDCDiscovery(r.Context(), cfg.IssuerURL)
+	disc, err := s.fetchOIDCDiscovery(r.Context(), cfg.IssuerURL)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "OIDC discovery failed: "+err.Error())
 		return
@@ -277,6 +277,7 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
+	epoch := s.controlEpoch()
 	cfg, err := s.loadOIDCConfig(r.Context())
 	if err != nil || !cfg.Enabled {
 		http.Error(w, "OIDC is disabled", http.StatusBadRequest)
@@ -322,7 +323,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	disc, err := fetchOIDCDiscovery(r.Context(), cfg.IssuerURL)
+	disc, err := s.fetchOIDCDiscovery(r.Context(), cfg.IssuerURL)
 	if err != nil {
 		http.Error(w, "OIDC discovery failed: "+err.Error(), http.StatusBadGateway)
 		return
@@ -341,7 +342,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Transport: s.oidcTransport, Timeout: 10 * time.Second}
 	tResp, err := client.PostForm(disc.TokenEndpoint, form)
 	if err != nil {
 		http.Error(w, "Token exchange failed: "+err.Error(), http.StatusBadGateway)
@@ -393,6 +394,10 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		username = strings.ToLower(sub)
 	}
 
+	if !s.ownsControlTerm(r.Context(), epoch) {
+		writeError(w, 503, "leadership changed during login")
+		return
+	}
 	// Strictly match existing users by OIDC sub — NEVER silently hijack a local account (e.g. "admin") via preferred_username!
 	user, err := s.authSvc.GetUserByOIDCSub(r.Context(), sub)
 	if err != nil {
@@ -430,6 +435,10 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.ownsControlTerm(r.Context(), epoch) {
+		writeError(w, 503, "leadership changed during login")
+		return
+	}
 	token, _, err := s.authSvc.IssueSession(r.Context(), user, clientIP(r), r.UserAgent())
 	if err != nil {
 		http.Error(w, "Failed to issue session: "+err.Error(), http.StatusForbidden)
