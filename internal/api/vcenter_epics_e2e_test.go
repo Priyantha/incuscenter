@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -527,4 +529,127 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 			t.Fatalf("expected 0 DRS proposals across two separate clusters, got %d (%s)", res.Run.ProposalsCount, tick.Body.String())
 		}
 	})
+
+	// 8. vLCM P0 Positive 3-Node Proof: multi-node package_upgrade dispatches SSH ONLY to the evacuated member (node1->node1, node2->node2, node3->node3)!
+	t.Run("VLCM_3Node_PerMember_SSH_Dispatch", func(t *testing.T) {
+		var mu sync.Mutex
+		var trace []string
+		sshHits := map[string]int{"node1": 0, "node2": 0, "node3": 0}
+
+		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/1.0":
+				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"node1","server_clustered":true}}}`)
+			case r.URL.Path == "/1.0/cluster/members":
+				io.WriteString(w, `{"type":"sync","metadata":[`+
+					`{"server_name":"node1","url":"https://10.99.0.1:8443","status":"Online"},`+
+					`{"server_name":"node2","url":"https://10.99.0.2:8443","status":"Online"},`+
+					`{"server_name":"node3","url":"https://10.99.0.3:8443","status":"Online"}]}`)
+			case r.URL.Path == "/1.0/resources":
+				io.WriteString(w, `{"type":"sync","metadata":{"cpu":{"total":8},"memory":{"used":1073741824,"total":17179869184}}}`)
+			case strings.HasPrefix(r.URL.Path, "/1.0/cluster/members/") && strings.HasSuffix(r.URL.Path, "/state"):
+				parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/1.0/cluster/members/"), "/")
+				var body struct{ Action string }
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				trace = append(trace, body.Action+":"+parts[0])
+				mu.Unlock()
+				w.WriteHeader(202)
+				io.WriteString(w, assuranceAsync)
+			case r.URL.Path == "/1.0/operations/check-op":
+				io.WriteString(w, assuranceDone)
+			default:
+				io.WriteString(w, assuranceOK)
+			}
+		})
+		ctx := context.Background()
+		// Register 3 separate ssh_unix hosts with distinct endpoints and dedicated HostSSHExecutor stubs.
+		baseConn, _, err := c.s.collector.GetConnector(ctx, "target")
+		if err != nil {
+			t.Fatalf("get base connector: %v", err)
+		}
+		for idx, name := range []string{"node1", "node2", "node3"} {
+			ep := fmt.Sprintf("https://10.99.0.%d:8443", idx+1)
+			hid := "ssh-" + name
+			_, _ = c.s.collector.CreateHost(ctx, incus.HostRecord{
+				ID: hid, Name: name, TransportType: incus.TransportSSHUnix, Endpoint: ep, Enabled: true,
+			}, incus.HostCredentials{})
+			n := name
+			c.s.collector.RegisterConnector(hid, &vlcmSSHStubConnector{
+				Connector:  baseConn,
+				serverName: n,
+				onExec: func(cmd string) (string, string, error) {
+					mu.Lock()
+					sshHits[n]++
+					trace = append(trace, "ssh:"+n)
+					mu.Unlock()
+					return "upgraded " + n, "", nil
+				},
+			})
+			c.s.collector.PollHost(ctx, hid)
+		}
+		c.s.collector.PollHost(ctx, "target")
+
+		startResp := c.call(t, "POST", "ops/lifecycle/runs", map[string]any{
+			"cluster_host_id": "target", "strategy": "package_upgrade", "members": []string{"node1", "node2", "node3"},
+		})
+		if startResp.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted for 3-node package_upgrade, got %d: %s", startResp.Code, startResp.Body.String())
+		}
+
+		// Wait for async 3-node rolling wave to complete
+		deadline := time.Now().Add(5 * time.Second)
+		completed := false
+		for time.Now().Before(deadline) {
+			lr := c.call(t, "GET", "ops/lifecycle/runs", nil)
+			var list struct {
+				Runs []clusterUpgradeRun `json:"runs"`
+			}
+			_ = json.Unmarshal(lr.Body.Bytes(), &list)
+			if len(list.Runs) > 0 && list.Runs[0].Status == "completed" {
+				completed = true
+				break
+			}
+			if len(list.Runs) > 0 && list.Runs[0].Status == "failed" {
+				t.Fatalf("3-node package_upgrade failed unexpectedly: %+v", list.Runs[0].Logs)
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		if !completed {
+			t.Fatalf("timed out waiting for 3-node package_upgrade to complete")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		for _, n := range []string{"node1", "node2", "node3"} {
+			if sshHits[n] != 1 {
+				t.Fatalf("expected exactly 1 SSH upgrade execution on %s, got hits=%v trace=%v", n, sshHits, trace)
+			}
+		}
+		wantTrace := []string{
+			"evacuate:node1", "ssh:node1", "restore:node1",
+			"evacuate:node2", "ssh:node2", "restore:node2",
+			"evacuate:node3", "ssh:node3", "restore:node3",
+		}
+		if strings.Join(trace, ",") != strings.Join(wantTrace, ",") {
+			t.Fatalf("unexpected 3-node rolling SSH order:\n got: %v\nwant: %v", trace, wantTrace)
+		}
+	})
+}
+
+type vlcmSSHStubConnector struct {
+	incus.Connector
+	serverName string
+	onExec     func(cmd string) (string, string, error)
+}
+
+func (s *vlcmSSHStubConnector) GetServerInfo(ctx context.Context) (*incus.ServerInfo, error) {
+	info := &incus.ServerInfo{}
+	info.Environment.ServerName = s.serverName
+	info.Environment.ServerClustered = true
+	return info, nil
+}
+
+func (s *vlcmSSHStubConnector) ExecHostSSH(ctx context.Context, cmd string) (string, string, error) {
+	return s.onExec(cmd)
 }

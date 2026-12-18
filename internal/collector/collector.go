@@ -92,6 +92,13 @@ func (m *Manager) SetDemoOS(osName string) {
 	m.mu.Unlock()
 }
 
+// RegisterConnector injects a pre-built connector for a host ID (used for testing custom transports/SSH stubs).
+func (m *Manager) RegisterConnector(hostID string, conn incus.Connector) {
+	m.mu.Lock()
+	m.connectors[hostID] = conn
+	m.mu.Unlock()
+}
+
 // SeedDemoHosts inserts simulated incus01 and incus02 hosts if no hosts exist yet.
 func (m *Manager) SeedDemoHosts(ctx context.Context) error {
 	var count int
