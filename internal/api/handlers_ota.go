@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -20,6 +22,8 @@ import (
 // --- Feature 6: 1-Click Self-Update (OTA) with SHA-256 Verification & Rollback ---
 
 const otaGitHubRepo = "Priyantha/incuscenter"
+
+var otaSemverRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
 
 func expectedOTAAssetName(goos, goarch string) string {
 	name := fmt.Sprintf("incuscenter-%s-%s", goos, goarch)
@@ -78,15 +82,16 @@ func (s *Server) handleOTAStatus(w http.ResponseWriter, r *http.Request) {
 		"executable_path": exePath,
 		"writable":        writable,
 		"can_rollback":    canRollback,
-		"rollback_path":   bakPath,
-		"installer_cmd":   "curl -fsSL https://raw.githubusercontent.com/Priyantha/incuscenter/main/scripts/install.sh | sudo sh",
+		"rollback_path":        bakPath,
+		"installer_cmd":        "curl -fsSL https://raw.githubusercontent.com/Priyantha/incuscenter/main/scripts/install.sh | sudo sh",
+		"checksum_trust_model": "SHA-256 verified against SHA256SUMS published in the same GitHub release (no separate signing key)",
 	})
 }
 
 func (s *Server) handleOTAApply(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	var req struct {
-		Version string `json:"version"` // optional tag e.g. "v0.4.5"; empty = latest
+		Version string `json:"version"` // optional semver tag e.g. "v0.5.0-rc.1"; empty = latest
 		DryRun  bool   `json:"dry_run"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
@@ -94,7 +99,11 @@ func (s *Server) handleOTAApply(w http.ResponseWriter, r *http.Request) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", otaGitHubRepo)
 	if v := strings.TrimSpace(req.Version); v != "" {
-		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", otaGitHubRepo, v)
+		if !otaSemverRe.MatchString(v) {
+			writeError(w, http.StatusBadRequest, "invalid version tag: must match vMAJOR.MINOR.PATCH (optional prerelease suffix)")
+			return
+		}
+		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", otaGitHubRepo, url.PathEscape(v))
 	}
 	ghReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, apiURL, nil)
 	if err != nil {

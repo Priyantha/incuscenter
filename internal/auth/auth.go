@@ -108,11 +108,28 @@ type AuditChainReport struct {
 	VerifiedAtRFC3339 string `json:"verified_at"`
 }
 
+// ErrLoginThrottled is returned when a username+IP pair exceeds the failed login limit.
+var ErrLoginThrottled = errors.New("too many failed login attempts; please try again later")
+
+const (
+	maxLoginFailures     = 5
+	loginFailureWindow   = 10 * time.Minute
+	loginLockoutDuration = 5 * time.Minute
+)
+
+type loginAttemptState struct {
+	failures    int
+	firstFailed time.Time
+	lockedUntil time.Time
+}
+
 // Service manages users, sessions, and audit logs.
 type Service struct {
-	db           *sql.DB
-	sessionTTL   time.Duration
-	cookieSecure bool
+	db            *sql.DB
+	sessionTTL    time.Duration
+	cookieSecure  bool
+	loginMu       sync.Mutex
+	loginAttempts map[string]*loginAttemptState
 	auditMu      sync.Mutex
 }
 
@@ -330,9 +347,71 @@ func (s *Service) VerifyCredentials(ctx context.Context, username, password stri
 	return u, nil
 }
 
+// throttleKey normalizes username + IP for per-account+IP rate limiting without user enumeration.
+func throttleKey(username, ipAddr string) string {
+	return strings.TrimSpace(strings.ToLower(username)) + "|" + strings.TrimSpace(ipAddr)
+}
+
+// CheckLoginThrottle returns whether the username+IP pair is currently locked out and the remaining duration.
+func (s *Service) CheckLoginThrottle(username, ipAddr string) (bool, time.Duration) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginAttempts == nil {
+		return false, 0
+	}
+	st, ok := s.loginAttempts[throttleKey(username, ipAddr)]
+	if !ok {
+		return false, 0
+	}
+	now := time.Now()
+	if !st.lockedUntil.IsZero() && now.Before(st.lockedUntil) {
+		return true, time.Until(st.lockedUntil)
+	}
+	if !st.lockedUntil.IsZero() && now.After(st.lockedUntil) {
+		delete(s.loginAttempts, throttleKey(username, ipAddr))
+	}
+	return false, 0
+}
+
+// RecordLoginFailure increments the failed login counter for username+IP and triggers lockout when maxLoginFailures is reached.
+func (s *Service) RecordLoginFailure(username, ipAddr string) (bool, int) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginAttempts == nil {
+		s.loginAttempts = make(map[string]*loginAttemptState)
+	}
+	key := throttleKey(username, ipAddr)
+	now := time.Now()
+	st, ok := s.loginAttempts[key]
+	if !ok || now.Sub(st.firstFailed) > loginFailureWindow {
+		st = &loginAttemptState{failures: 0, firstFailed: now}
+		s.loginAttempts[key] = st
+	}
+	st.failures++
+	lockedNow := false
+	if st.failures >= maxLoginFailures {
+		st.lockedUntil = now.Add(loginLockoutDuration)
+		lockedNow = true
+	}
+	return lockedNow, st.failures
+}
+
+// ResetLoginThrottle clears failed login history after a successful authentication.
+func (s *Service) ResetLoginThrottle(username, ipAddr string) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginAttempts != nil {
+		delete(s.loginAttempts, throttleKey(username, ipAddr))
+	}
+}
+
 // Authenticate verifies credentials and returns a newly created session token and user.
 func (s *Service) Authenticate(ctx context.Context, username, password, ipAddr, userAgent string) (*User, string, string, error) {
 	username = strings.TrimSpace(strings.ToLower(username))
+	if locked, _ := s.CheckLoginThrottle(username, ipAddr); locked {
+		s.RecordAudit(ctx, nil, "auth.login.throttled", "user", username, "throttled", map[string]string{"ip": ipAddr})
+		return nil, "", "", ErrLoginThrottled
+	}
 	var id int64
 	var displayName, hash, role string
 	var active int
@@ -341,8 +420,13 @@ func (s *Service) Authenticate(ctx context.Context, username, password, ipAddr, 
 		`SELECT id, display_name, password_hash, role, is_active, created_at FROM users WHERE username = ?`, username,
 	).Scan(&id, &displayName, &hash, &role, &active, &createdAt)
 	if err != nil || active != 1 || !crypto.VerifyPassword(password, hash) {
+		lockedNow, count := s.RecordLoginFailure(username, ipAddr)
+		if lockedNow {
+			s.RecordAudit(ctx, nil, "auth.login.lockout", "user", username, "throttled", map[string]any{"ip": ipAddr, "failures": count})
+		}
 		return nil, "", "", errors.New("invalid username or password")
 	}
+	s.ResetLoginThrottle(username, ipAddr)
 
 	sessionID, err := crypto.RandomHex(12)
 	if err != nil {

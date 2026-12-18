@@ -4,6 +4,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -1132,30 +1133,110 @@ CREATE TABLE IF NOT EXISTS vmotion_guardrails_config (
 );
 `
 
-func migrate(conn *sql.DB) error {
-	if _, err := conn.Exec(schemaSQL); err != nil {
-		return err
-	}
-	// Idempotent column additions for existing databases.
-	alterStmts := []string{
-		`ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN totp_enrolled_at DATETIME`,
-		`ALTER TABLE users ADD COLUMN tenant_id INTEGER`,
-		`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE audit_logs ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''`,
-	}
-	for _, stmt := range alterStmts {
-		_, _ = conn.Exec(stmt)
-	}
-	// Upgrade legacy users CHECK constraint if it doesn't yet permit tenant_admin/tenant_user.
-	var tblSQL string
-	if err := conn.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`).Scan(&tblSQL); err == nil {
-		if tblSQL != "" && !containsSubstring(tblSQL, "tenant_admin") {
-			if err := upgradeUsersRoleConstraint(conn); err != nil {
+// SchemaMigration represents a single forward-only versioned database migration.
+type SchemaMigration struct {
+	Version int
+	Name    string
+	Apply   func(conn *sql.DB) error
+}
+
+// schemaMigrations is the ordered, forward-only migration registry.
+// Never edit or reorder applied migrations; always append a new higher Version.
+var schemaMigrations = []SchemaMigration{
+	{
+		Version: 1,
+		Name:    "0001_baseline_v0_5_schema",
+		Apply: func(conn *sql.DB) error {
+			if _, err := conn.Exec(schemaSQL); err != nil {
 				return err
 			}
+			return nil
+		},
+	},
+	{
+		Version: 2,
+		Name:    "0002_legacy_columns_and_tenant_roles",
+		Apply: func(conn *sql.DB) error {
+			// Idempotent column additions for pre-v0.4 databases; ignore "duplicate column" only.
+			alterStmts := []string{
+				`ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE users ADD COLUMN totp_enrolled_at DATETIME`,
+				`ALTER TABLE users ADD COLUMN tenant_id INTEGER`,
+				`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE audit_logs ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''`,
+			}
+			for _, stmt := range alterStmts {
+				if _, err := conn.Exec(stmt); err != nil {
+					msg := strings.ToLower(err.Error())
+					if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") {
+						return fmt.Errorf("migration 0002 (%s): %w", stmt, err)
+					}
+				}
+			}
+			// Upgrade legacy SQLite users CHECK constraint if it doesn't yet permit tenant_admin/tenant_user.
+			var tblSQL string
+			if err := conn.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`).Scan(&tblSQL); err == nil {
+				if tblSQL != "" && !containsSubstring(tblSQL, "tenant_admin") {
+					if err := upgradeUsersRoleConstraint(conn); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+	},
+}
+
+// SchemaVersion returns the highest applied migration version recorded in schema_migrations.
+func SchemaVersion(conn *sql.DB) (int, error) {
+	var ver sql.NullInt64
+	if err := conn.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&ver); err != nil {
+		return 0, err
+	}
+	if !ver.Valid {
+		return 0, nil
+	}
+	return int(ver.Int64), nil
+}
+
+func migrate(conn *sql.DB) error {
+	if _, err := conn.Exec(`
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)
+	`); err != nil {
+		return fmt.Errorf("create schema_migrations table: %w", err)
+	}
+
+	applied := map[int]bool{}
+	rows, err := conn.Query(`SELECT version FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("read schema_migrations: %w", err)
+	}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err == nil {
+			applied[v] = true
+		}
+	}
+	_ = rows.Close()
+
+	for _, m := range schemaMigrations {
+		if applied[m.Version] {
+			continue
+		}
+		if err := m.Apply(conn); err != nil {
+			return fmt.Errorf("apply migration %d (%s): %w", m.Version, m.Name, err)
+		}
+		if _, err := conn.Exec(
+			`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`,
+			m.Version, m.Name,
+		); err != nil {
+			return fmt.Errorf("record migration %d (%s): %w", m.Version, m.Name, err)
 		}
 	}
 	return nil

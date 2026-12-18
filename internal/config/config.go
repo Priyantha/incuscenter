@@ -58,7 +58,7 @@ func Load() (*Config, error) {
 		CookieSecure:    getEnvBool("INCUSCENTER_COOKIE_SECURE", false),
 		PollInterval:    time.Duration(pollSec) * time.Second,
 		MetricRetention: time.Duration(retentionDays) * 24 * time.Hour,
-		EnableDemoSeed:  getEnvBool("INCUSCENTER_DEMO", true),
+		EnableDemoSeed:  getEnvBool("INCUSCENTER_DEMO", false),
 		DemoOS:          strings.ToLower(strings.TrimSpace(getEnv("INCUSCENTER_DEMO_OS", "ubuntu"))),
 		BootstrapAdmin:  getEnv("INCUSCENTER_BOOTSTRAP_ADMIN", ""),
 		BootstrapPass:   getEnv("INCUSCENTER_BOOTSTRAP_PASSWORD", ""),

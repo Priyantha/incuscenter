@@ -120,6 +120,10 @@ func (s *Server) Handler() http.Handler {
 
 	// Inventory & instances
 	mux.HandleFunc("GET /api/v1/inventory", s.authSvc.RequireRole(auth.RoleViewer, s.handleInventory))
+	// Instance lifecycle stays minimum-role viewer on purpose. A global viewer may
+	// hold a scoped operator grant in user_grants. Each handler must call
+	// HasObjectRole(operator) before it touches the host. Raising these routes
+	// to RoleOperator would make that grant dead.
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetInstance))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/state", s.authSvc.RequireRole(auth.RoleViewer, s.handleInstanceState))
 	mux.HandleFunc("PUT /api/v1/hosts/{id}/instances/{name}/config", s.authSvc.RequireRole(auth.RoleViewer, s.handleInstanceConfig))
@@ -295,7 +299,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/storage/pool-groups", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateStoragePoolGroup))
 	mux.HandleFunc("DELETE /api/v1/storage/pool-groups/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleDeleteStoragePoolGroup))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/guest-updates", s.authSvc.RequireRole(auth.RoleOperator, s.handleGuestUpdates))
-	mux.HandleFunc("GET /api/v1/guest-scripts", s.authSvc.RequireRole(auth.RoleViewer, s.handleListGuestScripts))
+	// Script bodies are executable and may embed secrets. Listing them is an operator action.
+	mux.HandleFunc("GET /api/v1/guest-scripts", s.authSvc.RequireRole(auth.RoleOperator, s.handleListGuestScripts))
 	mux.HandleFunc("POST /api/v1/guest-scripts", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateGuestScript))
 	mux.HandleFunc("DELETE /api/v1/guest-scripts/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteGuestScript))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/run-script/{scriptId}", s.authSvc.RequireRole(auth.RoleOperator, s.handleRunGuestScript))
@@ -317,9 +322,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/tags/sync", s.authSvc.RequireRole(auth.RoleOperator, s.handleSyncTagsToHosts))
 	mux.HandleFunc("GET /api/v1/policies/governance", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetGovernancePolicies))
 	mux.HandleFunc("PUT /api/v1/policies/governance", s.authSvc.RequireRole(auth.RoleAdmin, s.handleSaveGovernancePolicies))
-	mux.HandleFunc("GET /api/v1/ops/affinity-rules", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAffinityRules))
-	mux.HandleFunc("POST /api/v1/ops/affinity-rules", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateAffinityRule))
-	mux.HandleFunc("DELETE /api/v1/ops/affinity-rules/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteAffinityRule))
+	// Deprecated legacy affinity routes: canonical API is /api/v1/ops/placement-affinity.
+	deprecatedAffinity := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Deprecation", "true")
+			w.Header().Set("Link", `</api/v1/ops/placement-affinity>; rel="successor-version"`)
+			next(w, r)
+		}
+	}
+	mux.HandleFunc("GET /api/v1/ops/affinity-rules", s.authSvc.RequireRole(auth.RoleViewer, deprecatedAffinity(s.handleListAffinityRules)))
+	mux.HandleFunc("POST /api/v1/ops/affinity-rules", s.authSvc.RequireRole(auth.RoleOperator, deprecatedAffinity(s.handleCreateAffinityRule)))
+	mux.HandleFunc("DELETE /api/v1/ops/affinity-rules/{id}", s.authSvc.RequireRole(auth.RoleOperator, deprecatedAffinity(s.handleDeleteAffinityRule)))
 	mux.HandleFunc("GET /api/v1/ops/capacity-forecast", s.authSvc.RequireRole(auth.RoleViewer, s.handleCapacityForecast))
 	mux.HandleFunc("GET /api/v1/ops/showback", s.authSvc.RequireRole(auth.RoleViewer, s.handleShowbackReport))
 	mux.HandleFunc("GET /api/v1/ops/leases", s.authSvc.RequireRole(auth.RoleViewer, s.handleListWorkloadLeases))
@@ -402,6 +415,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/oci/health-diagnostics", s.authSvc.RequireRole(auth.RoleViewer, s.handleOCIHealthDiagnostics))
 
 	// Phase 20: Guest Directory Browser, Instance Logs Viewer, Clone from Snapshot, Backup Import & Compression Options
+	// Guest filesystem and hypervisor logs stay minimum-role viewer so a scoped
+	// operator grant can pass the gate. Handlers enforce HasObjectRole(operator).
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/files/list", s.authSvc.RequireRole(auth.RoleViewer, s.handleListInstanceDir))
 	mux.HandleFunc("DELETE /api/v1/hosts/{id}/instances/{name}/files", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteInstanceFile))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/files/download", s.authSvc.RequireRole(auth.RoleViewer, s.handleDownloadInstanceFile))
@@ -657,12 +672,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	ip := clientIP(r)
+	if locked, retryAfter := s.authSvc.CheckLoginThrottle(req.Username, ip); locked {
+		s.authSvc.RecordAudit(r.Context(), nil, "auth.login.throttled", "user", req.Username, "throttled", map[string]string{"ip": ip})
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, auth.ErrLoginThrottled.Error())
+		return
+	}
 	user, err := s.authSvc.VerifyCredentials(r.Context(), req.Username, req.Password)
 	if err != nil {
-		s.authSvc.RecordAudit(r.Context(), nil, "auth.login", "user", req.Username, "failed", map[string]string{"ip": clientIP(r)})
+		lockedNow, failCount := s.authSvc.RecordLoginFailure(req.Username, ip)
+		s.authSvc.RecordAudit(r.Context(), nil, "auth.login", "user", req.Username, "failed", map[string]any{"ip": ip, "failures": failCount, "locked": lockedNow})
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
+	s.authSvc.ResetLoginThrottle(req.Username, ip)
 	if user.TOTPEnabled {
 		challenge, err := s.createTOTPChallenge(r.Context(), user.ID, "verify", "", clientIP(r), 5*time.Minute)
 		if err != nil {

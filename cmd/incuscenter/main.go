@@ -29,7 +29,7 @@ func main() {
 	dataDirFlag := flag.String("data-dir", "", "Directory for SQLite database and master key (overrides INCUSCENTER_DATA_DIR, default ./data)")
 	dbDriverFlag := flag.String("db-driver", "", "Database backend: sqlite (default) or postgres (overrides INCUSCENTER_DB_DRIVER)")
 	dbDSNFlag := flag.String("db-dsn", "", "PostgreSQL connection URI when --db-driver=postgres (overrides INCUSCENTER_DB_DSN)")
-	demoFlag := flag.Bool("demo", true, "Seed simulated demo hosts on startup (overrides INCUSCENTER_DEMO, default true)")
+	demoFlag := flag.Bool("demo", false, "Seed simulated demo hosts on startup (overrides INCUSCENTER_DEMO, default false)")
 	demoOSFlag := flag.String("demo-os", "", "Simulated OS for demo hosts: ubuntu, debian, or incusos (overrides INCUSCENTER_DEMO_OS)")
 	flag.Parse()
 

@@ -17,11 +17,16 @@ import (
 // --- Guest Directory Listing, File Delete & File Download ---
 
 func (s *Server) handleListInstanceDir(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
 	hostID := r.PathValue("id")
 	name := r.PathValue("name")
 	project := r.URL.Query().Get("project")
 	if project == "" {
 		project = "default"
+	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
 	}
 	dirPath := r.URL.Query().Get("path")
 	if dirPath == "" {
@@ -70,11 +75,16 @@ func (s *Server) handleDeleteInstanceFile(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDownloadInstanceFile(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
 	hostID := r.PathValue("id")
 	name := r.PathValue("name")
 	project := r.URL.Query().Get("project")
 	if project == "" {
 		project = "default"
+	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
 	}
 	filePath := r.URL.Query().Get("path")
 	if filePath == "" {
@@ -135,11 +145,16 @@ func (s *Server) handleUploadInstanceFile(w http.ResponseWriter, r *http.Request
 // --- Instance Daemon / Hypervisor Logs (lxc.log, qemu.log, etc.) ---
 
 func (s *Server) handleListInstanceLogs(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
 	hostID := r.PathValue("id")
 	name := r.PathValue("name")
 	project := r.URL.Query().Get("project")
 	if project == "" {
 		project = "default"
+	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
 	}
 	hc := s.getHTTPConnector(w, r, hostID)
 	if hc == nil {
@@ -155,12 +170,17 @@ func (s *Server) handleListInstanceLogs(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGetInstanceLogFile(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
 	hostID := r.PathValue("id")
 	name := r.PathValue("name")
 	filename := r.PathValue("file")
 	project := r.URL.Query().Get("project")
 	if project == "" {
 		project = "default"
+	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project (operator role or scoped grant required)")
+		return
 	}
 	hc := s.getHTTPConnector(w, r, hostID)
 	if hc == nil {
