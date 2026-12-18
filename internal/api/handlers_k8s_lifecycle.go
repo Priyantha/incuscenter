@@ -762,20 +762,36 @@ func (s *Server) provisionK8sNodeVM(
 		}
 	}
 
-	if inst, err := conn.GetInstance(ctx, project, instName); err == nil && inst != nil && inst.State != nil {
-		for nicName, nic := range inst.State.Network {
-			if nicName == "lo" {
-				continue
-			}
-			for _, addr := range nic.Addresses {
-				if addr.Family == "inet" && addr.Scope == "global" && addr.Address != "" {
-					node.IPAddress = addr.Address
+	// Poll briefly for the VM's global IPv4 address (especially important for primary control-plane
+	// so worker cloud-init receives the real routable IP rather than an unresolvable .incus fallback).
+	maxAttempts := 1
+	if role == "control-plane" {
+		maxAttempts = 25 // up to ~50s for nested KVM DHCP
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if inst, err := conn.GetInstance(ctx, project, instName); err == nil && inst != nil && inst.State != nil {
+			for nicName, nic := range inst.State.Network {
+				if nicName == "lo" {
+					continue
+				}
+				for _, addr := range nic.Addresses {
+					if addr.Family == "inet" && addr.Scope == "global" && addr.Address != "" {
+						node.IPAddress = addr.Address
+						break
+					}
+				}
+				if node.IPAddress != "" {
 					break
 				}
 			}
-			if node.IPAddress != "" {
-				break
-			}
+		}
+		if node.IPAddress != "" || attempt+1 >= maxAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break
+		case <-time.After(2 * time.Second):
 		}
 	}
 
