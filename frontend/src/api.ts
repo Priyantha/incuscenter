@@ -242,6 +242,11 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ display_name, role, is_active, password }),
     }),
+  bindUserOIDCSub: (id: number, oidc_sub: string) =>
+    request<{ id: number; oidc_sub: string }>(`/api/v1/users/${id}/oidc-sub`, {
+      method: 'PUT',
+      body: JSON.stringify({ oidc_sub }),
+    }),
   sessions: () => request<{ sessions: SessionInfo[] }>('/api/v1/sessions'),
   revokeSession: (id: string) =>
     request<{ status: string }>(`/api/v1/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),

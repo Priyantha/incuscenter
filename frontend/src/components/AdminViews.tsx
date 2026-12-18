@@ -1098,6 +1098,27 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                   <tr key={u.id}>
                     <td className="px-4 py-2 font-semibold text-slate-900">
                       {u.username} <span className="font-normal text-slate-500">({u.display_name})</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const next = window.prompt(
+                            `OIDC subject for ${u.username}. Leave empty to unlink.`,
+                            u.oidc_sub || '',
+                          );
+                          if (next === null) return;
+                          try {
+                            await api.bindUserOIDCSub(u.id, next.trim());
+                            setUserMsg(next.trim() ? `Linked SSO subject for ${u.username}.` : `Cleared SSO subject for ${u.username}.`);
+                            loadUsersAndSessions();
+                          } catch (err) {
+                            setUserMsg(err instanceof Error ? err.message : 'Failed to link SSO subject');
+                          }
+                        }}
+                        className="ml-2 text-[10px] text-teal-700 hover:underline cursor-pointer"
+                        title={u.oidc_sub || 'Not linked'}
+                      >
+                        {u.oidc_sub ? 'SSO linked' : 'Link SSO'}
+                      </button>
                     </td>
                     <td className="px-4 py-2">
                       <select

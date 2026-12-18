@@ -65,6 +65,7 @@ type User struct {
 	TenantID    *int64     `json:"tenant_id,omitempty"`
 	IsActive    bool       `json:"is_active"`
 	TOTPEnabled bool       `json:"totp_enabled"`
+	OIDCSub     string     `json:"oidc_sub,omitempty"`
 	CreatedAt   time.Time  `json:"created_at"`
 	LastLoginAt *time.Time `json:"last_login_at,omitempty"`
 }
@@ -130,7 +131,7 @@ type Service struct {
 	cookieSecure  bool
 	loginMu       sync.Mutex
 	loginAttempts map[string]*loginAttemptState
-	auditMu      sync.Mutex
+	auditMu       sync.Mutex
 }
 
 // NewService creates an auth Service backed by SQLite.
@@ -242,7 +243,7 @@ func (s *Service) GetUser(ctx context.Context, id int64) (*User, error) {
 // ListUsers returns all users ordered by username.
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, username, display_name, COALESCE(email, ''), role, tenant_id, is_active, COALESCE(totp_enabled, 0), created_at, last_login_at FROM users ORDER BY username ASC`,
+		`SELECT id, username, display_name, COALESCE(email, ''), role, tenant_id, is_active, COALESCE(totp_enabled, 0), COALESCE(oidc_sub, ''), created_at, last_login_at FROM users ORDER BY username ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -256,7 +257,7 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 		var active, totpEnabled int
 		var tenantID sql.NullInt64
 		var lastLogin sql.NullTime
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &role, &tenantID, &active, &totpEnabled, &u.CreatedAt, &lastLogin); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &role, &tenantID, &active, &totpEnabled, &u.OIDCSub, &u.CreatedAt, &lastLogin); err != nil {
 			return nil, err
 		}
 		u.Role = Role(role)
@@ -452,10 +453,32 @@ func (s *Service) GetUserByOIDCSub(ctx context.Context, sub string) (*User, erro
 	return u, nil
 }
 
-// SetUserOIDCSub binds a user account to an OIDC subject identifier.
+// ErrOIDCSubTaken is returned when an OIDC subject is already bound to a different user.
+var ErrOIDCSubTaken = errors.New("oidc_sub is already linked to another user")
+
+// SetUserOIDCSub binds userID to sub. An empty sub clears the binding.
+// The subject must not already belong to another user.
 func (s *Service) SetUserOIDCSub(ctx context.Context, userID int64, sub string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE users SET oidc_sub = ? WHERE id = ?`, strings.TrimSpace(sub), userID)
-	return err
+	sub = strings.TrimSpace(sub)
+	if sub != "" {
+		var other int64
+		err := s.db.QueryRowContext(ctx, `SELECT id FROM users WHERE oidc_sub = ? AND id != ?`, sub, userID).Scan(&other)
+		if err == nil {
+			return ErrOIDCSubTaken
+		}
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET oidc_sub = ? WHERE id = ?`, sub, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // Authenticate verifies credentials and returns a newly created session token and user.

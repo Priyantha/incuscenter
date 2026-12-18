@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"incuscenter/internal/auth"
@@ -72,4 +73,41 @@ func TestSecurityHardeningOIDCAndSSHUser(t *testing.T) {
 			t.Errorf("bad target_user %q: got %d, want 400 (%s)", badUser, rr.Code, rr.Body.String())
 		}
 	}
+
+	// 3. Metadata webhook URLs are rejected. Loopback is still allowed.
+	if rr := call(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name": "meta", "url": "http://169.254.169.254/latest/meta-data",
+	}); rr.Code != http.StatusBadRequest {
+		t.Errorf("metadata webhook: got %d, want 400 (%s)", rr.Code, rr.Body.String())
+	}
+
+	// 4. Admin can bind an existing user to an OIDC subject, and cannot reuse it.
+	if rr := call(http.MethodPut, "/api/v1/users/"+itoa(admin.ID)+"/oidc-sub", map[string]any{
+		"oidc_sub": "idp|admin-subject",
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("bind oidc_sub: got %d %s", rr.Code, rr.Body.String())
+	}
+	other, err := authSvc.CreateUser(ctx, "sec-other", "Other", "OtherPass123!", auth.RoleViewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rr := call(http.MethodPut, "/api/v1/users/"+itoa(other.ID)+"/oidc-sub", map[string]any{
+		"oidc_sub": "idp|admin-subject",
+	}); rr.Code != http.StatusConflict {
+		t.Errorf("duplicate oidc_sub: got %d, want 409 (%s)", rr.Code, rr.Body.String())
+	}
+
+	// 5. JSON bodies over 1 MiB are refused.
+	big := bytes.Repeat([]byte("a"), 1<<20+10)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(big))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("oversized body: got %d, want 400 (%s)", rr.Code, rr.Body.String())
+	}
+}
+
+func itoa(n int64) string {
+	return strconv.FormatInt(n, 10)
 }

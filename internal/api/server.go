@@ -24,8 +24,8 @@ import (
 	"incuscenter/internal/federation"
 	"incuscenter/internal/incus"
 	"incuscenter/internal/migrate"
-	"incuscenter/internal/oci"
 	"incuscenter/internal/notifications"
+	"incuscenter/internal/oci"
 	"incuscenter/internal/sysbackup"
 )
 
@@ -106,6 +106,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/users", s.authSvc.RequireRole(auth.RoleAdmin, s.handleListUsers))
 	mux.HandleFunc("POST /api/v1/users", s.authSvc.RequireRole(auth.RoleAdmin, s.handleCreateUser))
 	mux.HandleFunc("PUT /api/v1/users/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateUser))
+	mux.HandleFunc("PUT /api/v1/users/{id}/oidc-sub", s.authSvc.RequireRole(auth.RoleAdmin, s.handleBindUserOIDCSub))
 	mux.HandleFunc("GET /api/v1/sessions", s.authSvc.RequireRole(auth.RoleAdmin, s.handleListSessions))
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.authSvc.RequireRole(auth.RoleAdmin, s.handleRevokeSession))
 	mux.HandleFunc("GET /api/v1/audit", s.authSvc.RequireRole(auth.RoleViewer, s.handleListAudit))
@@ -533,8 +534,16 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 				return
 			}
 		}
+		if r.Body != nil && !allowsLargeBody(r.URL.Path) {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// allowsLargeBody skips the 1 MiB JSON cap for routes that stream disk images or backup archives.
+func allowsLargeBody(p string) bool {
+	return strings.Contains(p, "/import") || strings.Contains(p, "/isos") || strings.Contains(p, "/proxmox/")
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
@@ -791,6 +800,41 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	s.authSvc.RecordAudit(r.Context(), actor, "user.update", "user", u.Username, "success", map[string]any{"role": u.Role, "is_active": u.IsActive})
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+func (s *Server) handleBindUserOIDCSub(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req struct {
+		OIDCSub string `json:"oidc_sub"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	sub := strings.TrimSpace(req.OIDCSub)
+	if len(sub) > 512 {
+		writeError(w, http.StatusBadRequest, "oidc_sub is too long")
+		return
+	}
+	if err := s.authSvc.SetUserOIDCSub(r.Context(), id, sub); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if errors.Is(err, auth.ErrOIDCSubTaken) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "user.oidc_sub", "user", strconv.FormatInt(id, 10), "success", map[string]any{"bound": sub != ""})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "oidc_sub": sub})
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {

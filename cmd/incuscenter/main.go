@@ -156,6 +156,8 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       10 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
 	}
 
 	go func() {

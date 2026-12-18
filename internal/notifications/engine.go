@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"incuscenter/internal/crypto"
+	"incuscenter/internal/outbound"
 )
 
 // Supported channel types (11 connectors).
@@ -132,9 +133,17 @@ type Engine struct {
 
 func NewEngine(db *sql.DB, vault *crypto.Vault) *Engine {
 	return &Engine{
-		db:      db,
-		vault:   vault,
-		http:    &http.Client{Timeout: 10 * time.Second},
+		db:    db,
+		vault: vault,
+		http: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return errors.New("too many redirects")
+				}
+				return outbound.Check(req.URL.String())
+			},
+		},
 		rateWin: make(map[string][]time.Time),
 	}
 }
@@ -244,6 +253,13 @@ func (e *Engine) SaveChannel(ctx context.Context, c Channel) (*Channel, error) {
 	}
 	if c.Config == nil {
 		c.Config = map[string]string{}
+	}
+	for _, key := range []string{"url", "webhook_url", "server_url", "homeserver_url", "api_base", "api_url"} {
+		if v := strings.TrimSpace(c.Config[key]); strings.Contains(v, "://") {
+			if err := outbound.Check(v); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Preserve existing secrets if masked placeholder was sent on edit.
@@ -913,6 +929,9 @@ func (e *Engine) postJSON(ctx context.Context, target string, body []byte, heade
 }
 
 func (e *Engine) doHTTP(req *http.Request) error {
+	if err := outbound.Check(req.URL.String()); err != nil {
+		return err
+	}
 	resp, err := e.http.Do(req)
 	if err != nil {
 		return err

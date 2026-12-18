@@ -13,6 +13,7 @@ export interface User {
   tenant_id?: number;
   is_active: boolean;
   totp_enabled?: boolean;
+  oidc_sub?: string;
   created_at: string;
   last_login_at?: string;
 }

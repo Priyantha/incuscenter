@@ -20,6 +20,7 @@ import (
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/incus"
 	"incuscenter/internal/integrations"
+	"incuscenter/internal/outbound"
 )
 
 // --- ID10: Scoped Personal / Machine API Tokens (Bearer) ---
@@ -123,6 +124,10 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name and valid http(s):// url are required")
 		return
 	}
+	if err := outbound.Check(req.URL); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if strings.TrimSpace(req.Events) == "" {
 		req.Events = "*"
 	}
@@ -157,6 +162,10 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "webhook not found")
 		return
 	}
+	if err := outbound.Check(targetURL); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"event":     "incuscenter.test",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
@@ -177,7 +186,15 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set("X-IncusCenter-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 		}
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := &http.Client{
+		Timeout: 8 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("too many redirects")
+			}
+			return outbound.Check(req.URL.String())
+		},
+	}
 	resp, err := client.Do(req)
 	statusStr := "ok"
 	if err != nil {
@@ -482,13 +499,13 @@ func (s *Server) handleShowbackReport(w http.ResponseWriter, r *http.Request) {
 
 	snaps, _ := s.collector.GetAllSnapshots(r.Context())
 	type row struct {
-		HostName      string  `json:"host_name"`
-		Project       string  `json:"project"`
-		InstanceName  string  `json:"instance_name"`
-		VCPUs         float64 `json:"vcpus"`
-		RAMGiB        float64 `json:"ram_gib"`
-		DiskGiB       float64 `json:"disk_gib"`
-		MonthlyCost   float64 `json:"monthly_cost"`
+		HostName     string  `json:"host_name"`
+		Project      string  `json:"project"`
+		InstanceName string  `json:"instance_name"`
+		VCPUs        float64 `json:"vcpus"`
+		RAMGiB       float64 `json:"ram_gib"`
+		DiskGiB      float64 `json:"disk_gib"`
+		MonthlyCost  float64 `json:"monthly_cost"`
 	}
 	items := []row{}
 	var grandTotal float64
@@ -526,10 +543,10 @@ func (s *Server) handleShowbackReport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"currency":    currency,
-		"rates":       map[string]float64{"cpu": rateCPU, "ram_gib": rateRAM, "disk_gib": rateDisk},
-		"total_cost":  math.Round(grandTotal*100) / 100,
-		"workloads":   items,
+		"currency":   currency,
+		"rates":      map[string]float64{"cpu": rateCPU, "ram_gib": rateRAM, "disk_gib": rateDisk},
+		"total_cost": math.Round(grandTotal*100) / 100,
+		"workloads":  items,
 	})
 }
 
@@ -787,10 +804,10 @@ func (s *Server) handleReconcileOCIAppGroup(w http.ResponseWriter, r *http.Reque
 	actor := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
 	var req struct {
-		AutoHeal      bool    `json:"auto_heal"`
-		MinReplicas   int     `json:"min_replicas"`
-		MaxReplicas   int     `json:"max_replicas"`
-		TargetMemPct  float64 `json:"target_mem_pct"`
+		AutoHeal     bool    `json:"auto_heal"`
+		MinReplicas  int     `json:"min_replicas"`
+		MaxReplicas  int     `json:"max_replicas"`
+		TargetMemPct float64 `json:"target_mem_pct"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	g, err := s.loadOCIAppGroup(r.Context(), id)
