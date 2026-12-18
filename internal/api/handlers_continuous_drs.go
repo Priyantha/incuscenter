@@ -280,19 +280,10 @@ func (s *Server) runContinuousDRSCycle(ctx context.Context, trigger string) (drs
 	}
 
 	type hostLoad struct {
-		id, name string
-		memPct   float64
-		snapIdx  int
+		id, name, serverName string
+		memPct               float64
+		snapIdx              int
 	}
-	var loads []hostLoad
-	for idx, sn := range snaps {
-		if sn.Host.Status != "online" || sn.Resources == nil || sn.Resources.Memory.Total == 0 {
-			continue
-		}
-		pct := float64(sn.Resources.Memory.Used) / float64(sn.Resources.Memory.Total) * 100.0
-		loads = append(loads, hostLoad{id: sn.Host.ID, name: sn.Host.Name, memPct: pct, snapIdx: idx})
-	}
-
 	type drsAction struct {
 		SourceHostID   string  `json:"source_host_id"`
 		TargetHostID   string  `json:"target_host_id"`
@@ -306,8 +297,28 @@ func (s *Server) runContinuousDRSCycle(ctx context.Context, trigger string) (drs
 	actions := []drsAction{}
 	executed, skipped, proposals := 0, 0, 0
 
-	if len(loads) >= 2 {
-		// Find highest and lowest loaded hosts
+	// Partition hosts strictly per Incus cluster so DRS never proposes/executes intra-cluster migrations across separate clusters!
+	clusterGroups := partitionSnapshotsByCluster(snaps)
+	for _, groupSnaps := range clusterGroups {
+		if proposals >= cfg.MaxMigrationsPerCycle {
+			break
+		}
+		var loads []hostLoad
+		for idx, sn := range groupSnaps {
+			if sn.Host.Status != "online" || sn.Resources == nil || sn.Resources.Memory.Total == 0 {
+				continue
+			}
+			srvName := sn.Host.Name
+			if sn.ServerInfo != nil && strings.TrimSpace(sn.ServerInfo.Environment.ServerName) != "" {
+				srvName = strings.TrimSpace(sn.ServerInfo.Environment.ServerName)
+			}
+			pct := float64(sn.Resources.Memory.Used) / float64(sn.Resources.Memory.Total) * 100.0
+			loads = append(loads, hostLoad{id: sn.Host.ID, name: sn.Host.Name, serverName: srvName, memPct: pct, snapIdx: idx})
+		}
+		if len(loads) < 2 {
+			continue
+		}
+		// Find highest and lowest loaded hosts within this cluster group
 		maxH, minH := loads[0], loads[0]
 		for _, l := range loads[1:] {
 			if l.memPct > maxH.memPct {
@@ -319,7 +330,7 @@ func (s *Server) runContinuousDRSCycle(ctx context.Context, trigger string) (drs
 		}
 		delta := maxH.memPct - minH.memPct
 		if maxH.id != minH.id && delta >= float64(cfg.ImbalanceThresholdPct) {
-			srcSnap := snaps[maxH.snapIdx]
+			srcSnap := groupSnaps[maxH.snapIdx]
 			for _, inst := range srcSnap.Instances {
 				if proposals >= cfg.MaxMigrationsPerCycle {
 					break
@@ -385,9 +396,9 @@ func (s *Server) runContinuousDRSCycle(ctx context.Context, trigger string) (drs
 					modeStr = "live"
 				}
 				if cfg.AutomationLevel == "fully_automated" {
-					// Execute real intra-cluster migration if same cluster, or report execution
+					// Execute real intra-cluster migration using target member's Incus server_name
 					if conn, _, cErr := s.collector.GetConnector(ctx, maxH.id); cErr == nil {
-						op, mErr := conn.MigrateInstanceIntraCluster(ctx, proj, inst.Name, minH.name, "", "", useLive, false)
+						op, mErr := conn.MigrateInstanceIntraCluster(ctx, proj, inst.Name, minH.serverName, "", "", useLive, false)
 						if mErr == nil {
 							if wErr := waitAndVerifyOperation(ctx, conn, op); wErr == nil {
 								executed++
@@ -601,14 +612,26 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	// If the source host is clustered, verify targetMember is an Online member of the SAME cluster!
-	if members, mErr := conn.ListClusterMembers(r.Context()); mErr == nil && len(members) > 0 {
+	// Verify cluster membership fail-closed: if cluster member inventory is unavailable (e.g. HTTP 503), block migration!
+	members, mErr := conn.ListClusterMembers(r.Context())
+	if mErr != nil {
+		msg := fmt.Sprintf("unable to verify cluster member inventory on source host: %v", mErr)
+		if req.DryRun {
+			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": msg})
+			return
+		}
+		writeError(w, http.StatusBadGateway, msg)
+		return
+	}
+	if len(members) > 0 {
 		foundMember := false
 		onlineMember := false
+		var matchedMemberURL string
 		for _, m := range members {
 			if strings.EqualFold(m.ServerName, targetMember) {
 				foundMember = true
 				onlineMember = strings.EqualFold(m.Status, "Online")
+				matchedMemberURL = strings.TrimSpace(m.URL)
 				break
 			}
 		}
@@ -621,6 +644,36 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, msg)
 			return
 		}
+		// If caller only provided target_cluster_member (without target_host_id), resolve dstSnap & enforce placement affinity too!
+		if targetIDForChecks == "" {
+			normURL := strings.ToLower(strings.TrimRight(matchedMemberURL, "/"))
+			for i := range snaps {
+				if (normURL != "" && strings.ToLower(strings.TrimRight(strings.TrimSpace(snaps[i].Host.Endpoint), "/")) == normURL) ||
+					(snaps[i].ServerInfo != nil && strings.EqualFold(strings.TrimSpace(snaps[i].ServerInfo.Environment.ServerName), targetMember)) {
+					dstSnap = &snaps[i]
+					targetIDForChecks = snaps[i].Host.ID
+					break
+				}
+			}
+			if targetIDForChecks != "" {
+				if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, targetIDForChecks, req.InstanceName, req.Project); !allowed {
+					if req.DryRun {
+						writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": reason})
+						return
+					}
+					writeError(w, http.StatusConflict, reason)
+					return
+				}
+			}
+		}
+	} else if targetIDForChecks == "" {
+		msg := fmt.Sprintf("cannot verify target cluster member %q: source host is not clustered or returned no members", targetMember)
+		if req.DryRun {
+			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": msg})
+			return
+		}
+		writeError(w, http.StatusConflict, msg)
+		return
 	}
 	guardrails := s.loadVMotionGuardrails(r.Context())
 	encryptedTransport := srcHostRec != nil && (strings.HasPrefix(strings.ToLower(srcHostRec.Endpoint), "https://") || srcHostRec.TransportType == incus.TransportSSHUnix || srcHostRec.TransportType == incus.TransportDemo)
@@ -648,7 +701,11 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stateful := strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true")
-	evcPinned := strings.Contains(inst.ExpandedConfig["raw.qemu"], "-cpu ")
+	pinnedModel := extractQemuCPUModel(inst.ExpandedConfig["raw.qemu"])
+	evcPinned := pinnedModel != "" && !strings.EqualFold(pinnedModel, "host")
+	if evcPinned && guardrails.EVCCPUModel != "" && !strings.EqualFold(guardrails.EVCCPUModel, "host") {
+		evcPinned = strings.EqualFold(pinnedModel, guardrails.EVCCPUModel)
+	}
 	var warnings []string
 	if inst.Type != "virtual-machine" {
 		warnings = append(warnings, "Live vMotion with zero-downtime memory transfer is intended for KVM virtual-machines; containers require CRIU.")
@@ -661,7 +718,7 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		vendorDiff := srcV != "" && dstV != "" && !strings.EqualFold(srcV, dstV)
 		modelDiff := srcM != "" && dstM != "" && !strings.EqualFold(srcM, dstM)
 		if vendorDiff || modelDiff {
-			evcMsg := fmt.Sprintf("CPU baseline mismatch (%s %s -> %s %s) without pinned EVC raw.qemu -cpu model (recommended: -cpu %s)", srcV, srcM, dstV, dstM, guardrails.EVCCPUModel)
+			evcMsg := fmt.Sprintf("CPU baseline mismatch (%s %s -> %s %s): VM raw.qemu -cpu=%q does not match required EVC baseline %q", srcV, srcM, dstV, dstM, pinnedModel, guardrails.EVCCPUModel)
 			if guardrails.CPUBaselineMode == "enforce" {
 				if req.DryRun {
 					writeJSON(w, http.StatusOK, map[string]any{"ready": false, "stateful": stateful, "evc_baseline_pinned": false, "blocker": evcMsg})
@@ -685,31 +742,63 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	targetConcKey := targetIDForChecks
+	if targetConcKey == "" {
+		targetConcKey = targetMember
+	}
+
 	if req.DryRun {
 		vmotionConcMu.Lock()
-		activeCnt := vmotionActiveByHost[req.SourceHostID]
+		srcActive := vmotionActiveByHost[req.SourceHostID]
+		dstActive := 0
+		if targetConcKey != "" && targetConcKey != req.SourceHostID {
+			dstActive = vmotionActiveByHost[targetConcKey]
+		}
 		vmotionConcMu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ready": activeCnt < guardrails.MaxConcurrentPerHost, "stateful": stateful, "evc_baseline_pinned": evcPinned,
+		ready := srcActive < guardrails.MaxConcurrentPerHost && dstActive < guardrails.MaxConcurrentPerHost
+		blocker := ""
+		if srcActive >= guardrails.MaxConcurrentPerHost {
+			blocker = fmt.Sprintf("source host %s reached live vMotion concurrency limit (%d/%d)", req.SourceHostID, srcActive, guardrails.MaxConcurrentPerHost)
+		} else if dstActive >= guardrails.MaxConcurrentPerHost {
+			blocker = fmt.Sprintf("target host %s reached live vMotion concurrency limit (%d/%d)", targetConcKey, dstActive, guardrails.MaxConcurrentPerHost)
+		}
+		resp := map[string]any{
+			"ready": ready, "stateful": stateful, "evc_baseline_pinned": evcPinned,
 			"target_member": targetMember, "instance": inst.Name, "type": inst.Type, "warnings": warnings,
-			"encrypted_transport": encryptedTransport, "active_migrations": activeCnt, "concurrency_limit": guardrails.MaxConcurrentPerHost,
-		})
+			"encrypted_transport": encryptedTransport, "active_migrations": srcActive, "target_active_migrations": dstActive,
+			"concurrency_limit": guardrails.MaxConcurrentPerHost,
+		}
+		if blocker != "" {
+			resp["blocker"] = blocker
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 
-	// Operational guardrail: enforce configurable per-host live vMotion concurrency limit.
+	// Operational guardrail: enforce configurable per-host live vMotion concurrency limit on BOTH source AND target host.
 	vmotionConcMu.Lock()
 	if vmotionActiveByHost[req.SourceHostID] >= guardrails.MaxConcurrentPerHost {
 		vmotionConcMu.Unlock()
-		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("live vMotion concurrency limit (%d) reached on host %s", guardrails.MaxConcurrentPerHost, req.SourceHostID))
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("live vMotion concurrency limit (%d) reached on source host %s", guardrails.MaxConcurrentPerHost, req.SourceHostID))
+		return
+	}
+	if targetConcKey != "" && targetConcKey != req.SourceHostID && vmotionActiveByHost[targetConcKey] >= guardrails.MaxConcurrentPerHost {
+		vmotionConcMu.Unlock()
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("live vMotion concurrency limit (%d) reached on target host %s", guardrails.MaxConcurrentPerHost, targetConcKey))
 		return
 	}
 	vmotionActiveByHost[req.SourceHostID]++
+	if targetConcKey != "" && targetConcKey != req.SourceHostID {
+		vmotionActiveByHost[targetConcKey]++
+	}
 	vmotionConcMu.Unlock()
 	releaseSlot := func() {
 		vmotionConcMu.Lock()
 		if vmotionActiveByHost[req.SourceHostID] > 0 {
 			vmotionActiveByHost[req.SourceHostID]--
+		}
+		if targetConcKey != "" && targetConcKey != req.SourceHostID && vmotionActiveByHost[targetConcKey] > 0 {
+			vmotionActiveByHost[targetConcKey]--
 		}
 		vmotionConcMu.Unlock()
 	}
@@ -766,4 +855,19 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		"target_member": targetMember, "live": true, "operation_id": opID,
 	})
 	writeJSON(w, http.StatusAccepted, map[string]any{"task": task, "operation": op, "live": true, "target_member": targetMember})
+}
+
+// extractQemuCPUModel parses the base CPU model from a QEMU raw.qemu string (e.g. "-cpu x86-64-v3,+aes" -> "x86-64-v3").
+func extractQemuCPUModel(rawQemu string) string {
+	fields := strings.Fields(rawQemu)
+	for i := 0; i < len(fields)-1; i++ {
+		if fields[i] == "-cpu" {
+			model := strings.TrimSpace(fields[i+1])
+			if idx := strings.Index(model, ","); idx >= 0 {
+				model = model[:idx]
+			}
+			return strings.TrimSpace(model)
+		}
+	}
+	return ""
 }

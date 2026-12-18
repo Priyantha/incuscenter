@@ -215,6 +215,8 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 			switch {
 			case r.URL.Path == "/1.0":
 				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"source"}}}`)
+			case r.URL.Path == "/1.0/cluster/members":
+				io.WriteString(w, `{"type":"sync","metadata":[{"server_name":"source","status":"Online"},{"server_name":"peer","status":"Online"}]}`)
 			case r.URL.Path == "/1.0/resources":
 				io.WriteString(w, `{"type":"sync","metadata":{"cpu":{"total":16},"memory":{"used":15032385536,"total":17179869184}}}`)
 			case r.URL.Path == "/1.0/instances":
@@ -336,10 +338,17 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 
 	// 5. EVC CPU Vendor/Model Baseline Enforcement: Intel -> AMD blocked without raw.qemu -cpu pin, allowed once pinned!
 	t.Run("VMotion_EVC_CPU_Baseline_Enforcement", func(t *testing.T) {
+		var unavailable atomic.Bool
 		var rawQemu atomic.Value
 		rawQemu.Store("")
 		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
 			switch {
+			case r.URL.Path == "/1.0/cluster/members":
+				if unavailable.Load() {
+					http.Error(w, "cluster unavailable", 503)
+					return
+				}
+				io.WriteString(w, `{"type":"sync","metadata":[{"server_name":"intel-node","status":"Online"},{"server_name":"amd-peer","status":"Online"}]}`)
 			case r.URL.Path == "/1.0":
 				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"intel-node"}}}`)
 			case r.URL.Path == "/1.0/resources":
@@ -396,6 +405,38 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 			t.Fatalf("expected Intel->AMD live vMotion without EVC pin to be blocked, got %+v", r1)
 		}
 
+		// These are fail-closed acceptance checks. No external host is contacted.
+		probe := func(t *testing.T, model, host, member string) {
+			t.Helper()
+			rawQemu.Store("-cpu " + model)
+			resp := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
+				"source_host_id": "target", "target_host_id": host, "target_cluster_member": member,
+				"project": "default", "instance_name": "evc-vm", "dry_run": true,
+			})
+			var result struct{ Ready *bool }
+			t.Logf("HTTP %d %s", resp.Code, resp.Body.Bytes())
+			if resp.Code >= 400 {
+				return
+			}
+			if json.Unmarshal(resp.Body.Bytes(), &result) != nil || result.Ready == nil || *result.Ready {
+				t.Error("expected a blocked preflight")
+			}
+		}
+		t.Run("BaselineMismatch", func(t *testing.T) { probe(t, "host", "amd-peer", "") })
+		t.Run("MemberListUnavailable", func(t *testing.T) {
+			unavailable.Store(true)
+			defer unavailable.Store(false)
+			probe(t, "x86-64-v3", "", "missing-node")
+		})
+		t.Run("TargetAtCapacity", func(t *testing.T) {
+			vmotionConcMu.Lock()
+			old := vmotionActiveByHost["amd-peer"]
+			vmotionActiveByHost["amd-peer"] = 2
+			vmotionConcMu.Unlock()
+			defer func() { vmotionConcMu.Lock(); vmotionActiveByHost["amd-peer"] = old; vmotionConcMu.Unlock() }()
+			probe(t, "x86-64-v3", "amd-peer", "")
+		})
+		rawQemu.Store("")
 		// Apply EVC CPU baseline (-cpu x86-64-v3) -> preflight MUST now pass with evc_baseline_pinned=true!
 		parityOK(t, c.call(t, "POST", "ops/vmotion/evc-apply", map[string]any{
 			"host_id": "target", "project": "default", "instance_name": "evc-vm", "evc_cpu_model": "x86-64-v3",
@@ -412,6 +453,78 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 		_ = json.Unmarshal(pf2.Body.Bytes(), &r2)
 		if !r2.Ready || !r2.EVCBaselinePinned {
 			t.Fatalf("expected Intel->AMD live vMotion WITH EVC pin to be ready=true, got %+v", r2)
+		}
+	})
+
+	// 6. vLCM P0 Regression: package_upgrade MUST verify per-member SSH connector BEFORE any evacuation!
+	t.Run("VLCM_PerNode_SSH_Required_Before_Evacuation", func(t *testing.T) {
+		var evacCalled atomic.Bool
+		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/1.0":
+				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"node1"}}}`)
+			case r.URL.Path == "/1.0/cluster/members":
+				io.WriteString(w, `{"type":"sync","metadata":[{"server_name":"node1","url":"https://10.0.0.1:8443","status":"Online"},{"server_name":"node2","url":"https://10.0.0.2:8443","status":"Online"}]}`)
+			case strings.HasPrefix(r.URL.Path, "/1.0/cluster/members/") && strings.HasSuffix(r.URL.Path, "/state"):
+				evacCalled.Store(true)
+				io.WriteString(w, assuranceOK)
+			default:
+				io.WriteString(w, assuranceOK)
+			}
+		})
+		ctx := context.Background()
+		c.s.collector.PollHost(ctx, "target")
+		// Even if we request package_upgrade on a 2-node cluster where node2 has no dedicated ssh_unix connector,
+		// handleStartLifecycleRun MUST block with HTTP 409 BEFORE evacuating node1!
+		resp := c.call(t, "POST", "ops/lifecycle/runs", map[string]any{
+			"cluster_host_id": "target", "strategy": "package_upgrade", "members": []string{"node1", "node2"},
+		})
+		if resp.Code != http.StatusConflict {
+			t.Fatalf("expected HTTP 409 when per-member SSH connector is missing, got %d: %s", resp.Code, resp.Body.String())
+		}
+		if evacCalled.Load() {
+			t.Fatalf("evacuation MUST NOT be called when per-member SSH pre-check fails")
+		}
+	})
+
+	// 7. Continuous DRS Multi-Cluster Partitioning: never propose cross-cluster intra-cluster migration!
+	t.Run("DRS_MultiCluster_Partitioning", func(t *testing.T) {
+		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/1.0":
+				io.WriteString(w, `{"type":"sync","metadata":{"environment":{"server_name":"clusterA-node1","server_clustered":true}}}`)
+			case r.URL.Path == "/1.0/cluster/members":
+				io.WriteString(w, `{"type":"sync","metadata":[{"server_name":"clusterA-node1","url":"https://10.10.0.1:8443","status":"Online"}]}`)
+			case r.URL.Path == "/1.0/resources":
+				// 90% memory used on Cluster A
+				io.WriteString(w, `{"type":"sync","metadata":{"cpu":{"architecture":"x86_64","total":8},"memory":{"used":15461882265,"total":17179869184}}}`)
+			case r.URL.Path == "/1.0/instances":
+				io.WriteString(w, `{"type":"sync","metadata":[{"name":"vm-a1","type":"virtual-machine","status":"Running","project":"default","location":"clusterA-node1","expanded_config":{"limits.cpu":"2","limits.memory":"2GiB","migration.stateful":"true"}}]}`)
+			default:
+				io.WriteString(w, assuranceOK)
+			}
+		})
+		ctx := context.Background()
+		// Register a separate independent Cluster B host (10% memory used)
+		_, _ = c.s.collector.CreateHost(ctx, incus.HostRecord{ID: "cluster-b-host", Name: "clusterB-node1", TransportType: incus.TransportDemo, Endpoint: "demo://cluster-b-node1", Enabled: true}, incus.HostCredentials{})
+		c.s.collector.PollHost(ctx, "target")
+		c.s.collector.PollHost(ctx, "cluster-b-host")
+
+		parityOK(t, c.call(t, "PUT", "ops/drs/scheduler", map[string]any{
+			"enabled": true, "automation_level": "partially_automated", "interval_minutes": 5,
+			"migration_mode": "auto", "imbalance_threshold_pct": 10, "max_migrations_per_cycle": 2,
+			"cooldown_minutes": 1, "respect_ha_admission": false,
+		}))
+		tick := c.call(t, "POST", "ops/drs/scheduler/tick", map[string]any{})
+		parityOK(t, tick)
+		var res struct {
+			Run struct {
+				ProposalsCount int `json:"proposals_count"`
+			} `json:"run"`
+		}
+		_ = json.Unmarshal(tick.Body.Bytes(), &res)
+		if res.Run.ProposalsCount != 0 {
+			t.Fatalf("expected 0 DRS proposals across two separate clusters, got %d (%s)", res.Run.ProposalsCount, tick.Body.String())
 		}
 	})
 }

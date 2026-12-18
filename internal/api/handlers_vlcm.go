@@ -239,22 +239,22 @@ func (s *Server) handleStartLifecycleRun(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusConflict, "Rolling upgrade blocked by preflight checks: "+strings.Join(blockers, "; "))
 		return
 	}
-	// Pre-evacuation guard: package_upgrade requires SSH transport (ssh_unix) with ExecHostSSH support.
+	// Pre-evacuation guard: package_upgrade requires a dedicated, identity-verified ssh_unix connector for EVERY selected member!
+	memberURLs := map[string]string{}
+	for _, m := range preflightMembers {
+		memberURLs[m.ServerName] = m.URL
+	}
 	if req.Strategy == "package_upgrade" {
-		connCheck, hostCheck, cErr := s.collector.GetConnector(r.Context(), req.ClusterHostID)
-		if cErr != nil || hostCheck == nil {
-			writeError(w, http.StatusNotFound, "cluster host not found")
-			return
-		}
-		_, hasSSH := connCheck.(incus.HostSSHExecutor)
-		if !hasSSH || hostCheck.TransportType != incus.TransportSSHUnix {
-			msg := fmt.Sprintf("strategy package_upgrade requires SSH transport (ssh_unix) on host %q (current transport: %s) — use incusos_update for IncusOS or rolling_maintenance", hostCheck.Name, hostCheck.TransportType)
-			if !req.DryRun {
-				writeError(w, http.StatusConflict, msg)
-				return
+		for _, m := range preflightMembers {
+			if _, _, mErr := s.resolveMemberSSHConnector(r.Context(), m.ServerName, m.URL); mErr != nil {
+				msg := fmt.Sprintf("member %q failed pre-evacuation SSH verification: %v", m.ServerName, mErr)
+				if !req.DryRun {
+					writeError(w, http.StatusConflict, msg)
+					return
+				}
+				ready = false
+				blockers = append(blockers, msg)
 			}
-			ready = false
-			blockers = append(blockers, msg)
 		}
 	}
 
@@ -326,11 +326,63 @@ func (s *Server) handleStartLifecycleRun(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Execute sequential rolling cluster orchestration asynchronously.
-	go s.executeLifecycleRun(runID, req.ClusterHostID, req.Strategy, req.TargetChannel, memberNames, logs)
+	go s.executeLifecycleRun(runID, req.ClusterHostID, req.Strategy, req.TargetChannel, memberNames, memberURLs, logs)
 	writeJSON(w, http.StatusAccepted, map[string]any{"run": runObj})
 }
 
-func (s *Server) executeLifecycleRun(runID, hostID, strategy, channel string, members []string, logs []clusterUpgradeLogEntry) {
+// resolveMemberSSHConnector resolves a dedicated, identity-verified ssh_unix HostSSHExecutor
+// for a specific cluster member so rolling package_upgrade never executes on the wrong node.
+func (s *Server) resolveMemberSSHConnector(ctx context.Context, memberName, memberURL string) (incus.HostSSHExecutor, string, error) {
+	snaps, err := s.collector.GetAllSnapshots(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("load host snapshots: %w", err)
+	}
+	normURL := strings.ToLower(strings.TrimRight(strings.TrimSpace(memberURL), "/"))
+	var matchedHostID string
+	for _, sn := range snaps {
+		if normURL != "" && strings.ToLower(strings.TrimRight(strings.TrimSpace(sn.Host.Endpoint), "/")) == normURL {
+			matchedHostID = sn.Host.ID
+			break
+		}
+		if sn.ServerInfo != nil && strings.TrimSpace(sn.ServerInfo.Environment.ServerName) != "" &&
+			strings.EqualFold(strings.TrimSpace(sn.ServerInfo.Environment.ServerName), memberName) {
+			matchedHostID = sn.Host.ID
+			break
+		}
+	}
+	if matchedHostID == "" && normURL == "" {
+		for _, sn := range snaps {
+			if strings.EqualFold(strings.TrimSpace(sn.Host.Name), memberName) {
+				matchedHostID = sn.Host.ID
+				break
+			}
+		}
+	}
+	if matchedHostID == "" {
+		return nil, "", fmt.Errorf("no dedicated registered host found for cluster member %q (url=%s)", memberName, memberURL)
+	}
+	mConn, mHost, err := s.collector.GetConnector(ctx, matchedHostID)
+	if err != nil || mHost == nil {
+		return nil, "", fmt.Errorf("load connector for member %q (host %s): %v", memberName, matchedHostID, err)
+	}
+	if mHost.TransportType != incus.TransportSSHUnix {
+		return nil, "", fmt.Errorf("host %q (%s) uses transport %s instead of ssh_unix", mHost.Name, matchedHostID, mHost.TransportType)
+	}
+	sshExec, ok := mConn.(incus.HostSSHExecutor)
+	if !ok {
+		return nil, "", fmt.Errorf("connector for host %q (%s) does not implement HostSSHExecutor", mHost.Name, matchedHostID)
+	}
+	// Verify remote identity matches the evacuated member before executing any OS command.
+	if si, siErr := mConn.GetServerInfo(ctx); siErr == nil && si != nil {
+		srvName := strings.TrimSpace(si.Environment.ServerName)
+		if srvName != "" && !strings.EqualFold(srvName, memberName) {
+			return nil, "", fmt.Errorf("identity mismatch: host %q reports server_name %q, expected %q", mHost.Name, srvName, memberName)
+		}
+	}
+	return sshExec, matchedHostID, nil
+}
+
+func (s *Server) executeLifecycleRun(runID, hostID, strategy, channel string, members []string, memberURLs map[string]string, logs []clusterUpgradeLogEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
 	defer cancel()
 
@@ -401,10 +453,10 @@ func (s *Server) executeLifecycleRun(runID, hostID, strategy, channel string, me
 				appendLog(member, "upgrading", "ok", fmt.Sprintf("Non-IncusOS connector; completed maintenance window for %s", member))
 			}
 		case "package_upgrade":
-			// Execute real OS package upgrade over the connector's pinned SSH connection; rollback/restore member on failure.
-			sshExec, hasSSH := conn.(incus.HostSSHExecutor)
-			if !hasSSH {
-				appendLog(member, "upgrading", "failed", fmt.Sprintf("package_upgrade requires HostSSHExecutor on %s", member))
+			// Resolve this specific evacuated member's OWN identity-verified SSH connector; rollback/restore member on failure.
+			sshExec, memberHostID, sErr := s.resolveMemberSSHConnector(ctx, member, memberURLs[member])
+			if sErr != nil {
+				appendLog(member, "upgrading", "failed", fmt.Sprintf("Per-member SSH verification failed for %s: %v", member, sErr))
 				if rbOp, rbErr := conn.SetClusterMemberState(ctx, member, "restore"); rbErr == nil {
 					_ = waitAndVerifyOperation(ctx, conn, rbOp)
 					appendLog(member, "rollback", "ok", fmt.Sprintf("Automatically restored evacuated member %s after upgrade pre-check failure", member))
@@ -415,7 +467,7 @@ func (s *Server) executeLifecycleRun(runID, hostID, strategy, channel string, me
 			cmd := "if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; sudo -n apt-get update -qq && sudo -n apt-get upgrade -y -qq; elif command -v dnf >/dev/null 2>&1; then sudo -n dnf upgrade -y -q; else echo 'no supported package manager' >&2; exit 1; fi"
 			stdout, stderr, uErr := sshExec.ExecHostSSH(ctx, cmd)
 			if uErr != nil {
-				appendLog(member, "upgrading", "failed", fmt.Sprintf("Host package upgrade failed on %s: %v (%s %s)", member, uErr, strings.TrimSpace(stdout), strings.TrimSpace(stderr)))
+				appendLog(member, "upgrading", "failed", fmt.Sprintf("Host package upgrade failed on %s (host=%s): %v (%s %s)", member, memberHostID, uErr, strings.TrimSpace(stdout), strings.TrimSpace(stderr)))
 				if rbOp, rbErr := conn.SetClusterMemberState(ctx, member, "restore"); rbErr == nil {
 					if rbWErr := waitAndVerifyOperation(ctx, conn, rbOp); rbWErr == nil {
 						appendLog(member, "rollback", "ok", fmt.Sprintf("Automatically restored evacuated member %s after failed package upgrade", member))
@@ -428,7 +480,7 @@ func (s *Server) executeLifecycleRun(runID, hostID, strategy, channel string, me
 				s.updateLifecycleRunState(ctx, runID, member, "upgrading", "failed", logs)
 				return
 			}
-			appendLog(member, "upgrading", "ok", fmt.Sprintf("Executed OS package upgrade cleanly on %s via pinned SSH", member))
+			appendLog(member, "upgrading", "ok", fmt.Sprintf("Executed OS package upgrade cleanly on %s (host=%s) via verified per-node SSH", member, memberHostID))
 		default:
 			appendLog(member, "upgrading", "ok", fmt.Sprintf("Rolling maintenance window completed for evacuated member %s", member))
 		}
