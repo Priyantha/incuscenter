@@ -68,15 +68,25 @@ release:github:
       AUTH="Authorization: Bearer ${GITHUB_RELEASE_TOKEN}"
       ACCEPT="Accept: application/vnd.github+json"
 
+      # Detect prerelease tags (e.g. v0.5.0-rc.1, v0.5.0-beta.1) so they are never marked as latest stable
+      IS_PRERELEASE="false"
+      MAKE_LATEST="true"
+      case "$CI_COMMIT_TAG" in
+        *-*)
+          IS_PRERELEASE="true"
+          MAKE_LATEST="false"
+          ;;
+      esac
+
       # Reuse existing release for tag if re-running pipeline, otherwise create a new one
       NOTES_FILE="docs/releases/${CI_COMMIT_TAG}.md"
       REL_ID=$(curl -fsSL -H "$AUTH" -H "$ACCEPT" "${API}/releases/tags/${CI_COMMIT_TAG}" 2>/dev/null | jq -r '.id // empty' || true)
       if [ -f "$NOTES_FILE" ]; then
-        BODY=$(jq -n --arg tag "$CI_COMMIT_TAG" --arg name "IncusCenter ${CI_COMMIT_TAG}" --rawfile body "$NOTES_FILE" \
-          '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: false}')
+        BODY=$(jq -n --arg tag "$CI_COMMIT_TAG" --arg name "IncusCenter ${CI_COMMIT_TAG}" --rawfile body "$NOTES_FILE" --argjson pre "$IS_PRERELEASE" --arg latest "$MAKE_LATEST" \
+          '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: $pre, make_latest: $latest}')
       else
-        BODY=$(jq -n --arg tag "$CI_COMMIT_TAG" --arg name "IncusCenter ${CI_COMMIT_TAG}" \
-          '{tag_name: $tag, name: $name, draft: false, prerelease: false, generate_release_notes: true}')
+        BODY=$(jq -n --arg tag "$CI_COMMIT_TAG" --arg name "IncusCenter ${CI_COMMIT_TAG}" --argjson pre "$IS_PRERELEASE" --arg latest "$MAKE_LATEST" \
+          '{tag_name: $tag, name: $name, draft: false, prerelease: $pre, make_latest: $latest, generate_release_notes: true}')
       fi
       if [ -z "$REL_ID" ]; then
         RESP=$(curl -fsSL -X POST -H "$AUTH" -H "$ACCEPT" -H "Content-Type: application/json" -d "$BODY" "${API}/releases")
