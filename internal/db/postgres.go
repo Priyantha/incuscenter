@@ -198,6 +198,16 @@ func migratePostgres(conn *sql.DB) error {
 			return err
 		}
 	}
+	if !applied[6] {
+		for name, def := range drsGainColumns {
+			if _, err := conn.Exec("ALTER TABLE storage_drs_config ADD COLUMN IF NOT EXISTS " + name + " " + def); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.Exec("INSERT INTO schema_migrations (version,name) VALUES (?,?)", 6, "0006_storage_drs_gain"); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -57,6 +57,8 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
     space_threshold_pct: 80,
     imbalance_threshold_pct: 15,
     io_latency_threshold_iops: 500,
+    min_iops_gain_absolute: 50,
+    min_iops_gain_pct: 5,
     max_migrations_per_cycle: 2,
     cooldown_minutes: 60,
     respect_spbm: true,
@@ -464,6 +466,15 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
                 <div className="text-slate-500 mb-0.5">I/O Pressure Threshold (IOPS)</div>
                 <input type="number" value={sdrsCfg.io_latency_threshold_iops} onChange={(e) => setSdrsCfg({ ...sdrsCfg, io_latency_threshold_iops: Number(e.target.value) })} className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100" />
               </div>
+              <div>
+                <div className="text-slate-500 mb-0.5">Minimum gain (IOPS)</div>
+                <input aria-label="Minimum gain (IOPS)" type="number" min="0" step="any" value={sdrsCfg.min_iops_gain_absolute} onChange={(e) => setSdrsCfg({ ...sdrsCfg, min_iops_gain_absolute: Number(e.target.value) })} className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100" />
+              </div>
+              <div>
+                <div className="text-slate-500 mb-0.5">Minimum gain (% of IOPS gap)</div>
+                <input aria-label="Minimum gain (% of IOPS gap)" type="number" min="0" step="any" max="100" value={sdrsCfg.min_iops_gain_pct} onChange={(e) => setSdrsCfg({ ...sdrsCfg, min_iops_gain_pct: Number(e.target.value) })} className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100" />
+              </div>
+              <p className="col-span-full text-xs text-slate-500 dark:text-slate-400">I/O balancing requires both minimum gains. Set either to zero to disable that threshold.</p>
             </div>
             <div className="flex gap-2">
               {isAdmin && (
@@ -567,7 +578,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
                         {a.required_bytes > 0 && a.score != null && (
                           <div className="mt-1 tabular-nums">
                             Target {a.target_pct.toFixed(1)}% → {a.projected_target_pct.toFixed(1)}% · {(a.required_bytes / 2 ** 30).toFixed(2)} GiB ·
-                            Gap reduction {a.gap_reduction_pct_points.toFixed(2)} pp / {a.gap_reduction_iops.toFixed(0)} IOPS ·
+                            Projected gap reduction {a.gap_reduction_pct_points.toFixed(2)} pp / {a.gap_reduction_iops.toFixed(2)} IOPS {a.minimum_gain_iops != null && `(minimum ${a.minimum_gain_iops.toFixed(2)})`} ·
                             Score {a.score.toFixed(4)} per GiB
                           </div>
                         )}

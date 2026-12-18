@@ -58,6 +58,7 @@ type balanceAction struct {
 	SourceIOPS    float64 `json:"source_iops"`
 	TargetIOPS    float64 `json:"target_iops"`
 	SpaceGain     float64 `json:"gap_reduction_pct_points"`
+	MinimumIOGain float64 `json:"minimum_gain_iops,omitempty"`
 	IOGain        float64 `json:"gap_reduction_iops"`
 	Score         float64 `json:"score"`
 }
@@ -98,6 +99,11 @@ func (a *balanceAction) evaluate(cfg storageDRSConfig, src, dst balanceLoad) boo
 	if a.TriggerKind == "io_pressure" {
 		if a.WorkloadIOPS <= 0 || a.IOGain <= 0 || a.WorkloadIOPS > src.iops {
 			a.Reason = "no positive IOPS improvement"
+			return false
+		}
+		a.MinimumIOGain = math.Max(cfg.MinIOPSGainAbsolute, ioDelta*cfg.MinIOPSGainPct/100)
+		if a.IOGain < a.MinimumIOGain {
+			a.Reason = fmt.Sprintf("projected IOPS gain %.2f below minimum %.2f", a.IOGain, a.MinimumIOGain)
 			return false
 		}
 		a.Score = a.IOGain / ioDelta / gib

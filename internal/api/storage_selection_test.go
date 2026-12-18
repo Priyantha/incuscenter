@@ -14,7 +14,7 @@ import (
 )
 
 func TestAutomaticStorage(t *testing.T) {
-	for _, mode := range []string{"evacuate", "drs", "shared", "offline", "ram", "failover", "fuller", "fallback", "io", "single", "changed", "advice", "cooldown", "source", "batch"} {
+	for _, mode := range []string{"evacuate", "drs", "shared", "offline", "ram", "failover", "fuller", "fallback", "io", "single", "noise", "changed", "advice", "cooldown", "source", "batch"} {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
 			moved := map[string]string{}
@@ -84,7 +84,7 @@ func TestAutomaticStorage(t *testing.T) {
 					if mode == "source" && target == "a" {
 						data = `{"space":{"total":100000000000,"used":1000000000}}`
 					}
-					if mode == "io" || mode == "single" {
+					if mode == "io" || (mode == "single" || mode == "noise") {
 						data = `{"space":{"total":100000000000,"used":15000000000}}`
 					}
 				case "/1.0/storage-pools/new/resources":
@@ -94,7 +94,7 @@ func TestAutomaticStorage(t *testing.T) {
 					}
 					data = fmt.Sprintf(`{"space":{"total":%d,"used":0}}`, total)
 					reads[target]++
-					if mode == "io" || mode == "single" {
+					if mode == "io" || (mode == "single" || mode == "noise") {
 						data = `{"space":{"total":100000000000,"used":15000000000}}`
 					}
 					if (target == "b" || target == "c") && (mode == "fuller" || mode == "fallback" && target == "b" || mode == "changed" && reads[target] > 1) {
@@ -134,10 +134,14 @@ func TestAutomaticStorage(t *testing.T) {
 				if len(moved) != 2 || moved["vm1"] == moved["vm2"] {
 					t.Fatal(moved)
 				}
-			case "drs", "fuller", "fallback", "io", "single", "changed", "advice", "cooldown", "source", "batch":
-				if mode == "io" || mode == "single" {
-					for name, iops := range map[string]int{"vm1": 0, "vm2": 10000, "vm3": 4000} {
-						if name == "vm3" && mode == "single" {
+			case "drs", "fuller", "fallback", "io", "single", "noise", "changed", "advice", "cooldown", "source", "batch":
+				if mode == "io" || (mode == "single" || mode == "noise") {
+					samples := map[string]float64{"vm1": 0, "vm2": 10000, "vm3": 4000}
+					if mode == "noise" {
+						samples = map[string]float64{"vm1": 2.9, "vm2": 2064}
+					}
+					for name, iops := range samples {
+						if name == "vm3" && (mode == "single" || mode == "noise") {
 							continue
 						}
 						if _, err := c.s.db.Exec("INSERT INTO metric_samples_instance(host_id,project,instance_name,workload_kind,ts,disk_read_iops) VALUES ('target','default',?,'vm',?,?)", name, time.Now().Unix(), iops); err != nil {
@@ -179,8 +183,11 @@ func TestAutomaticStorage(t *testing.T) {
 				if mode == "cooldown" && moved["vm2"] != "b" {
 					t.Fatal(reply.Body.String())
 				}
-				if mode == "fuller" || mode == "single" || mode == "changed" || mode == "source" {
+				if mode == "fuller" || (mode == "single" || mode == "noise") || mode == "changed" || mode == "source" {
 					if len(moved) != 0 || !strings.Contains(reply.Body.String(), `"executed_count":0`) {
+						t.Fatal(reply.Body.String())
+					}
+					if mode == "noise" && !strings.Contains(reply.Body.String(), "below minimum") {
 						t.Fatal(reply.Body.String())
 					}
 					if mode == "fuller" && !strings.Contains(reply.Body.String(), `"target_pct":95.5`) {
@@ -247,5 +254,34 @@ func TestDRSProjection(t *testing.T) {
 				t.Fatalf("unexpected projection: %+v", a)
 			}
 		})
+	}
+}
+
+func TestDRSGain(t *testing.T) {
+	cfg := storageDRSConfig{SpaceThresholdPct: 80, ImbalanceThresholdPct: 15, IOLatencyThresholdIOPS: 500, MinIOPSGainAbsolute: 50, MinIOPSGainPct: 5}
+	for _, tc := range []struct {
+		gap, load float64
+		ok        bool
+	}{{500, 24, false}, {500, 25, true}, {2000, 49, false}, {2000, 50, true}, {14000, 10000, true}, {2066.9, 2.9, false}} {
+		a := balanceAction{RequiredBytes: 4 << 30, WorkloadIOPS: tc.load}
+		if a.evaluate(cfg, balanceLoad{15 << 30, 100 << 30, tc.gap}, balanceLoad{15 << 30, 100 << 30, 0}) != tc.ok {
+			t.Errorf("%+v", a)
+		}
+	}
+}
+func TestDRSGainConfig(t *testing.T) {
+	c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {})
+	path := "ops/storage-drs/config"
+	for _, body := range []map[string]any{{"min_iops_gain_absolute": 123.5, "min_iops_gain_pct": 7.5}, {"enabled": true}} {
+		parityOK(t, c.call(t, "PUT", path, body))
+		cfg := c.s.loadStorageDRSConfig(context.Background())
+		if cfg.MinIOPSGainAbsolute != 123.5 || cfg.MinIOPSGainPct != 7.5 {
+			t.Fatal(cfg)
+		}
+	}
+	for _, body := range []map[string]any{{"min_iops_gain_absolute": -1}, {"min_iops_gain_pct": 101}} {
+		if c.call(t, "PUT", path, body).Code != 400 {
+			t.Fatal(body)
+		}
 	}
 }

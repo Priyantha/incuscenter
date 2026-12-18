@@ -26,6 +26,8 @@ type storageDRSConfig struct {
 	IntervalMinutes        int        `json:"interval_minutes"`
 	SpaceThresholdPct      int        `json:"space_threshold_pct"`
 	ImbalanceThresholdPct  int        `json:"imbalance_threshold_pct"`
+	MinIOPSGainAbsolute    float64    `json:"min_iops_gain_absolute"`
+	MinIOPSGainPct         float64    `json:"min_iops_gain_pct"`
 	IOLatencyThresholdIOPS int        `json:"io_latency_threshold_iops"`
 	MaxMigrationsPerCycle  int        `json:"max_migrations_per_cycle"`
 	CooldownMinutes        int        `json:"cooldown_minutes"`
@@ -60,19 +62,19 @@ func (s *Server) loadStorageDRSConfig(ctx context.Context) storageDRSConfig {
 		IntervalMinutes:        30,
 		SpaceThresholdPct:      80,
 		ImbalanceThresholdPct:  15,
-		IOLatencyThresholdIOPS: 500,
-		MaxMigrationsPerCycle:  2,
-		CooldownMinutes:        60,
-		RespectSPBM:            true,
+		IOLatencyThresholdIOPS: 500, MinIOPSGainAbsolute: 50, MinIOPSGainPct: 5,
+		MaxMigrationsPerCycle: 2,
+		CooldownMinutes:       60,
+		RespectSPBM:           true,
 	}
 	var en, spbm int
 	var lastRun *time.Time
 	if err := s.db.QueryRowContext(ctx, `
 		SELECT enabled, automation_level, interval_minutes, space_threshold_pct, imbalance_threshold_pct,
-		       io_latency_threshold_iops, max_migrations_per_cycle, cooldown_minutes, respect_spbm, last_run_at, last_summary
+		       min_iops_gain_absolute, min_iops_gain_pct, io_latency_threshold_iops, max_migrations_per_cycle, cooldown_minutes, respect_spbm, last_run_at, last_summary
 		FROM storage_drs_config WHERE id = 1
 	`).Scan(&en, &cfg.AutomationLevel, &cfg.IntervalMinutes, &cfg.SpaceThresholdPct, &cfg.ImbalanceThresholdPct,
-		&cfg.IOLatencyThresholdIOPS, &cfg.MaxMigrationsPerCycle, &cfg.CooldownMinutes, &spbm, &lastRun, &cfg.LastSummary); err == nil {
+		&cfg.MinIOPSGainAbsolute, &cfg.MinIOPSGainPct, &cfg.IOLatencyThresholdIOPS, &cfg.MaxMigrationsPerCycle, &cfg.CooldownMinutes, &spbm, &lastRun, &cfg.LastSummary); err == nil {
 		cfg.Enabled = en != 0
 		cfg.RespectSPBM = spbm != 0
 		cfg.LastRunAt = lastRun
@@ -86,9 +88,14 @@ func (s *Server) handleGetStorageDRSConfig(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleUpdateStorageDRSConfig(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
-	var req storageDRSConfig
+	old := s.loadStorageDRSConfig(r.Context())
+	req := storageDRSConfig{MinIOPSGainAbsolute: old.MinIOPSGainAbsolute, MinIOPSGainPct: old.MinIOPSGainPct}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.MinIOPSGainAbsolute < 0 || req.MinIOPSGainPct < 0 || req.MinIOPSGainPct > 100 {
+		writeError(w, http.StatusBadRequest, "minimum IOPS gain must be nonnegative and percentage must be in [0,100]")
 		return
 	}
 	if req.AutomationLevel != "manual" && req.AutomationLevel != "partially_automated" && req.AutomationLevel != "fully_automated" {
@@ -115,21 +122,23 @@ func (s *Server) handleUpdateStorageDRSConfig(w http.ResponseWriter, r *http.Req
 	_, err := s.db.ExecContext(r.Context(), `
 		INSERT INTO storage_drs_config
 		(id, enabled, automation_level, interval_minutes, space_threshold_pct, imbalance_threshold_pct,
-		 io_latency_threshold_iops, max_migrations_per_cycle, cooldown_minutes, respect_spbm, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 min_iops_gain_absolute, min_iops_gain_pct, io_latency_threshold_iops, max_migrations_per_cycle, cooldown_minutes, respect_spbm, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			enabled = excluded.enabled,
 			automation_level = excluded.automation_level,
 			interval_minutes = excluded.interval_minutes,
 			space_threshold_pct = excluded.space_threshold_pct,
 			imbalance_threshold_pct = excluded.imbalance_threshold_pct,
-			io_latency_threshold_iops = excluded.io_latency_threshold_iops,
+			min_iops_gain_absolute = excluded.min_iops_gain_absolute,
+ min_iops_gain_pct = excluded.min_iops_gain_pct,
+ io_latency_threshold_iops = excluded.io_latency_threshold_iops,
 			max_migrations_per_cycle = excluded.max_migrations_per_cycle,
 			cooldown_minutes = excluded.cooldown_minutes,
 			respect_spbm = excluded.respect_spbm,
 			updated_at = excluded.updated_at
 	`, b2i(req.Enabled), req.AutomationLevel, req.IntervalMinutes, req.SpaceThresholdPct, req.ImbalanceThresholdPct,
-		req.IOLatencyThresholdIOPS, req.MaxMigrationsPerCycle, req.CooldownMinutes, b2i(req.RespectSPBM), time.Now().UTC())
+		req.MinIOPSGainAbsolute, req.MinIOPSGainPct, req.IOLatencyThresholdIOPS, req.MaxMigrationsPerCycle, req.CooldownMinutes, b2i(req.RespectSPBM), time.Now().UTC())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

@@ -1212,6 +1212,25 @@ var schemaMigrations = []SchemaMigration{
 		},
 	},
 	{Version: 5, Name: "0005_storage_moves", Apply: func(conn *sql.DB) error { _, err := conn.Exec(migration0005SQL); return err }},
+	{Version: 6, Name: "0006_storage_drs_gain", Apply: func(conn *sql.DB) error {
+		for name, def := range drsGainColumns {
+			var n int
+			if err := conn.QueryRow(`SELECT count(*) FROM pragma_table_info('storage_drs_config') WHERE name=?`, name).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				if _, err := conn.Exec("ALTER TABLE storage_drs_config ADD COLUMN " + name + " " + def); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}},
+}
+
+var drsGainColumns = map[string]string{
+	"min_iops_gain_absolute": "DOUBLE PRECISION NOT NULL DEFAULT 50",
+	"min_iops_gain_pct":      "DOUBLE PRECISION NOT NULL DEFAULT 5",
 }
 
 const migration0005SQL = `
