@@ -121,7 +121,7 @@ func (s *Server) allowControlRequest(w http.ResponseWriter, r *http.Request) boo
 		return true
 	}
 	switch r.Method + " " + path {
-	case "GET /api/v1/health", "GET /api/v1/health/ha", "GET /api/v1/auth/status", "POST /api/v1/auth/login", "POST /api/v1/auth/logout", "GET /api/v1/ops/control-plane-ha", "POST /api/v1/ops/control-plane-ha/acquire", "POST /api/v1/ops/control-plane-ha/step-down":
+	case "GET /api/v1/health", "GET /api/v1/health/ha", "GET /api/v1/auth/status", "POST /api/v1/auth/login", "POST /api/v1/auth/login/totp", "POST /api/v1/auth/logout", "GET /api/v1/ops/control-plane-ha", "POST /api/v1/ops/control-plane-ha/acquire", "POST /api/v1/ops/control-plane-ha/step-down":
 		return true
 	}
 	if s.haCoord.IsLeader() {
