@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"incuscenter/internal/db"
 	"os"
 	"sync"
 	"time"
@@ -67,9 +68,11 @@ type Coordinator struct {
 	leaseTTL  time.Duration
 	renewInt  time.Duration
 
-	mu       sync.RWMutex
-	isLeader bool
-	epoch    int64
+	election   sync.Mutex
+	pauseUntil time.Time
+	mu         sync.RWMutex
+	isLeader   bool
+	epoch      int64
 }
 
 // NewCoordinator creates a new Control-Plane HA Coordinator.
@@ -114,9 +117,57 @@ func (c *Coordinator) NodeID() string {
 
 // IsLeader returns true if this node currently holds a valid active leader lease.
 func (c *Coordinator) IsLeader() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return c.Owns(ctx, c.Epoch())
+}
+
+// Use the shared server clock for PostgreSQL, including on nodes with skew.
+func (c *Coordinator) now(ctx context.Context) (time.Time, error) {
+	if db.IsPostgres(c.db) {
+		var t time.Time
+		err := c.db.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&t)
+		return t.UTC(), err
+	}
+	return time.Now().UTC(), nil
+}
+
+func (c *Coordinator) Owns(ctx context.Context, epoch int64) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	c.mu.RLock()
+	local := c.isLeader && epoch == c.epoch
+	c.mu.RUnlock()
+	if !local {
+		return false
+	}
+	var expiry time.Time
+	err := c.db.QueryRowContext(ctx, "SELECT expires_at FROM ha_control_plane_leases WHERE lease_name=? AND holder_id=? AND lease_epoch=?", c.leaseName, c.nodeID, epoch).Scan(&expiry)
+	now, e := c.now(ctx)
+	if err != nil || e != nil || !expiry.After(now) {
+		if ctx.Err() == context.Canceled {
+			return false
+		}
+		c.mu.Lock()
+		if epoch == c.epoch {
+			c.isLeader = false
+		}
+		c.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (c *Coordinator) ownedEpoch() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.isLeader
+	if !c.isLeader {
+		return -1
+	}
+	return c.epoch
 }
 
 // Epoch returns the current monotonic lease epoch observed by this node.
@@ -141,7 +192,9 @@ func (c *Coordinator) Start(ctx context.Context) {
 				cancel()
 				return
 			case <-ticker.C:
-				_, _ = c.TryAcquireOrRenew(ctx)
+				renew, cancel := context.WithTimeout(ctx, c.renewInt)
+				_, _ = c.acquire(renew, true)
+				cancel()
 			}
 		}
 	}()
@@ -149,22 +202,39 @@ func (c *Coordinator) Start(ctx context.Context) {
 
 // TryAcquireOrRenew attempts to acquire an expired/absent lease or renew our existing lease atomically.
 func (c *Coordinator) TryAcquireOrRenew(ctx context.Context) (bool, error) {
-	now := time.Now().UTC()
+	return c.acquire(ctx, false)
+}
+func (c *Coordinator) acquire(ctx context.Context, automatic bool) (bool, error) {
+	c.election.Lock()
+	defer c.election.Unlock()
+	if automatic && time.Now().Before(c.pauseUntil) {
+		return false, nil
+	}
+	now, e := c.now(ctx)
+	if e != nil {
+		c.setRole(false, 0)
+		return false, e
+	}
 	exp := now.Add(c.leaseTTL)
 
 	// Ensure a lease row exists (atomic insert-if-absent; ignores conflict if another node already inserted).
-	_, _ = c.db.ExecContext(ctx, `
+	inserted, insertErr := c.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO ha_control_plane_leases
 		(lease_name, holder_id, holder_hostname, holder_endpoint, lease_epoch, acquired_at, renewed_at, expires_at)
 		VALUES (?, ?, ?, ?, 1, ?, ?, ?)
 	`, c.leaseName, c.nodeID, c.hostname, c.apiURL, now, now, exp)
 
+	if insertErr != nil {
+		c.setRole(false, 0)
+		return false, insertErr
+	}
+	created, _ := inserted.RowsAffected()
 	// Case 1: Renew if we are already the active (non-expired) holder (preserve epoch & acquired_at).
 	res, err := c.db.ExecContext(ctx, `
 		UPDATE ha_control_plane_leases
 		SET holder_hostname = ?, holder_endpoint = ?, renewed_at = ?, expires_at = ?
-		WHERE lease_name = ? AND holder_id = ? AND expires_at > ?
-	`, c.hostname, c.apiURL, now, exp, c.leaseName, c.nodeID, now)
+		WHERE lease_name = ? AND holder_id = ? AND expires_at > ? AND lease_epoch = ?
+	`, c.hostname, c.apiURL, now, exp, c.leaseName, c.nodeID, now, c.ownedEpoch())
 	if err != nil {
 		c.setRole(false, 0)
 		return false, err
@@ -197,7 +267,12 @@ func (c *Coordinator) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	leader := holder == c.nodeID && expires.After(now)
+	now, e = c.now(ctx)
+	if e != nil {
+		c.setRole(false, 0)
+		return false, e
+	}
+	leader := (created == 1 || aff == 1) && holder == c.nodeID && expires.After(now)
 	c.setRole(leader, epoch)
 	_ = c.upsertPeerHeartbeat(ctx, leader, now)
 	return leader, nil
@@ -205,13 +280,24 @@ func (c *Coordinator) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 
 // StepDown voluntarily expires our leader lease so a standby node can immediately take over.
 func (c *Coordinator) StepDown(ctx context.Context) error {
-	now := time.Now().UTC()
-	past := now.Add(-1 * time.Second)
-	_, err := c.db.ExecContext(ctx, `
-		UPDATE ha_control_plane_leases
-		SET expires_at = ?
-		WHERE lease_name = ? AND holder_id = ?
-	`, past, c.leaseName, c.nodeID)
+	c.election.Lock()
+	defer c.election.Unlock()
+	now, err := c.now(ctx)
+	if err != nil {
+		return err
+	}
+	epoch := c.Epoch()
+	if !c.Owns(ctx, epoch) {
+		return fmt.Errorf("not the current lease holder")
+	}
+	res, err := c.db.ExecContext(ctx, "UPDATE ha_control_plane_leases SET expires_at=? WHERE lease_name=? AND holder_id=? AND lease_epoch=? AND expires_at>?", now.Add(-time.Second), c.leaseName, c.nodeID, epoch, now)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("lease changed")
+	}
+	c.pauseUntil = time.Now().Add(c.leaseTTL)
 	c.setRole(false, c.Epoch())
 	_ = c.upsertPeerHeartbeat(ctx, false, now)
 	return err
@@ -247,7 +333,9 @@ func (c *Coordinator) upsertPeerHeartbeat(ctx context.Context, leader bool, now 
 
 // Status returns the full control-plane HA status snapshot including active lease and peers.
 func (c *Coordinator) Status(ctx context.Context) StatusSnapshot {
-	now := time.Now().UTC()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	now, clockErr := c.now(ctx)
 	snap := StatusSnapshot{
 		NodeID:           c.nodeID,
 		Hostname:         c.hostname,
@@ -270,9 +358,14 @@ func (c *Coordinator) Status(ctx context.Context) StatusSnapshot {
 	`, c.leaseName).Scan(&l.LeaseName, &l.HolderID, &l.HolderHostname, &l.HolderEndpoint, &l.LeaseEpoch, &l.AcquiredAt, &l.RenewedAt, &l.ExpiresAt); err == nil {
 		l.Expired = !l.ExpiresAt.After(now)
 		snap.Lease = &l
+		snap.IsLeader = snap.IsLeader && clockErr == nil && !l.Expired && l.HolderID == c.nodeID && l.LeaseEpoch == snap.LeaseEpoch
 		snap.LeaseEpoch = l.LeaseEpoch
 	}
 
+	if snap.Lease == nil || !snap.IsLeader {
+		snap.IsLeader = false
+		snap.Role = "standby"
+	}
 	rows, err := c.db.QueryContext(ctx, `
 		SELECT node_id, hostname, api_url, role, version, db_driver, last_heartbeat_at
 		FROM ha_control_plane_peers ORDER BY last_heartbeat_at DESC
@@ -290,4 +383,40 @@ func (c *Coordinator) Status(ctx context.Context) StatusSnapshot {
 		}
 	}
 	return snap
+}
+
+// RunWorkers gives each leadership term a separate cancellation context.
+func (c *Coordinator) RunWorkers(ctx context.Context, start func(context.Context)) {
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	var cancel context.CancelFunc
+	var term int64
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
+	for {
+		epoch := c.Epoch()
+		valid := c.Owns(ctx, epoch)
+		if cancel != nil && (!valid || term != epoch) {
+			cancel()
+			cancel = nil
+		}
+		if valid && cancel == nil {
+			term = epoch
+			cancel = startTerm(ctx, start)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func startTerm(ctx context.Context, start func(context.Context)) context.CancelFunc {
+	work, cancel := context.WithCancel(ctx)
+	start(work)
+	return cancel
 }

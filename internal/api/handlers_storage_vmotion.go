@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -10,275 +12,360 @@ import (
 	"time"
 
 	"incuscenter/internal/auth"
-	"incuscenter/internal/collector"
+	"incuscenter/internal/db"
 	"incuscenter/internal/incus"
 )
 
-// --- v0.6.0 Epic 1: Live Storage vMotion (Same-Host / Intra-Cluster Datastore Migration) ---
-
-var (
-	svmotionConcMu       sync.Mutex
-	svmotionActiveByPool = map[string]int{} // "hostID/poolName" -> active storage migrations
-)
-
 const maxConcurrentStorageVMotionsPerPool = 2
+const storageTimeout = 45 * time.Minute
 
 func (s *Server) registerStorageVMotionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/migrations/storage-vmotion", s.authSvc.RequireRole(auth.RoleOperator, s.handleLiveStorageVMotion))
 }
 
-func (s *Server) handleLiveStorageVMotion(w http.ResponseWriter, r *http.Request) {
-	actor := auth.UserFromContext(r.Context())
-	var req struct {
-		HostID          string `json:"host_id"`
-		Project         string `json:"project"`
-		InstanceName    string `json:"instance_name"`
-		TargetPool      string `json:"target_pool"`
-		TargetMember    string `json:"target_cluster_member"` // optional: same host if empty
-		StoragePolicyID string `json:"storage_policy_id"`     // optional SPBM verification
-		Live            *bool  `json:"live"`                  // default true for running workloads
-		DryRun          bool   `json:"dry_run"`
+type storageRequest struct {
+	HostID          string `json:"host_id"`
+	Project         string `json:"project"`
+	InstanceName    string `json:"instance_name"`
+	TargetPool      string `json:"target_pool"`
+	TargetMember    string `json:"target_cluster_member"`
+	StoragePolicyID string `json:"storage_policy_id"`
+	Live            *bool  `json:"live"`
+	DryRun          bool   `json:"dry_run"`
+	expectedSource  string
+}
+
+type storagePlan struct {
+	storageRequest
+	conn                           incus.Connector
+	source, member, status, driver string
+	live                           bool
+	epoch, free, size              int64
+	active                         int
+}
+
+func (s *Server) storageEpoch() int64 {
+	if s.haCoord == nil {
+		return 0
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
+	return s.haCoord.Epoch()
+}
+func (s *Server) storageOwner(ctx context.Context, epoch int64) bool {
+	return ctx.Err() == nil && s.controlSlot.Valid() && (s.haCoord == nil || s.haCoord.Owns(ctx, epoch))
+}
+
+func (s *Server) planStorage(ctx context.Context, r storageRequest) (*storagePlan, error) {
+	epoch := s.storageEpoch()
+	conn, _, err := s.collector.GetConnector(ctx, r.HostID)
+	if err != nil {
+		return nil, err
+	}
+	inst, err := conn.GetInstance(ctx, r.Project, r.InstanceName)
+	if err != nil {
+		return nil, err
+	}
+	if inst == nil || inst.Name != r.InstanceName || inst.Project != r.Project {
+		return nil, errors.New("instance identity unavailable")
+	}
+	src := inst.ExpandedDevices["root"]["pool"]
+	if src == "" || src == r.TargetPool || r.expectedSource != "" && src != r.expectedSource {
+		return nil, errors.New("source pool unknown, changed or identical to destination")
+	}
+	p := &storagePlan{storageRequest: r, conn: conn, source: src, member: inst.Location, status: inst.Status, epoch: epoch, size: incus.RootDiskSize(inst)}
+	switch strings.ToLower(inst.Status) {
+	case "stopped":
+	case "running":
+		if inst.Type != "virtual-machine" || r.Live != nil && !*r.Live || !strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true") {
+			return nil, errors.New("only stateful VMs can move while running; stop the instance explicitly for an offline move")
+		}
+		if inst.Location == "" || r.TargetMember == "" || strings.EqualFold(inst.Location, r.TargetMember) {
+			return nil, errors.New("live pool change requires a different cluster member")
+		}
+		p.live = true
+	default:
+		return nil, errors.New("instance must be stopped or a running stateful VM")
+	}
+	if r.TargetMember == inst.Location {
+		p.TargetMember = ""
+	}
+	if p.TargetMember != "" {
+		members, e := conn.ListClusterMembers(ctx)
+		if e != nil {
+			return nil, e
+		}
+		var dst *incus.ClusterMember
+		for i := range members {
+			if members[i].ServerName == r.TargetMember {
+				if dst != nil {
+					return nil, errors.New("ambiguous member")
+				}
+				dst = &members[i]
+			}
+		}
+		if dst == nil || !strings.EqualFold(dst.Status, "Online") {
+			return nil, errors.New("destination is not an online cluster member")
+		}
+		if inst.Architecture == "" || !strings.EqualFold(inst.Architecture, dst.Architecture) {
+			return nil, errors.New("destination CPU architecture unavailable or incompatible")
+		}
+		snaps, e := s.collector.GetAllSnapshots(ctx)
+		if e != nil {
+			return nil, e
+		}
+		targetID := r.HostID
+		for _, sn := range snaps {
+			if dst.URL != "" && strings.EqualFold(strings.TrimRight(sn.Host.Endpoint, "/"), strings.TrimRight(dst.URL, "/")) {
+				targetID = sn.Host.ID
+			}
+		}
+		if ok, reason := s.checkPlacementAllowed(ctx, snaps, targetID, inst.Name, r.Project); !ok {
+			return nil, errors.New(reason)
+		}
+		p.member = dst.ServerName
+	}
+	for key, d := range inst.ExpandedDevices {
+		if key != "root" && d["type"] == "disk" && d["pool"] != "" && p.TargetMember != "" {
+			return nil, fmt.Errorf("cannot verify attached volume %s on destination", key)
+		}
+	}
+	pools, err := p.destinationPools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var target *incus.StoragePool
+	for i := range pools {
+		if pools[i].Name == r.TargetPool {
+			target = &pools[i]
+			break
+		}
+	}
+	if target == nil || target.SpaceTotal == nil || target.SpaceUsed == nil || *target.SpaceUsed < 0 || *target.SpaceTotal <= *target.SpaceUsed {
+		return nil, errors.New("destination pool missing, full or capacity unavailable")
+	}
+	p.free = *target.SpaceTotal - *target.SpaceUsed
+	p.driver = target.Driver
+	if p.size <= 0 || p.size > p.free {
+		return nil, errors.New("root volume size unavailable or insufficient destination capacity")
+	}
+	if err = s.storagePolicies(ctx, p, target); err != nil {
+		return nil, err
+	}
+	if err = p.slot(ctx, s.db, ""); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *storagePlan) destinationPools(ctx context.Context) ([]incus.StoragePool, error) {
+	if c, ok := p.conn.(interface {
+		StoragePoolsOn(context.Context, string) ([]incus.StoragePool, error)
+	}); ok {
+		return c.StoragePoolsOn(ctx, p.member)
+	}
+	if p.TargetMember != "" {
+		return nil, errors.New("member capacity lookup unsupported")
+	}
+	return p.conn.ListStoragePools(ctx)
+}
+
+func (s *Server) storagePolicies(ctx context.Context, p *storagePlan, target *incus.StoragePool) error {
+	var bound string
+	err := s.db.QueryRowContext(ctx, "SELECT policy_id FROM instance_storage_policies WHERE host_id=? AND project=? AND instance_name=?", p.HostID, p.Project, p.InstanceName).Scan(&bound)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	for _, id := range []string{bound, p.StoragePolicyID} {
+		if id == "" {
+			continue
+		}
+		policy, e := s.loadStoragePolicy(ctx, id)
+		if e != nil {
+			return e
+		}
+		if policy.Enforced {
+			if policy.MinFreeGB > 0 && (target.SpaceUsed == nil || target.SpaceTotal == nil) {
+				return errors.New("cannot verify SPBM capacity")
+			}
+			if ok, msg := s.checkPoolPolicy(ctx, p.HostID, p.Project, p.InstanceName, target, policy); !ok {
+				return errors.New(msg)
+			}
+		}
+	}
+	return nil
+}
+
+var storageAdmission sync.Mutex
+var errStorageBusy = errors.New("workload or storage path busy")
+
+func (p *storagePlan) key() string { return p.HostID + "/" + p.Project + "/" + p.InstanceName }
+
+// An empty owner performs a read-only preflight. Recheck both paths under a
+// transaction lock before dispatch; concurrent planners cannot oversubscribe.
+func (p *storagePlan) slot(ctx context.Context, d *sql.DB, owner string) error {
+	storageAdmission.Lock()
+	defer storageAdmission.Unlock()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if owner != "" && db.IsPostgres(d) {
+		if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(49632303)"); err != nil {
+			return err
+		}
+	}
+	now := time.Now().Unix()
+	src, dst := p.HostID+"/"+p.source, p.HostID+"/"+p.TargetPool
+	var used int64
+	var busy int
+	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM storage_moves WHERE workload=? AND expires_at>?", p.key(), now).Scan(&busy); err != nil {
+		return err
+	}
+	if busy > 0 {
+		return errStorageBusy
+	}
+	for _, path := range []string{src, dst} {
+		var n int
+		if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM storage_moves WHERE (source_path=? OR target_path=?) AND expires_at>?", path, path, now).Scan(&n); err != nil {
+			return err
+		}
+		p.active = max(p.active, n)
+		if n >= maxConcurrentStorageVMotionsPerPool {
+			return errStorageBusy
+		}
+	}
+	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(reserved_bytes),0) FROM storage_moves WHERE target_path=? AND expires_at>?", dst, now).Scan(&used); err != nil {
+		return err
+	}
+	if p.free-used < p.size {
+		return errors.New("insufficient unreserved capacity")
+	}
+	if owner == "" {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO storage_moves(workload,source_path,target_path,owner,reserved_bytes,expires_at) VALUES(?,?,?,?,?,?)
+ ON CONFLICT(workload) DO UPDATE SET source_path=excluded.source_path,target_path=excluded.target_path,owner=excluded.owner,reserved_bytes=excluded.reserved_bytes,expires_at=excluded.expires_at`, p.key(), src, dst, owner, p.size, time.Now().Add(storageTimeout+time.Minute).Unix())
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Server) finishMove(p *storagePlan, id, op string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	status, msg := "succeeded", ""
+	if err != nil {
+		status, msg = "failed", err.Error()
+	}
+	_, e := s.db.ExecContext(ctx, "UPDATE storage_moves SET expires_at=0,completed_at=CASE WHEN ?=1 THEN ? ELSE completed_at END WHERE workload=? AND owner=?", b2i(err == nil), time.Now().Unix(), p.key(), id)
+	if e != nil && err == nil {
+		status, msg = "failed", e.Error()
+	}
+	s.tasks.Complete(ctx, id, op, status, msg)
+}
+
+func (s *Server) startMove(ctx context.Context, p *storagePlan, user *auth.User) (*TaskRecord, *incus.Operation, error) {
+	task, err := s.tasks.Create(ctx, p.HostID, user, "instance.storage_vmotion", p.Project, "instance", p.InstanceName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = p.slot(ctx, s.db, task.ID); err != nil {
+		s.finishMove(p, task.ID, "", err)
+		return nil, nil, err
+	}
+	if !s.storageOwner(ctx, p.epoch) {
+		err = errors.New("lost control-plane ownership")
+		s.finishMove(p, task.ID, "", err)
+		return nil, nil, err
+	}
+	op, err := p.conn.MigrateInstanceIntraCluster(ctx, p.Project, p.InstanceName, p.TargetMember, "", p.TargetPool, p.live, false)
+	if err != nil {
+		s.finishMove(p, task.ID, "", err)
+		return nil, nil, err
+	}
+	if op == nil {
+		op = &incus.Operation{}
+	}
+	s.tasks.SetOperationID(context.Background(), task.ID, op.ID)
+	return task, op, nil
+}
+
+func (s *Server) verifyMove(p *storagePlan, task *TaskRecord, op *incus.Operation) (err error) {
+	defer func() { s.finishMove(p, task.ID, op.ID, err) }()
+	ctx, cancel := context.WithTimeout(context.Background(), storageTimeout)
+	defer cancel()
+	if err = waitAndVerifyOperation(ctx, p.conn, op); err != nil {
+		return err
+	}
+	inst, err := p.conn.GetInstance(ctx, p.Project, p.InstanceName)
+	if err != nil {
+		return err
+	}
+	if inst == nil || inst.Project != p.Project || inst.Name != p.InstanceName || !strings.EqualFold(inst.Status, p.status) || inst.ExpandedDevices["root"]["pool"] != p.TargetPool || p.member != "" && inst.Location != p.member {
+		return errors.New("storage move post-check failed: identity, pool, member or power state differs")
+	}
+	s.collector.PollHost(ctx, p.HostID)
+	pools, e := p.destinationPools(ctx)
+	if e != nil {
+		return e
+	}
+	for i := range pools {
+		if pools[i].Name == p.TargetPool {
+			return s.storagePolicies(ctx, p, &pools[i])
+		}
+	}
+	return errors.New("destination pool unavailable after move")
+}
+
+func (s *Server) handleLiveStorageVMotion(w http.ResponseWriter, r *http.Request) {
+	var req storageRequest
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		writeError(w, 400, "invalid JSON body")
+		return
+	}
+	req.HostID = strings.TrimSpace(req.HostID)
+	req.InstanceName = strings.TrimSpace(req.InstanceName)
+	req.TargetMember = strings.TrimSpace(req.TargetMember)
+	req.TargetPool = strings.TrimSpace(req.TargetPool)
+	if req.HostID == "" || req.InstanceName == "" || req.TargetPool == "" {
+		writeError(w, 400, "host_id, instance_name and target_pool required")
 		return
 	}
 	if req.Project == "" {
 		req.Project = "default"
 	}
-	req.HostID = strings.TrimSpace(req.HostID)
-	req.InstanceName = strings.TrimSpace(req.InstanceName)
-	req.TargetPool = strings.TrimSpace(req.TargetPool)
-	req.TargetMember = strings.TrimSpace(req.TargetMember)
-	if req.HostID == "" || req.InstanceName == "" || req.TargetPool == "" {
-		writeError(w, http.StatusBadRequest, "host_id, instance_name, and target_pool are required")
-		return
-	}
-	wantLive := true
-	if req.Live != nil {
-		wantLive = *req.Live
-	}
-
-	conn, _, err := s.collector.GetConnector(r.Context(), req.HostID)
+	p, err := s.planStorage(r.Context(), req)
 	if err != nil {
 		if req.DryRun {
-			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": "host not found: " + err.Error()})
+			writeJSON(w, 200, map[string]any{"ready": false, "blocker": err.Error()})
 			return
 		}
-		writeError(w, http.StatusNotFound, err.Error())
+		code := 409
+		if errors.Is(err, errStorageBusy) {
+			code = 429
+		}
+		writeError(w, code, err.Error())
 		return
 	}
-
-	inst, err := conn.GetInstance(r.Context(), req.Project, req.InstanceName)
-	if err != nil {
-		if req.DryRun {
-			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": "get instance: " + err.Error()})
-			return
-		}
-		writeError(w, http.StatusBadGateway, "get instance: "+err.Error())
-		return
-	}
-
-	sourcePool := ""
-	if rootDev, ok := inst.ExpandedDevices["root"]; ok {
-		sourcePool = strings.TrimSpace(rootDev["pool"])
-	}
-	if sourcePool != "" && strings.EqualFold(sourcePool, req.TargetPool) && (req.TargetMember == "" || strings.EqualFold(req.TargetMember, inst.Location)) {
-		msg := fmt.Sprintf("instance %q is already stored on pool %q", req.InstanceName, req.TargetPool)
-		if req.DryRun {
-			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "source_pool": sourcePool, "target_pool": req.TargetPool, "blocker": msg})
-			return
-		}
-		writeError(w, http.StatusConflict, msg)
-		return
-	}
-
-	// Verify target storage pool exists on the host and inspect capacity/driver.
-	var targetPoolObj *incus.StoragePool
-	var snap *collector.HostSnapshot
-	if sn, sErr := s.collector.GetHostSnapshot(r.Context(), req.HostID); sErr == nil && sn != nil {
-		snap = sn
-		for i := range sn.StoragePools {
-			if sn.StoragePools[i].Name == req.TargetPool {
-				targetPoolObj = &sn.StoragePools[i]
-				break
-			}
-		}
-	}
-	if targetPoolObj == nil {
-		// Fallback to live connector query in case pool was just created.
-		if pools, pErr := conn.ListStoragePools(r.Context()); pErr == nil {
-			for i := range pools {
-				if pools[i].Name == req.TargetPool {
-					p := pools[i]
-					targetPoolObj = &p
-					break
-				}
-			}
-		}
-	}
-	if targetPoolObj == nil {
-		msg := fmt.Sprintf("target storage pool %q not found on host %q", req.TargetPool, req.HostID)
-		if req.DryRun {
-			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "source_pool": sourcePool, "target_pool": req.TargetPool, "blocker": msg})
-			return
-		}
-		writeError(w, http.StatusNotFound, msg)
-		return
-	}
-
-	// Capacity check: ensure target pool has enough free space for the root volume (when pool telemetry is available).
-	var freeBytes, totalBytes uint64
-	if targetPoolObj.SpaceTotal != nil && *targetPoolObj.SpaceTotal > 0 {
-		totalBytes = uint64(*targetPoolObj.SpaceTotal)
-		var usedB uint64
-		if targetPoolObj.SpaceUsed != nil && *targetPoolObj.SpaceUsed > 0 {
-			usedB = uint64(*targetPoolObj.SpaceUsed)
-		}
-		if totalBytes > usedB {
-			freeBytes = totalBytes - usedB
-		}
-	}
-	var rootSizeBytes uint64
-	if inst.State != nil {
-		if rootDisk, ok := inst.State.Disk["root"]; ok && rootDisk.Usage > 0 {
-			rootSizeBytes = uint64(rootDisk.Usage)
-		}
-	}
-	if totalBytes > 0 && rootSizeBytes > 0 && freeBytes < rootSizeBytes {
-		msg := fmt.Sprintf("insufficient free space on target pool %q (free=%.1f GiB, required=%.1f GiB)",
-			req.TargetPool, float64(freeBytes)/(1024*1024*1024), float64(rootSizeBytes)/(1024*1024*1024))
-		if req.DryRun {
-			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "source_pool": sourcePool, "target_pool": req.TargetPool, "blocker": msg})
-			return
-		}
-		writeError(w, http.StatusConflict, msg)
-		return
-	}
-
-	// SPBM policy compliance check (if policy specified).
-	if strings.TrimSpace(req.StoragePolicyID) != "" {
-		if okSP, reason := s.checkStoragePolicyForCreate(r.Context(), req.HostID, req.Project, req.InstanceName, req.TargetPool, req.StoragePolicyID); !okSP {
-			if req.DryRun {
-				writeJSON(w, http.StatusOK, map[string]any{"ready": false, "source_pool": sourcePool, "target_pool": req.TargetPool, "blocker": reason})
-				return
-			}
-			writeError(w, http.StatusConflict, reason)
-			return
-		}
-	}
-
-	// Live migration safety checks.
-	var warnings []string
-	isRunning := strings.EqualFold(inst.Status, "Running")
-	stateful := strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true")
-	if wantLive && isRunning {
-		if inst.Type == "virtual-machine" && !stateful {
-			msg := "live Storage vMotion for a running VM requires migration.stateful=true (or set live=false for offline storage move)"
-			if req.DryRun {
-				writeJSON(w, http.StatusOK, map[string]any{"ready": false, "source_pool": sourcePool, "target_pool": req.TargetPool, "stateful": false, "blocker": msg})
-				return
-			}
-			writeError(w, http.StatusConflict, msg)
-			return
-		}
-		if inst.Type != "virtual-machine" {
-			warnings = append(warnings, "Live storage migration for running containers uses Incus incremental filesystem sync / CRIU where supported.")
-		}
-	}
-	if !isRunning {
-		wantLive = false
-	}
-
-	poolKey := req.HostID + "/" + req.TargetPool
-	svmotionConcMu.Lock()
-	active := svmotionActiveByPool[poolKey]
-	svmotionConcMu.Unlock()
-
+	result := map[string]any{"ready": true, "live": p.live, "source_pool": p.source, "target_pool": p.TargetPool, "target_driver": p.driver, "target_cluster_member": p.member, "free_gb": float64(p.free) / (1 << 30), "active_migrations": p.active, "concurrency_limit": maxConcurrentStorageVMotionsPerPool}
 	if req.DryRun {
-		ready := active < maxConcurrentStorageVMotionsPerPool
-		resp := map[string]any{
-			"ready":             ready,
-			"instance":          inst.Name,
-			"type":              inst.Type,
-			"status":            inst.Status,
-			"source_pool":       sourcePool,
-			"target_pool":       req.TargetPool,
-			"target_driver":     targetPoolObj.Driver,
-			"live":              wantLive,
-			"stateful":          stateful,
-			"free_gb":           float64(freeBytes) / (1024 * 1024 * 1024),
-			"active_migrations": active,
-			"concurrency_limit": maxConcurrentStorageVMotionsPerPool,
-			"warnings":          warnings,
-		}
-		if !ready {
-			resp["blocker"] = fmt.Sprintf("target pool %q reached concurrent storage migration limit (%d/%d)", req.TargetPool, active, maxConcurrentStorageVMotionsPerPool)
-		}
-		if snap != nil {
-			resp["host_name"] = snap.Host.Name
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSON(w, 200, result)
 		return
 	}
-
-	svmotionConcMu.Lock()
-	if svmotionActiveByPool[poolKey] >= maxConcurrentStorageVMotionsPerPool {
-		svmotionConcMu.Unlock()
-		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("concurrent Storage vMotion limit (%d) reached for pool %s", maxConcurrentStorageVMotionsPerPool, req.TargetPool))
-		return
-	}
-	svmotionActiveByPool[poolKey]++
-	svmotionConcMu.Unlock()
-	releaseSlot := func() {
-		svmotionConcMu.Lock()
-		if svmotionActiveByPool[poolKey] > 0 {
-			svmotionActiveByPool[poolKey]--
-		}
-		svmotionConcMu.Unlock()
-	}
-
-	task, _ := s.tasks.Create(r.Context(), req.HostID, actor, "instance.storage_vmotion", req.Project, "instance", req.InstanceName)
-	op, err := conn.MigrateInstanceIntraCluster(r.Context(), req.Project, req.InstanceName, req.TargetMember, "", req.TargetPool, wantLive, false)
+	actor := auth.UserFromContext(r.Context())
+	task, op, err := s.startMove(r.Context(), p, actor)
 	if err != nil {
-		releaseSlot()
-		if task != nil {
-			s.tasks.Complete(r.Context(), task.ID, "", "failed", err.Error())
+		code := 502
+		if errors.Is(err, errStorageBusy) {
+			code = 429
 		}
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, code, err.Error())
 		return
 	}
-	opID := ""
-	if op != nil {
-		opID = op.ID
-		if task != nil && opID != "" {
-			s.tasks.SetOperationID(r.Context(), task.ID, opID)
-		}
-	}
-
-	go func(tID, oID string) {
-		defer releaseSlot()
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
-		defer cancel()
-		if oID != "" {
-			if wErr := waitAndVerifyOperation(ctx, conn, &incus.Operation{ID: oID}); wErr != nil {
-				if tID != "" {
-					s.tasks.Complete(ctx, tID, oID, "failed", wErr.Error())
-				}
-				return
-			}
-		}
-		s.collector.PollHost(ctx, req.HostID)
-		if tID != "" {
-			s.tasks.UpdateProgress(ctx, tID, 100, fmt.Sprintf("Storage vMotion of %s (%s -> %s) completed", req.InstanceName, sourcePool, req.TargetPool))
-			s.tasks.Complete(ctx, tID, oID, "succeeded", "")
-		}
-	}(task.ID, opID)
-
-	s.authSvc.RecordAudit(r.Context(), actor, "instance.storage_vmotion", "instance", req.HostID+"/"+req.Project+"/"+req.InstanceName, "success", map[string]any{
-		"source_pool": sourcePool, "target_pool": req.TargetPool, "live": wantLive, "operation_id": opID,
-	})
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"task": task, "operation": op, "source_pool": sourcePool, "target_pool": req.TargetPool, "live": wantLive,
-	})
+	s.authSvc.RecordAudit(r.Context(), actor, "instance.storage_vmotion", "instance", p.key(), "accepted", map[string]any{"task": task.ID, "target_pool": p.TargetPool})
+	go s.verifyMove(p, task, op)
+	result["task"] = task
+	result["operation"] = op
+	writeJSON(w, 202, result)
 }

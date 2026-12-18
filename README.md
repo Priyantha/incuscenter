@@ -126,6 +126,7 @@ You can also connect real remote Incus 7.x, **IncusOS**, and LXD hosts over SSH 
 
 ### Optional PostgreSQL 17 Backend
 SQLite (WAL mode) remains the zero-dependency default, keeping IncusCenter a single self-contained binary. For large multi-tenant CSP deployments or external HA databases, you can opt in to **PostgreSQL 17** via `--db-driver=postgres --db-dsn=...` (pure-Go `pgx/v5`, `CGO_ENABLED=0`). See **[docs/database-postgresql.md](docs/database-postgresql.md)** and [deploy/docker-compose.postgres.yml](deploy/docker-compose.postgres.yml) for a ready-to-run demo setup.
+See [control-plane modes and storage operations](docs/control-plane-storage.md) for singleton locks, HA readiness and migration requirements.
 
 ### Production Deployment (One-Line Linux Installer)
 Install or upgrade IncusCenter on any Debian/Ubuntu/Linux host (`amd64` or `arm64`) with SHA-256 verification and hardened `systemd` unit:

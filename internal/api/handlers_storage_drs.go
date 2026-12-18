@@ -3,12 +3,13 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"incuscenter/internal/auth"
@@ -40,11 +41,6 @@ type storageDRSHistoryRecord struct {
 	Details         map[string]any `json:"details"`
 	CreatedAt       time.Time      `json:"created_at"`
 }
-
-var (
-	sdrsCooldownMu sync.Mutex
-	sdrsLastMoved  = map[string]time.Time{} // "hostID/project/instance" -> last storage migration timestamp
-)
 
 func (s *Server) registerStorageDRSRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/ops/storage-drs/config", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetStorageDRSConfig))
@@ -161,21 +157,28 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 	actions := []sdrsAction{}
 	proposals, executed, skipped := 0, 0, 0
 
-	// Query recent per-instance disk IOPS (read+write) from instance_metrics (last 10 minutes) for I/O pressure detection.
+	// Query recent per-instance disk IOPS (read+write) from metric_samples_instance (last 10 minutes) for I/O pressure detection.
 	iopsByInst := map[string]float64{}
 	cutoff := time.Now().UTC().Add(-10 * time.Minute).Unix()
 	if mRows, mErr := s.db.QueryContext(ctx, `
 		SELECT host_id, project, instance_name, AVG(COALESCE(disk_read_iops, 0) + COALESCE(disk_write_iops, 0))
-		FROM instance_metrics WHERE ts >= ? GROUP BY host_id, project, instance_name
-	`, cutoff); mErr == nil {
+		FROM metric_samples_instance WHERE ts >= ? GROUP BY host_id, project, instance_name
+	`, cutoff); mErr != nil {
+		return storageDRSHistoryRecord{}, fmt.Errorf("read storage IOPS: %w", mErr)
+	} else {
+		defer mRows.Close()
 		for mRows.Next() {
 			var hid, proj, iname string
 			var avgIOPS float64
-			if mRows.Scan(&hid, &proj, &iname, &avgIOPS) == nil {
+			if err := mRows.Scan(&hid, &proj, &iname, &avgIOPS); err != nil {
+				return storageDRSHistoryRecord{}, err
+			} else {
 				iopsByInst[hid+"/"+proj+"/"+iname] = avgIOPS
 			}
 		}
-		_ = mRows.Close()
+		if err := mRows.Err(); err != nil {
+			return storageDRSHistoryRecord{}, err
+		}
 	}
 
 	// Evaluate each online host's storage pools independently.
@@ -244,22 +247,23 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 				triggerKind = "space_threshold"
 			} else if delta >= float64(cfg.ImbalanceThresholdPct) {
 				triggerKind = "space_imbalance"
-			} else {
-				// Check I/O pressure imbalance across pools.
-				ioHot, ioCool := stats[0], stats[0]
-				for _, st := range stats[1:] {
-					if st.iops > ioHot.iops {
-						ioHot = st
-					}
-					if st.iops < ioCool.iops {
-						ioCool = st
-					}
+			}
+		}
+		if triggerKind == "" {
+			// Check I/O pressure imbalance across pools.
+			ioHot, ioCool := stats[0], stats[0]
+			for _, st := range stats[1:] {
+				if st.iops > ioHot.iops {
+					ioHot = st
 				}
-				if ioHot.name != ioCool.name && ioHot.iops >= float64(cfg.IOLatencyThresholdIOPS) && ioCool.usedPct < float64(cfg.SpaceThresholdPct) {
-					hotPool, coolPool = ioHot, ioCool
-					delta = ioHot.usedPct - ioCool.usedPct
-					triggerKind = "io_pressure"
+				if st.iops < ioCool.iops {
+					ioCool = st
 				}
+			}
+			if ioHot.name != ioCool.name && ioHot.iops >= float64(cfg.IOLatencyThresholdIOPS) && ioCool.usedPct < float64(cfg.SpaceThresholdPct) {
+				hotPool, coolPool = ioHot, ioCool
+				delta = ioHot.usedPct - ioCool.usedPct
+				triggerKind = "io_pressure"
 			}
 		}
 		if triggerKind == "" {
@@ -283,10 +287,12 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 				proj = "default"
 			}
 			cdKey := sn.Host.ID + "/" + proj + "/" + inst.Name
-			sdrsCooldownMu.Lock()
-			lastM, hasM := sdrsLastMoved[cdKey]
-			sdrsCooldownMu.Unlock()
-			if hasM && time.Since(lastM) < time.Duration(cfg.CooldownMinutes)*time.Minute {
+			var last int64
+			err := s.db.QueryRowContext(ctx, "SELECT completed_at FROM storage_moves WHERE workload=?", cdKey).Scan(&last)
+			if err != nil && err != sql.ErrNoRows {
+				return storageDRSHistoryRecord{}, err
+			}
+			if last > 0 && time.Since(time.Unix(last, 0)) < time.Duration(cfg.CooldownMinutes)*time.Minute {
 				skipped++
 				actions = append(actions, sdrsAction{
 					HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name,
@@ -299,10 +305,13 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 			// Optional SPBM check if instance is bound to a storage policy.
 			if cfg.RespectSPBM {
 				var policyID string
-				_ = s.db.QueryRowContext(ctx, `
+				policyErr := s.db.QueryRowContext(ctx, `
 					SELECT policy_id FROM instance_storage_policies
 					WHERE host_id = ? AND project = ? AND instance_name = ? LIMIT 1
 				`, sn.Host.ID, proj, inst.Name).Scan(&policyID)
+				if policyErr != nil && policyErr != sql.ErrNoRows {
+					return storageDRSHistoryRecord{}, policyErr
+				}
 				if policyID != "" {
 					if okSP, reason := s.checkStoragePolicyForCreate(ctx, sn.Host.ID, proj, inst.Name, coolPool.name, policyID); !okSP {
 						skipped++
@@ -320,31 +329,33 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 			reason := fmt.Sprintf("%s: %s (%.1f%%, %.0f IOPS) -> %s (%.1f%%, %.0f IOPS)",
 				triggerKind, hotPool.name, hotPool.usedPct, hotPool.iops, coolPool.name, coolPool.usedPct, coolPool.iops)
 
+			status := "recommended"
+			if !strings.EqualFold(inst.Status, "Stopped") {
+				reason += "; manual selection of another member or explicit shutdown required"
+			}
 			if cfg.AutomationLevel == "fully_automated" {
-				if conn, _, cErr := s.collector.GetConnector(ctx, sn.Host.ID); cErr == nil {
-					useLive := strings.EqualFold(inst.Status, "Running") && (inst.Type != "virtual-machine" || strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true"))
-					op, mErr := conn.MigrateInstanceIntraCluster(ctx, proj, inst.Name, "", "", coolPool.name, useLive, false)
-					if mErr == nil {
-						if wErr := waitAndVerifyOperation(ctx, conn, op); wErr == nil {
-							executed++
-							sdrsCooldownMu.Lock()
-							sdrsLastMoved[cdKey] = time.Now().UTC()
-							sdrsCooldownMu.Unlock()
-							actions = append(actions, sdrsAction{
-								HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name,
-								SourcePool: hotPool.name, TargetPool: coolPool.name, TriggerKind: triggerKind, DeltaPct: delta,
-								Status: "executed", Reason: "Auto-migrated (" + reason + ")",
-							})
-							continue
-						}
+				request := storageRequest{HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name, TargetPool: coolPool.name, expectedSource: hotPool.name}
+				plan, e := s.planStorage(ctx, request)
+				if e == nil {
+					task, op, err := s.startMove(ctx, plan, nil)
+					e = err
+					if e == nil {
+						e = s.verifyMove(plan, task, op)
 					}
 				}
+				if e != nil {
+					skipped++
+					status = "skipped"
+					reason += "; " + e.Error()
+				} else {
+					executed++
+					status = "executed"
+				}
 			}
-
 			actions = append(actions, sdrsAction{
 				HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name,
 				SourcePool: hotPool.name, TargetPool: coolPool.name, TriggerKind: triggerKind, DeltaPct: delta,
-				Status: "recommended", Reason: reason,
+				Status: status, Reason: reason,
 			})
 		}
 	}
@@ -397,7 +408,9 @@ func (s *Server) StartStorageDRS(ctx context.Context) {
 				if cfg.LastRunAt != nil && time.Since(*cfg.LastRunAt) < time.Duration(cfg.IntervalMinutes)*time.Minute {
 					continue
 				}
-				_, _ = s.runStorageDRSCycle(ctx, "scheduled")
+				if _, err := s.runStorageDRSCycle(ctx, "scheduled"); err != nil {
+					log.Printf("storage DRS: %v", err)
+				}
 			}
 		}
 	}()
@@ -503,35 +516,77 @@ func (s *Server) handleEvacuateStoragePool(w http.ResponseWriter, r *http.Reques
 			})
 		}
 	}
-	if req.DryRun {
-		writeJSON(w, http.StatusOK, map[string]any{"dry_run": true, "target_pool": req.TargetPool, "workloads": plan})
-		return
-	}
 
-	conn, _, cErr := s.collector.GetConnector(r.Context(), req.HostID)
-	if cErr != nil {
-		writeError(w, http.StatusNotFound, cErr.Error())
+	epoch := s.storageEpoch()
+	request := func(item evacItem) storageRequest {
+		return storageRequest{HostID: req.HostID, Project: item.Project, InstanceName: item.InstanceName, TargetPool: req.TargetPool, expectedSource: req.SourcePool}
+	}
+	var bytes int64
+	blocked := false
+	for i, item := range plan {
+		p, e := s.planStorage(r.Context(), request(item))
+		if e == nil {
+			if p.free-bytes < p.size {
+				e = fmt.Errorf("insufficient cumulative capacity")
+			} else {
+				bytes += p.size
+			}
+		}
+		if e != nil {
+			plan[i].Status = "blocked"
+			plan[i].Error = e.Error()
+			blocked = true
+		}
+	}
+	response := map[string]any{"ready": !blocked, "dry_run": req.DryRun, "target_pool": req.TargetPool, "workloads": plan, "total": len(plan), "required_bytes": bytes}
+	if req.DryRun {
+		writeJSON(w, 200, response)
 		return
 	}
-	moved := 0
-	for i := range plan {
-		op, mErr := conn.MigrateInstanceIntraCluster(r.Context(), plan[i].Project, plan[i].InstanceName, "", "", req.TargetPool, false, false)
-		if mErr != nil {
-			plan[i].Status = "failed"
-			plan[i].Error = mErr.Error()
-			continue
-		}
-		if wErr := waitAndVerifyOperation(r.Context(), conn, op); wErr != nil {
-			plan[i].Status = "failed"
-			plan[i].Error = wErr.Error()
-			continue
-		}
-		plan[i].Status = "evacuated"
-		moved++
+	if blocked {
+		response["error"] = "evacuation blocked; inspect workload preflight"
+		writeJSON(w, 409, response)
+		return
 	}
-	s.collector.PollHost(r.Context(), req.HostID)
-	s.authSvc.RecordAudit(r.Context(), actor, "storage_drs.evacuate_pool", "storage_pool", req.HostID+"/"+req.SourcePool, "success", map[string]any{
-		"target_pool": req.TargetPool, "total": len(plan), "evacuated": moved,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{"evacuated": moved, "total": len(plan), "target_pool": req.TargetPool, "workloads": plan})
+	task, err := s.tasks.Create(r.Context(), req.HostID, actor, "storage_drs.evacuate_pool", "default", "storage_pool", req.SourcePool)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	response["task"] = task
+	s.authSvc.RecordAudit(r.Context(), actor, "storage_drs.evacuate_pool", "storage_pool", req.HostID+"/"+req.SourcePool, "accepted", map[string]any{"task": task.ID, "total": len(plan)})
+	writeJSON(w, 202, response)
+	go func() {
+		ctx := context.Background()
+		moved := 0
+		failures := []string{}
+		for i, item := range plan {
+			if !s.storageOwner(ctx, epoch) {
+				failures = append(failures, "lost leadership; remaining moves cancelled")
+				break
+			}
+			moveCtx, cancel := context.WithTimeout(ctx, storageTimeout)
+			p, e := s.planStorage(moveCtx, request(item))
+			if e == nil {
+				p.epoch = epoch
+				child, op, startErr := s.startMove(moveCtx, p, actor)
+				e = startErr
+				if e == nil {
+					e = s.verifyMove(p, child, op)
+				}
+			}
+			cancel()
+			if e != nil {
+				failures = append(failures, item.Project+"/"+item.InstanceName+": "+e.Error())
+			} else {
+				moved++
+			}
+			s.tasks.UpdateProgress(ctx, task.ID, 100*(i+1)/len(plan), fmt.Sprintf("%d of %d evacuated; processed %s/%s", moved, len(plan), item.Project, item.InstanceName))
+		}
+		status := "succeeded"
+		if len(failures) > 0 {
+			status = "failed"
+		}
+		s.tasks.Complete(ctx, task.ID, "", status, strings.Join(failures, "; "))
+	}()
 }

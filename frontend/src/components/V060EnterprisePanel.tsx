@@ -29,7 +29,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
   const [svHost, setSvHost] = useState(snapshots[0]?.host.id || '');
   const [svInst, setSvInst] = useState('');
   const [svTargetPool, setSvTargetPool] = useState('');
-  const [svLive, setSvLive] = useState(true);
+  const [svMember, setSvMember] = useState('');
   const [svPreflight, setSvPreflight] = useState<any>(null);
 
   // --- 2. Control-Plane HA state ---
@@ -68,6 +68,12 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
   const [evPlan, setEvPlan] = useState<any>(null);
 
   const selectedSvSnap = snapshots.find((s) => s.host.id === svHost);
+  const selectedInstance = selectedSvSnap?.instances?.find(i => (i.project || 'default') + '/' + i.name === svInst);
+  const svLive = selectedInstance?.status.toLowerCase() === 'running';
+  const members = (selectedSvSnap?.cluster_members || []).filter(m => m.status.toLowerCase() === 'online' && m.server_name !== selectedInstance?.location);
+  const svBlocked = !selectedInstance || (svLive
+    ? selectedInstance.type !== 'virtual-machine' || !selectedInstance.location || !members.some(m => m.server_name === svMember)
+    : selectedInstance.status.toLowerCase() !== 'stopped');
   const selectedEvSnap = snapshots.find((s) => s.host.id === evHost);
   const selectedRpSnap = snapshots.find((s) => s.host.id === rpAssignHost);
 
@@ -97,7 +103,9 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
     try {
       const res = await reqJSON('POST', '/api/v1/migrations/storage-vmotion', {
         host_id: svHost,
-        instance_name: svInst,
+        instance_name: selectedInstance?.name,
+        project: selectedInstance?.project || 'default',
+        target_cluster_member: svLive ? svMember : '',
         target_pool: svTargetPool,
         live: svLive,
         dry_run: dryRun,
@@ -105,7 +113,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
       if (dryRun) {
         setSvPreflight(res);
       } else {
-        setMsg({ kind: 'ok', text: `Live Storage vMotion started for ${svInst} -> ${svTargetPool}.` });
+        setMsg({ kind: 'ok', text: `Storage migration started for ${svInst} -> ${svTargetPool}.` });
         onRefreshTasks?.();
       }
     } catch (e: any) {
@@ -162,13 +170,13 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Live Storage vMotion (Datastore Migration)</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Move a workload&apos;s root storage between pools on the same host/cluster with capacity, SPBM, and stateful preflight checks.
+              Live pool changes require a stateful VM and a different online member. Stop containers or same-host workloads before moving storage.
             </p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
             <select
               value={svHost}
-              onChange={(e) => { setSvHost(e.target.value); setSvInst(''); setSvTargetPool(''); setSvPreflight(null); }}
+              onChange={(e) => { setSvHost(e.target.value); setSvInst(''); setSvMember(''); setSvTargetPool(''); setSvPreflight(null); }}
               className="px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
             >
               <option value="">Select host...</option>
@@ -176,11 +184,11 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
             </select>
             <select
               value={svInst}
-              onChange={(e) => { setSvInst(e.target.value); setSvPreflight(null); }}
+              onChange={(e) => { setSvInst(e.target.value); setSvMember(''); setSvPreflight(null); }}
               className="px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
             >
               <option value="">Select instance...</option>
-              {(selectedSvSnap?.instances || []).map((i) => <option key={i.name} value={i.name}>{i.name} ({i.status})</option>)}
+              {(selectedSvSnap?.instances || []).map((i) => <option key={i.project + '/' + i.name} value={(i.project || 'default') + '/' + i.name}>{i.project || 'default'} / {i.name} ({i.status})</option>)}
             </select>
             <select
               value={svTargetPool}
@@ -190,23 +198,27 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
               <option value="">Target storage pool...</option>
               {(selectedSvSnap?.storage_pools || []).map((p) => <option key={p.name} value={p.name}>{p.name} ({p.driver})</option>)}
             </select>
-            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
-              <input type="checkbox" checked={svLive} onChange={(e) => setSvLive(e.target.checked)} />
-              Live migration (zero reboot)
+            <label className="text-xs text-slate-700 dark:text-slate-300">
+              {svLive && selectedInstance?.type === 'virtual-machine' ? (
+                <select aria-label="Destination member" value={svMember} onChange={(e) => { setSvMember(e.target.value); setSvPreflight(null); }} className="w-full rounded border p-1.5 dark:bg-slate-800">
+                  <option value="">Live move to another member…</option>
+                  {members.map(m => <option key={m.server_name} value={m.server_name}>{m.server_name}</option>)}
+                </select>
+              ) : selectedInstance && (svBlocked ? 'Stop the instance before moving it.' : 'Offline move on current member')}
             </label>
           </div>
           {canOperate && (
             <div className="flex gap-2">
               <button
                 onClick={() => void runStorageVMotion(true)}
-                disabled={!svHost || !svInst || !svTargetPool}
+                disabled={!svHost || svBlocked || !svTargetPool}
                 className="px-3 py-1.5 rounded text-xs font-semibold bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 disabled:opacity-50"
               >
                 Run Preflight Check
               </button>
               <button
                 onClick={() => void runStorageVMotion(false)}
-                disabled={!svHost || !svInst || !svTargetPool}
+                disabled={!svHost || svBlocked || !svTargetPool}
                 className="px-3 py-1.5 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
               >
                 Execute Storage vMotion
@@ -240,7 +252,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
               </p>
             </div>
             <span className={`px-2.5 py-1 rounded text-xs font-bold uppercase ${haStatus.is_leader ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-white'}`}>
-              {haStatus.role} · Epoch {haStatus.lease_epoch || 1}
+              {haStatus.role}{haStatus.mode !== 'standalone' && ` · Epoch ${haStatus.lease_epoch || 0}`}
             </span>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
@@ -251,7 +263,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
             <div className="p-3 rounded bg-slate-50 dark:bg-slate-800/70">
               <div className="text-slate-500 dark:text-slate-400">Database Backend</div>
               <div className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
-                {haStatus.db_driver} ({haStatus.multi_node_capable ? 'Multi-node HA ready' : 'Single-node SQLite — use PostgreSQL for multi-node HA'})
+                {haStatus.db_driver} ({haStatus.multi_node_capable ? 'Multi-node HA ready' : 'Standalone'})
               </div>
             </div>
             <div className="p-3 rounded bg-slate-50 dark:bg-slate-800/70">
@@ -260,10 +272,10 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
             </div>
             <div className="p-3 rounded bg-slate-50 dark:bg-slate-800/70">
               <div className="text-slate-500 dark:text-slate-400">Lease TTL</div>
-              <div className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5">{haStatus.lease_ttl_seconds || 15}s</div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5">{haStatus.mode === 'standalone' ? '—' : `${haStatus.lease_ttl_seconds}s`}</div>
             </div>
           </div>
-          {isAdmin && (
+          {isAdmin && haStatus.mode !== 'standalone' && (
             <div className="flex gap-2">
               <button
                 onClick={async () => {
@@ -515,7 +527,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
                       try {
                         const res = await reqJSON('POST', '/api/v1/ops/storage-drs/evacuate-pool', { host_id: evHost, source_pool: evSrcPool, target_pool: evDstPool, dry_run: false });
                         setEvPlan(res);
-                        setMsg({ kind: 'ok', text: `Evacuated ${res.evacuated}/${res.total} workload(s) to ${res.target_pool}.` });
+                        setMsg({ kind: 'ok', text: `Evacuation task ${res.task.id} started for ${res.total} workload(s).` });
                       } catch (e: any) { setMsg({ kind: 'err', text: e.message }); }
                     }}
                     disabled={!evHost || !evSrcPool}
@@ -529,6 +541,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
             {evPlan && (
               <div className="p-2.5 rounded bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200">
                 Target pool: <strong>{evPlan.target_pool}</strong> · Workloads: {(evPlan.workloads || []).length}
+                {evPlan.workloads?.filter((item: any) => item.error).map((item: any) => <p key={item.project + '/' + item.instance_name}>{item.project}/{item.instance_name} — {item.error}</p>)}
               </div>
             )}
           </div>

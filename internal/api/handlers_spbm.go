@@ -227,6 +227,10 @@ func (s *Server) checkStoragePolicyForCreate(ctx context.Context, hostID, projec
 			break
 		}
 	}
+	return s.checkPoolPolicy(ctx, hostID, project, instanceName, targetPool, p)
+}
+
+func (s *Server) checkPoolPolicy(ctx context.Context, hostID, project, instanceName string, targetPool *incus.StoragePool, p *storagePolicy) (bool, string) {
 	hasRepl := false
 	if instanceName != "" {
 		var cnt int

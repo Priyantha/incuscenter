@@ -35,6 +35,10 @@ func TestV060EpicsE2E(t *testing.T) {
 			t.Fatalf("expected 503 standby after step-down, got %d %s", h2.Code, h2.Body.String())
 		}
 
+		standby := c.call(t, "POST", "migrations/storage-vmotion", map[string]any{"host_id": "target", "instance_name": "db-vm", "target_pool": "fast-zfs"})
+		if standby.Code != 503 {
+			t.Fatalf("standby mutation accepted: %d", standby.Code)
+		}
 		// Re-acquire -> returns 200 leader with epoch=2.
 		parityOK(t, c.call(t, "POST", "ops/control-plane-ha/acquire", nil))
 		h3 := c.call(t, "GET", "health/ha", nil)
@@ -43,10 +47,11 @@ func TestV060EpicsE2E(t *testing.T) {
 		}
 	})
 
-	// 2. Live Storage vMotion: Preflight (same-pool, missing pool, SPBM, non-stateful) + real live pool migration.
+	// 2. Live Storage vMotion: Preflight (same-pool, missing pool, SPBM, non-stateful) + simulated cross-member migration.
 	t.Run("LiveStorageVMotion_Preflight_SPBM_And_Execute", func(t *testing.T) {
 		var movedPool atomic.Value
 		var movedLive atomic.Bool
+		var verified atomic.Bool
 		c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.URL.Path == "/1.0/storage-pools":
@@ -55,8 +60,15 @@ func TestV060EpicsE2E(t *testing.T) {
 				io.WriteString(w, `{"type":"sync","metadata":{"space":{"used":80000000000,"total":100000000000}}}`)
 			case r.URL.Path == "/1.0/storage-pools/fast-zfs/resources":
 				io.WriteString(w, `{"type":"sync","metadata":{"space":{"used":10000000000,"total":100000000000}}}`)
+			case r.URL.Path == "/1.0/cluster/members":
+				io.WriteString(w, `{"type":"sync","metadata":[{"server_name":"a","status":"Online"},{"server_name":"b","status":"Online","architecture":"x86_64"}]}`)
 			case r.URL.Path == "/1.0/instances/db-vm" && r.Method == "GET":
-				io.WriteString(w, `{"type":"sync","metadata":{"name":"db-vm","type":"virtual-machine","status":"Running","project":"default","expanded_config":{"migration.stateful":"true"},"expanded_devices":{"root":{"type":"disk","path":"/","pool":"slow-dir"}}}}`)
+				pool, member := "slow-dir", "a"
+				if movedLive.Load() {
+					pool, member = "fast-zfs", "b"
+					verified.Store(true)
+				}
+				io.WriteString(w, `{"type":"sync","metadata":{"name":"db-vm","architecture":"x86_64","location":"`+member+`","type":"virtual-machine","status":"Running","project":"default","expanded_config":{"migration.stateful":"true"},"expanded_devices":{"root":{"type":"disk","path":"/","pool":"`+pool+`","size":"2GiB"}}}}`)
 			case r.URL.Path == "/1.0/instances/db-vm" && r.Method == "POST":
 				var body struct {
 					Migration bool   `json:"migration"`
@@ -64,7 +76,7 @@ func TestV060EpicsE2E(t *testing.T) {
 					Pool      string `json:"pool"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
-				if body.Migration {
+				if body.Migration && r.URL.Query().Get("target") == "b" {
 					movedPool.Store(body.Pool)
 					movedLive.Store(body.Live)
 				}
@@ -96,9 +108,28 @@ func TestV060EpicsE2E(t *testing.T) {
 			t.Fatalf("expected missing pool blocked, got %s", rMissing.Body.String())
 		}
 
+		for _, member := range []string{"", "a", "missing"} {
+			r := c.call(t, "POST", "migrations/storage-vmotion", map[string]any{"host_id": "target", "instance_name": "db-vm", "target_pool": "fast-zfs", "target_cluster_member": member})
+			if r.Code != 409 {
+				t.Fatalf("invalid member %q: %d", member, r.Code)
+			}
+		}
+		if _, err := c.s.db.Exec(`INSERT INTO storage_policies(id,name,required_drivers_json) VALUES('bound','dir only','["dir"]')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.s.db.Exec(`INSERT INTO instance_storage_policies(host_id,project,instance_name,policy_id) VALUES('target','default','db-vm','bound')`); err != nil {
+			t.Fatal(err)
+		}
+		blocked := c.call(t, "POST", "migrations/storage-vmotion", map[string]any{"host_id": "target", "instance_name": "db-vm", "target_pool": "fast-zfs", "target_cluster_member": "b"})
+		if blocked.Code != 409 || !strings.Contains(blocked.Body.String(), "SPBM") {
+			t.Fatal(blocked.Body.String())
+		}
+		if _, err := c.s.db.Exec("DELETE FROM instance_storage_policies"); err != nil {
+			t.Fatal(err)
+		}
 		// Valid live storage vMotion preflight -> ready=true
 		rOK := c.call(t, "POST", "migrations/storage-vmotion", map[string]any{
-			"host_id": "target", "instance_name": "db-vm", "target_pool": "fast-zfs", "dry_run": true,
+			"host_id": "target", "instance_name": "db-vm", "target_pool": "fast-zfs", "target_cluster_member": "b", "dry_run": true,
 		})
 		parityOK(t, rOK)
 		if !strings.Contains(rOK.Body.String(), `"ready":true`) {
@@ -107,10 +138,14 @@ func TestV060EpicsE2E(t *testing.T) {
 
 		// Execute live storage vMotion -> 202 Accepted + Incus receives pool="fast-zfs", live=true!
 		rExec := c.call(t, "POST", "migrations/storage-vmotion", map[string]any{
-			"host_id": "target", "instance_name": "db-vm", "target_pool": "fast-zfs", "dry_run": false,
+			"host_id": "target", "instance_name": "db-vm", "target_pool": "fast-zfs", "target_cluster_member": "b", "dry_run": false,
 		})
 		if rExec.Code != http.StatusAccepted {
 			t.Fatalf("expected 202 Accepted for storage vMotion, got %d %s", rExec.Code, rExec.Body.String())
+		}
+		awaitStorageTask(t, c, rExec.Body.Bytes())
+		if !verified.Load() {
+			t.Fatal("missing destination verification")
 		}
 		if movedPool.Load() != "fast-zfs" || !movedLive.Load() {
 			t.Fatalf("expected Incus storage migration pool=fast-zfs live=true, got pool=%v live=%v", movedPool.Load(), movedLive.Load())
@@ -200,7 +235,13 @@ func TestV060EpicsE2E(t *testing.T) {
 			case r.URL.Path == "/1.0/storage-pools/pool-free/resources":
 				io.WriteString(w, `{"type":"sync","metadata":{"space":{"used":15000000000,"total":100000000000}}}`)
 			case r.URL.Path == "/1.0/instances":
-				io.WriteString(w, `{"type":"sync","metadata":[{"name":"vm-hot","type":"virtual-machine","status":"Running","project":"default","expanded_devices":{"root":{"type":"disk","path":"/","pool":"pool-full"}}}]}`)
+				io.WriteString(w, `{"type":"sync","metadata":[{"name":"vm-hot","type":"virtual-machine","status":"Stopped","project":"default","expanded_devices":{"root":{"type":"disk","path":"/","pool":"pool-full"}}}]}`)
+			case r.URL.Path == "/1.0/instances/vm-hot" && r.Method == "GET":
+				pool := "pool-full"
+				if evacuated.Load() > 0 {
+					pool = "pool-free"
+				}
+				io.WriteString(w, `{"type":"sync","metadata":{"name":"vm-hot","type":"virtual-machine","status":"Stopped","project":"default","expanded_devices":{"root":{"type":"disk","path":"/","pool":"`+pool+`","size":"1GiB"}}}}`)
 			case r.URL.Path == "/1.0/instances/vm-hot" && r.Method == "POST":
 				evacuated.Add(1)
 				w.WriteHeader(202)
@@ -230,9 +271,34 @@ func TestV060EpicsE2E(t *testing.T) {
 		ev := c.call(t, "POST", "ops/storage-drs/evacuate-pool", map[string]any{
 			"host_id": "target", "source_pool": "pool-full", "dry_run": false,
 		})
-		parityOK(t, ev)
+		if ev.Code != 202 {
+			t.Fatal(ev.Body.String())
+		}
+		awaitStorageTask(t, c, ev.Body.Bytes())
 		if evacuated.Load() != 1 || !strings.Contains(ev.Body.String(), `"target_pool":"pool-free"`) {
 			t.Fatalf("expected 1 evacuated workload to pool-free, got count=%d body=%s", evacuated.Load(), ev.Body.String())
 		}
 	})
+}
+
+func awaitStorageTask(t *testing.T, c parityClient, b []byte) {
+	t.Helper()
+	var reply struct{ Task TaskRecord }
+	if err := json.Unmarshal(b, &reply); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		var status, msg string
+		if err := c.s.db.QueryRow("SELECT status,COALESCE(error_message,'') FROM tasks WHERE id=?", reply.Task.ID).Scan(&status, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if status == "succeeded" {
+			return
+		}
+		if status != "running" {
+			t.Fatal(status, msg)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("storage operation timeout")
 }

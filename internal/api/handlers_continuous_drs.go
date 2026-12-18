@@ -398,6 +398,9 @@ func (s *Server) runContinuousDRSCycle(ctx context.Context, trigger string) (drs
 				if cfg.AutomationLevel == "fully_automated" {
 					// Execute real intra-cluster migration using target member's Incus server_name
 					if conn, _, cErr := s.collector.GetConnector(ctx, maxH.id); cErr == nil {
+						if !s.isControlPlaneLeader() {
+							return drsHistoryRecord{}, fmt.Errorf("lost leadership")
+						}
 						op, mErr := conn.MigrateInstanceIntraCluster(ctx, proj, inst.Name, minH.serverName, "", "", useLive, false)
 						if mErr == nil {
 							if wErr := waitAndVerifyOperation(ctx, conn, op); wErr == nil {
@@ -512,13 +515,13 @@ func (s *Server) handleListDRSHistory(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	var req struct {
-		SourceHostID       string `json:"source_host_id"`
-		TargetHostID       string `json:"target_host_id"`
+		SourceHostID        string `json:"source_host_id"`
+		TargetHostID        string `json:"target_host_id"`
 		TargetClusterMember string `json:"target_cluster_member"`
-		Project            string `json:"project"`
-		InstanceName       string `json:"instance_name"`
-		EnableStateful     bool   `json:"enable_stateful"`
-		DryRun             bool   `json:"dry_run"`
+		Project             string `json:"project"`
+		InstanceName        string `json:"instance_name"`
+		EnableStateful      bool   `json:"enable_stateful"`
+		DryRun              bool   `json:"dry_run"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -814,7 +817,18 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	task, _ := s.tasks.Create(r.Context(), req.SourceHostID, actor, "instance.live_vmotion", req.Project, "instance", req.InstanceName)
+	task, taskErr := s.tasks.Create(r.Context(), req.SourceHostID, actor, "instance.live_vmotion", req.Project, "instance", req.InstanceName)
+	if taskErr != nil {
+		releaseSlot()
+		writeError(w, 500, taskErr.Error())
+		return
+	}
+	if !s.isControlPlaneLeader() {
+		releaseSlot()
+		s.tasks.Complete(r.Context(), task.ID, "", "failed", "lost leadership")
+		writeError(w, 503, "lost leadership")
+		return
+	}
 	op, err := conn.MigrateInstanceIntraCluster(r.Context(), req.Project, req.InstanceName, targetMember, "", "", true, false)
 	if err != nil {
 		releaseSlot()

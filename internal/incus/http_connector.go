@@ -977,6 +977,11 @@ func (c *HTTPConnector) OpenExecWebSockets(ctx context.Context, project, name st
 }
 
 func (c *HTTPConnector) ListStoragePools(ctx context.Context) ([]StoragePool, error) {
+	return c.StoragePoolsOn(ctx, "")
+}
+
+// StoragePoolsOn obtains pool capacity from the actual destination member.
+func (c *HTTPConnector) StoragePoolsOn(ctx context.Context, member string) ([]StoragePool, error) {
 	var pools []StoragePool
 	if _, _, err := c.doJSON(ctx, http.MethodGet, "/1.0/storage-pools?recursion=1", nil, "", &pools); err != nil {
 		return nil, err
@@ -989,6 +994,9 @@ func (c *HTTPConnector) ListStoragePools(ctx context.Context) ([]StoragePool, er
 			} `json:"space"`
 		}
 		p := fmt.Sprintf("/1.0/storage-pools/%s/resources", url.PathEscape(pools[i].Name))
+		if member != "" {
+			p += "?target=" + url.QueryEscape(member)
+		}
 		if _, _, err := c.doJSON(ctx, http.MethodGet, p, nil, "", &res); err == nil && res.Space.Total > 0 {
 			u, tot := res.Space.Used, res.Space.Total
 			pools[i].SpaceUsed = &u
@@ -1424,9 +1432,9 @@ func (c *HTTPConnector) CreateInstanceBackup(ctx context.Context, project, name,
 		p += "?project=" + url.QueryEscape(project)
 	}
 	body := map[string]any{
-		"name":              backupName,
-		"instance_only":     instanceOnly,
-		"optimized_storage": optimized,
+		"name":                  backupName,
+		"instance_only":         instanceOnly,
+		"optimized_storage":     optimized,
 		"compression_algorithm": "gzip",
 	}
 	_, op, err := c.doJSON(ctx, http.MethodPost, p, body, "", nil)
@@ -1865,4 +1873,13 @@ func (c *HTTPConnector) RebuildInstance(ctx context.Context, project, name, remo
 	p := fmt.Sprintf("/1.0/instances/%s/rebuild?project=%s", url.PathEscape(name), url.QueryEscape(project))
 	_, op, err := c.doJSON(ctx, http.MethodPost, p, body, "", nil)
 	return op, err
+}
+
+func RootDiskSize(inst *Instance) int64 {
+	var usage int64
+	if inst.State != nil {
+		usage = int64(inst.State.Disk["root"].Usage)
+	}
+	quota, _ := parseSizeBytes(inst.ExpandedDevices["root"]["size"])
+	return max(usage, quota)
 }

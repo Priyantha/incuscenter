@@ -32,21 +32,22 @@ import (
 
 // Server wires HTTP routes for the REST API and embedded frontend.
 type Server struct {
-	db        *sql.DB
-	vault     *crypto.Vault
-	authSvc   *auth.Service
-	collector *collector.Manager
-	tasks     *TaskStore
-	ociClient *oci.Client
-	alertEval *alerts.Evaluator
-	repl      *migrate.ReplicationScheduler
-	sysBackup *sysbackup.Manager
-	notif     *notifications.Engine
-	billing   *billing.Engine
-	fed       *federation.Engine
-	haCoord   *ha.Coordinator
-	devOrigin string
-	staticFS  fs.FS
+	db          *sql.DB
+	vault       *crypto.Vault
+	authSvc     *auth.Service
+	collector   *collector.Manager
+	tasks       *TaskStore
+	ociClient   *oci.Client
+	alertEval   *alerts.Evaluator
+	repl        *migrate.ReplicationScheduler
+	sysBackup   *sysbackup.Manager
+	notif       *notifications.Engine
+	billing     *billing.Engine
+	fed         *federation.Engine
+	haCoord     *ha.Coordinator
+	controlSlot *ha.Slot
+	devOrigin   string
+	staticFS    fs.FS
 }
 
 // NewServer constructs an API Server.
@@ -549,6 +550,9 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		}
 		if r.Body != nil && !allowsLargeBody(r.URL.Path) {
 			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
+		if !s.allowControlRequest(w, r) {
+			return
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -1361,17 +1365,17 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // ReconcileInterruptedTasks resolves any tasks left in 'pending' or 'running' state after a control-plane restart
 // by querying their Incus operation_id for a real terminal status, or marking them 'unknown' if orphaned.
 func (s *Server) ReconcileInterruptedTasks(ctx context.Context) int {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, host_id, COALESCE(operation_id, '') FROM tasks WHERE status IN ('pending', 'running')`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, host_id, COALESCE(operation_id, ''),action FROM tasks WHERE status IN ('pending', 'running')`)
 	if err != nil {
 		return 0
 	}
 	type pendingTask struct {
-		id, hostID, opID string
+		id, hostID, opID, action string
 	}
 	var list []pendingTask
 	for rows.Next() {
 		var pt pendingTask
-		if rows.Scan(&pt.id, &pt.hostID, &pt.opID) == nil {
+		if rows.Scan(&pt.id, &pt.hostID, &pt.opID, &pt.action) == nil {
 			list = append(list, pt)
 		}
 	}
@@ -1379,6 +1383,11 @@ func (s *Server) ReconcileInterruptedTasks(ctx context.Context) int {
 
 	reconciled := 0
 	for _, pt := range list {
+		if pt.action == "instance.storage_vmotion" {
+			s.tasks.Complete(ctx, pt.id, pt.opID, "unknown", "interrupted storage move: verify pool, member and guest state before retrying")
+			reconciled++
+			continue
+		}
 		if pt.opID == "" {
 			s.tasks.Complete(ctx, pt.id, "", "unknown", "interrupted by control-plane restart before Incus operation ID was recorded")
 			reconciled++

@@ -32,7 +32,11 @@ func main() {
 	dbDSNFlag := flag.String("db-dsn", "", "PostgreSQL connection URI when --db-driver=postgres (overrides INCUSCENTER_DB_DSN)")
 	demoFlag := flag.Bool("demo", false, "Seed simulated demo hosts on startup (overrides INCUSCENTER_DEMO, default false)")
 	demoOSFlag := flag.String("demo-os", "", "Simulated OS for demo hosts: ubuntu, debian, or incusos (overrides INCUSCENTER_DEMO_OS)")
+	mode := flag.String("control-plane", os.Getenv("INCUSCENTER_CONTROL_PLANE"), "standalone (default) or active_standby")
 	flag.Parse()
+	if *mode == "" {
+		*mode = "standalone"
+	}
 
 	visited := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) {
@@ -62,6 +66,11 @@ func main() {
 		cfg.DemoOS = *demoOSFlag
 	}
 
+	slot, err := ha.AcquireSlot(context.Background(), *mode, cfg.DBDriver, cfg.DBPath, cfg.DBDSN)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer slot.Close()
 	sqlDB, err := db.OpenWithDriver(cfg.DBDriver, cfg.DBPath, cfg.DBDSN)
 	if err != nil {
 		log.Fatalf("open database: %v", err)
@@ -77,9 +86,30 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var haCoord *ha.Coordinator
+	if *mode == "active_standby" {
+		haCoord = ha.NewCoordinator(sqlDB, os.Getenv("INCUSCENTER_NODE_ID"), os.Getenv("INCUSCENTER_PUBLIC_URL"), api.BuildVersion, cfg.DBDriver, 15*time.Second)
+		haCoord.Start(ctx)
+	}
+	go func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if !slot.Valid() {
+					log.Print("lost control-plane slot")
+					stop()
+					return
+				}
+			}
+		}
+	}()
 
 	// Optional non-interactive admin bootstrap via environment variables.
-	if cfg.BootstrapAdmin != "" && cfg.BootstrapPass != "" {
+	if (haCoord == nil || haCoord.IsLeader()) && cfg.BootstrapAdmin != "" && cfg.BootstrapPass != "" {
 		if has, err := authSvc.HasUsers(ctx); err == nil && !has {
 			if _, err := authSvc.CreateUser(ctx, cfg.BootstrapAdmin, "Administrator", cfg.BootstrapPass, auth.RoleAdmin); err != nil {
 				log.Printf("bootstrap admin warning: %v", err)
@@ -91,7 +121,7 @@ func main() {
 
 	col := collector.NewManager(sqlDB, vault, cfg.PollInterval, cfg.MetricRetention)
 	col.SetDemoOS(cfg.DemoOS)
-	if cfg.EnableDemoSeed {
+	if (haCoord == nil || haCoord.IsLeader()) && cfg.EnableDemoSeed {
 		if err := col.SeedDemoHosts(ctx); err != nil {
 			log.Printf("seed demo hosts warning: %v", err)
 		}
@@ -102,39 +132,16 @@ func main() {
 		log.Printf("seed alert rules warning: %v", err)
 	}
 
-	go col.Start(ctx)
-	go func() {
-		ticker := time.NewTicker(cfg.PollInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if snaps, err := col.GetAllSnapshots(ctx); err == nil {
-					alertEval.Evaluate(ctx, snaps)
-				}
-			}
-		}
-	}()
-
 	replSched := migrate.NewReplicationScheduler(sqlDB, col)
-	go replSched.Start(ctx)
 
 	sysBackupMgr := sysbackup.NewManager(sqlDB, vault)
-	go sysBackupMgr.Start(ctx)
 
 	apiSrv := api.NewServer(sqlDB, vault, authSvc, col, alertEval, replSched, sysBackupMgr, cfg.StaticDevOrigin, web.DistFS())
-	haCoord := ha.NewCoordinator(sqlDB, os.Getenv("INCUSCENTER_NODE_ID"), os.Getenv("INCUSCENTER_PUBLIC_URL"), api.BuildVersion, cfg.DBDriver, 15*time.Second)
-	haCoord.Start(ctx)
+	apiSrv.SetControlSlot(slot)
 	apiSrv.SetHACoordinator(haCoord)
-	go apiSrv.ReconcileInterruptedTasks(ctx)
-	apiSrv.StartContinuousDRS(ctx)
-	apiSrv.StartStorageDRS(ctx)
+
 	notifEng := apiSrv.NotifEngine()
-	go notifEng.Start(ctx)
-	go apiSrv.BillingEngine().Start(ctx, col.GetAllSnapshots)
-	go apiSrv.FederationEngine().Start(ctx, apiSrv.BuildLocalManifest)
+
 	alertEval.SetOnAlert(func(cbCtx context.Context, ev alerts.Event) {
 		cat := "alerts"
 		if ev.RuleID == "rule-host-down" {
@@ -157,6 +164,37 @@ func main() {
 			ResourceName: ev.TargetName,
 		})
 	})
+	startWorkers := func(ctx context.Context) {
+		go col.Start(ctx)
+		go func() {
+			ticker := time.NewTicker(cfg.PollInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if snaps, err := col.GetAllSnapshots(ctx); err == nil {
+						alertEval.Evaluate(ctx, snaps)
+					}
+				}
+			}
+		}()
+
+		go replSched.Start(ctx)
+		go sysBackupMgr.Start(ctx)
+		go apiSrv.ReconcileInterruptedTasks(ctx)
+		apiSrv.StartContinuousDRS(ctx)
+		apiSrv.StartStorageDRS(ctx)
+		go notifEng.Start(ctx)
+		go apiSrv.BillingEngine().Start(ctx, col.GetAllSnapshots)
+		go apiSrv.FederationEngine().Start(ctx, apiSrv.BuildLocalManifest)
+	}
+	if haCoord == nil {
+		startWorkers(ctx)
+	} else {
+		go haCoord.RunWorkers(ctx, startWorkers)
+	}
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           apiSrv.Handler(),

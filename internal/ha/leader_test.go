@@ -17,8 +17,8 @@ func TestControlPlaneHALeaderElectionAndFailover(t *testing.T) {
 	defer conn.Close()
 
 	ctx := context.Background()
-	nodeA := NewCoordinator(conn, "cp-node-a", "https://cp-a.example.com", "v0.6.0", "postgres", 3*time.Second)
-	nodeB := NewCoordinator(conn, "cp-node-b", "https://cp-b.example.com", "v0.6.0", "postgres", 3*time.Second)
+	nodeA := NewCoordinator(conn, "cp-node-a", "https://cp-a.example.com", "v0.6.0", "sqlite", 3*time.Second)
+	nodeB := NewCoordinator(conn, "cp-node-b", "https://cp-b.example.com", "v0.6.0", "sqlite", 3*time.Second)
 
 	// 1. Node A acquires initial leadership (epoch 1); Node B remains standby.
 	isLeaderA, err := nodeA.TryAcquireOrRenew(ctx)
@@ -59,7 +59,57 @@ func TestControlPlaneHALeaderElectionAndFailover(t *testing.T) {
 	}
 
 	snap := nodeA.Status(ctx)
-	if !snap.IsLeader || len(snap.Peers) != 2 || !snap.MultiNodeCapable {
+	if !snap.IsLeader || len(snap.Peers) != 2 || snap.MultiNodeCapable {
 		t.Fatalf("unexpected HA status snapshot: %+v", snap)
+	}
+}
+
+func TestSingletonLifecycle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "control.db")
+	ctx := context.Background()
+	if s, err := AcquireSlot(ctx, "active_standby", "sqlite", path, ""); err == nil {
+		s.Close()
+		t.Fatal("HA on SQLite")
+	}
+	a, err := AcquireSlot(ctx, "standalone", "sqlite", path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := AcquireSlot(ctx, "standalone", "sqlite", path, ""); err == nil {
+		b.Close()
+		t.Fatal("duplicate standalone")
+	}
+	a.Close()
+	if a.Valid() {
+		t.Fatal("closed slot valid")
+	}
+	b, err := AcquireSlot(ctx, "standalone", "sqlite", path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+}
+func TestLeadershipFailsClosed(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "control.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	a := NewCoordinator(d, "a", "", "", "sqlite", 3*time.Second)
+	b := NewCoordinator(d, "b", "", "", "sqlite", 3*time.Second)
+	if ok, e := a.TryAcquireOrRenew(ctx); !ok {
+		t.Fatal(e)
+	}
+	if err := b.StepDown(ctx); err == nil {
+		t.Fatal("non-holder stepped down")
+	}
+	if ok, e := b.TryAcquireOrRenew(ctx); ok || e != nil {
+		t.Fatal("lease stolen", e)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if a.IsLeader() || a.Status(ctx).IsLeader {
+		t.Fatal("leader despite DB loss")
 	}
 }

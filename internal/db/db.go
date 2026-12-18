@@ -1211,7 +1211,15 @@ var schemaMigrations = []SchemaMigration{
 			return nil
 		},
 	},
+	{Version: 5, Name: "0005_storage_moves", Apply: func(conn *sql.DB) error { _, err := conn.Exec(migration0005SQL); return err }},
 }
+
+const migration0005SQL = `
+CREATE TABLE IF NOT EXISTS storage_moves (
+ workload TEXT PRIMARY KEY, source_path TEXT NOT NULL, target_path TEXT NOT NULL,
+ owner TEXT NOT NULL, reserved_bytes BIGINT NOT NULL, expires_at BIGINT NOT NULL, completed_at BIGINT NOT NULL DEFAULT 0
+);
+`
 
 const migration0004SQL = `
 CREATE TABLE IF NOT EXISTS ha_control_plane_leases (

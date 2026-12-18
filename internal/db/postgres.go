@@ -59,7 +59,17 @@ func OpenPostgres(dsn string) (*sql.DB, error) {
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
 
-	if err := migratePostgres(conn); err != nil {
+	// Serialize schema initialization when several HA nodes boot together.
+	guard, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if _, err = guard.ExecContext(ctx, "SELECT pg_advisory_xact_lock(49632304)"); err == nil {
+		err = migratePostgres(conn)
+	}
+	_ = guard.Rollback()
+	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("migrate postgres: %w", err)
 	}
@@ -178,6 +188,14 @@ func migratePostgres(conn *sql.DB) error {
 		}
 		if _, err := conn.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, 4, "0004_v0_6_ha_resource_pools_sdrs"); err != nil {
 			return fmt.Errorf("record postgres migration 4: %w", err)
+		}
+	}
+	if !applied[5] {
+		if _, err := conn.Exec(TranslateSchemaToPostgres(migration0005SQL)); err != nil {
+			return err
+		}
+		if _, err := conn.Exec("INSERT INTO schema_migrations (version,name) VALUES (?,?)", 5, "0005_storage_moves"); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -393,3 +411,5 @@ func (c *pgCompatConn) IsValid() bool {
 	}
 	return true
 }
+
+func IsPostgres(conn *sql.DB) bool { _, ok := conn.Driver().(*pgCompatDriver); return ok }
