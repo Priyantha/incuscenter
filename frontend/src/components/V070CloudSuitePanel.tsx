@@ -315,7 +315,24 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Microsegmentation ACLs & Path Reachability Verifier</h3>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Microsegmentation ACLs & Path Reachability Verifier</h3>
+              {selectedVpc && canOperate && (
+                <button
+                  onClick={async () => {
+                    setErr(''); setMsg('');
+                    try {
+                      const r = await reqJSON<{ acl_name: string; ingress_count: number; egress_count: number }>(`/api/v1/sdn/vpcs/${selectedVpc}/acls/sync-ovn`, { method: 'POST' });
+                      setMsg(`Synced ${r.ingress_count} ingress & ${r.egress_count} egress rules to Incus OVN ACL ${r.acl_name}.`);
+                      loadSDN();
+                    } catch (e) { setErr(e instanceof Error ? e.message : 'OVN ACL sync failed'); }
+                  }}
+                  className="px-2.5 py-1 rounded bg-teal-700 text-white text-[11px] font-semibold cursor-pointer"
+                >
+                  Sync ACLs to OVN
+                </button>
+              )}
+            </div>
             {selectedVpc && canOperate && (
               <div className="grid grid-cols-3 gap-2 text-xs">
                 <input placeholder="Rule name" value={aclForm.name} onChange={(e) => setAclForm({ ...aclForm, name: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />

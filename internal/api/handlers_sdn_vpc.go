@@ -2,6 +2,7 @@ package api
 
 import (
 	"crypto/rand"
+	"context"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -13,7 +14,13 @@ import (
 	"time"
 
 	"incuscenter/internal/auth"
+	"incuscenter/internal/incus"
 )
+
+type ovnPeerConnector interface {
+	CreateNetworkPeer(ctx context.Context, network string, peer incus.NetworkPeer) error
+	DeleteNetworkPeer(ctx context.Context, network, peerName string) error
+}
 
 func v07RandomHex(nBytes int) string {
 	b := make([]byte, nBytes)
@@ -102,6 +109,7 @@ func (s *Server) registerSDNVPCRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/v1/sdn/vpcs/{id}/acls", s.authSvc.RequireRole(auth.RoleViewer, s.handleListSDNACL))
 	mux.HandleFunc("POST /api/v1/sdn/vpcs/{id}/acls", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateSDNACL))
+	mux.HandleFunc("POST /api/v1/sdn/vpcs/{id}/acls/sync-ovn", s.authSvc.RequireRole(auth.RoleOperator, s.handleSyncSDNACLToOVN))
 	mux.HandleFunc("DELETE /api/v1/sdn/vpcs/{id}/acls/{ruleId}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteSDNACL))
 
 	mux.HandleFunc("POST /api/v1/sdn/vpcs/verify-path", s.authSvc.RequireRole(auth.RoleViewer, s.handleVerifySDNPath))
@@ -371,6 +379,7 @@ func (s *Server) handleCreateSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 		Direction    string   `json:"direction"`
 		AllowedCIDRs []string `json:"allowed_cidrs"`
 		Action       string   `json:"action"`
+		SyncOVN      bool     `json:"sync_ovn"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -399,13 +408,13 @@ func (s *Server) handleCreateSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	var srcName, srcV4, srcV6 string
-	if err := s.db.QueryRow(`SELECT name, ipv4_cidr, ipv6_cidr FROM sdn_vpcs WHERE id = ?`, req.SourceVPCID).Scan(&srcName, &srcV4, &srcV6); err != nil {
+	var srcName, srcHost, srcProj, srcOVN, srcV4, srcV6 string
+	if err := s.db.QueryRow(`SELECT name, host_id, project, ovn_network, ipv4_cidr, ipv6_cidr FROM sdn_vpcs WHERE id = ?`, req.SourceVPCID).Scan(&srcName, &srcHost, &srcProj, &srcOVN, &srcV4, &srcV6); err != nil {
 		writeError(w, http.StatusNotFound, "source VPC not found")
 		return
 	}
-	var dstName, dstV4, dstV6 string
-	if err := s.db.QueryRow(`SELECT name, ipv4_cidr, ipv6_cidr FROM sdn_vpcs WHERE id = ?`, req.TargetVPCID).Scan(&dstName, &dstV4, &dstV6); err != nil {
+	var dstName, dstHost, dstProj, dstOVN, dstV4, dstV6 string
+	if err := s.db.QueryRow(`SELECT name, host_id, project, ovn_network, ipv4_cidr, ipv6_cidr FROM sdn_vpcs WHERE id = ?`, req.TargetVPCID).Scan(&dstName, &dstHost, &dstProj, &dstOVN, &dstV4, &dstV6); err != nil {
 		writeError(w, http.StatusNotFound, "target VPC not found")
 		return
 	}
@@ -445,10 +454,57 @@ func (s *Server) handleCreateSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 
 	id := "peer-" + v07RandomHex(6)
 	now := time.Now().UTC().Format(time.RFC3339)
+	peerStatus := "policy_only"
+
+	if req.SyncOVN {
+		if req.Action != "allow" {
+			writeError(w, http.StatusBadRequest, "sync_ovn is only supported for allow peerings")
+			return
+		}
+		if srcHost != dstHost || srcOVN == "" || dstOVN == "" {
+			writeError(w, http.StatusBadRequest, "sync_ovn requires both VPCs to have OVN networks on the same host")
+			return
+		}
+		conn, _, err := s.collector.GetConnector(r.Context(), srcHost)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "host connector unavailable for OVN peering: "+err.Error())
+			return
+		}
+		pConn, ok := conn.(ovnPeerConnector)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "host connector does not support OVN network peering")
+			return
+		}
+		fwdName := id + "-fwd"
+		if err := pConn.CreateNetworkPeer(r.Context(), srcOVN, incus.NetworkPeer{
+			Name:          fwdName,
+			Description:   fmt.Sprintf("IncusCenter VPC peering %s -> %s", srcName, dstName),
+			TargetProject: dstProj,
+			TargetNetwork: dstOVN,
+		}); err != nil {
+			writeError(w, http.StatusBadGateway, "failed to create OVN network peer: "+err.Error())
+			return
+		}
+		if req.Direction == "bidirectional" {
+			revName := id + "-rev"
+			if err := pConn.CreateNetworkPeer(r.Context(), dstOVN, incus.NetworkPeer{
+				Name:          revName,
+				Description:   fmt.Sprintf("IncusCenter VPC peering %s -> %s", dstName, srcName),
+				TargetProject: srcProj,
+				TargetNetwork: srcOVN,
+			}); err != nil {
+				_ = pConn.DeleteNetworkPeer(r.Context(), srcOVN, fwdName)
+				writeError(w, http.StatusBadGateway, "failed to create reverse OVN network peer (rolled back forward peer): "+err.Error())
+				return
+			}
+		}
+		peerStatus = "ovn_synced"
+	}
+
 	if _, err := s.db.Exec(`
 		INSERT INTO sdn_vpc_peerings (id, source_vpc_id, target_vpc_id, direction, allowed_cidrs, action, status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
-	`, id, req.SourceVPCID, req.TargetVPCID, req.Direction, string(cidrsJSON), req.Action, now); err != nil {
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, req.SourceVPCID, req.TargetVPCID, req.Direction, string(cidrsJSON), req.Action, peerStatus, now); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			writeError(w, http.StatusConflict, "peering between these VPCs already exists")
 			return
@@ -462,7 +518,7 @@ func (s *Server) handleCreateSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 	}
 
 	u := auth.UserFromContext(r.Context())
-	s.authSvc.RecordAudit(r.Context(), u, "sdn.vpc.peering.create", "sdn_vpc_peering", id, "success", map[string]any{"source": srcName, "target": dstName, "action": req.Action, "direction": req.Direction})
+	s.authSvc.RecordAudit(r.Context(), u, "sdn.vpc.peering.create", "sdn_vpc_peering", id, "success", map[string]any{"source": srcName, "target": dstName, "action": req.Action, "direction": req.Direction, "status": peerStatus})
 	writeJSON(w, http.StatusCreated, SDNVPCPeering{
 		ID:            id,
 		SourceVPCID:   req.SourceVPCID,
@@ -472,21 +528,45 @@ func (s *Server) handleCreateSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 		Direction:     req.Direction,
 		AllowedCIDRs:  cleanCIDRs,
 		Action:        req.Action,
-		Status:        "active",
+		Status:        peerStatus,
 		CreatedAt:     now,
 	})
 }
 
 func (s *Server) handleDeleteSDNVPCPeering(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var srcID, dstID string
-	if err := s.db.QueryRow(`SELECT source_vpc_id, target_vpc_id FROM sdn_vpc_peerings WHERE id = ?`, id).Scan(&srcID, &dstID); err != nil {
+	var srcID, dstID, dir, status string
+	if err := s.db.QueryRow(`SELECT source_vpc_id, target_vpc_id, direction, status FROM sdn_vpc_peerings WHERE id = ?`, id).Scan(&srcID, &dstID, &dir, &status); err != nil {
 		if err == sql.ErrNoRows {
 			writeError(w, http.StatusNotFound, "peering not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if r.URL.Query().Get("sync_ovn") == "true" || status == "ovn_synced" {
+		var srcHost, srcOVN, dstOVN string
+		_ = s.db.QueryRow(`SELECT host_id, ovn_network FROM sdn_vpcs WHERE id = ?`, srcID).Scan(&srcHost, &srcOVN)
+		_ = s.db.QueryRow(`SELECT ovn_network FROM sdn_vpcs WHERE id = ?`, dstID).Scan(&dstOVN)
+		if srcHost != "" && srcOVN != "" {
+			conn, _, err := s.collector.GetConnector(r.Context(), srcHost)
+			if err != nil {
+				writeError(w, http.StatusBadGateway, "host connector unavailable to delete OVN peer: "+err.Error())
+				return
+			}
+			if pConn, ok := conn.(ovnPeerConnector); ok {
+				if err := pConn.DeleteNetworkPeer(r.Context(), srcOVN, id+"-fwd"); err != nil {
+					writeError(w, http.StatusBadGateway, "failed to delete forward OVN peer: "+err.Error())
+					return
+				}
+				if dir == "bidirectional" && dstOVN != "" {
+					if err := pConn.DeleteNetworkPeer(r.Context(), dstOVN, id+"-rev"); err != nil {
+						writeError(w, http.StatusBadGateway, "failed to delete reverse OVN peer: "+err.Error())
+						return
+					}
+				}
+			}
+		}
 	}
 	if _, err := s.db.Exec(`DELETE FROM sdn_vpc_peerings WHERE id = ?`, id); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -664,6 +744,99 @@ func (s *Server) handleDeleteSDNACL(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	s.authSvc.RecordAudit(r.Context(), u, "sdn.acl.delete", "sdn_acl_rule", ruleID, "success", map[string]any{"vpc_id": vpcID})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": ruleID})
+}
+
+// handleSyncSDNACLToOVN translates enabled VPC ACL rules into a real Incus NetworkACL
+// (ic-<vpcID>) and pushes it to the host's Incus daemon.
+func (s *Server) handleSyncSDNACLToOVN(w http.ResponseWriter, r *http.Request) {
+	vpcID := r.PathValue("id")
+	var vpcName, hostID string
+	if err := s.db.QueryRow(`SELECT name, host_id FROM sdn_vpcs WHERE id = ?`, vpcID).Scan(&vpcName, &hostID); err != nil {
+		if err == sql.ErrNoRows {
+			writeError(w, http.StatusNotFound, "VPC not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "host connector unavailable: "+err.Error())
+		return
+	}
+
+	rows, err := s.db.Query(`
+		SELECT name, direction, action, protocol, source_cidr, destination_cidr, port_range, description
+		FROM sdn_acl_rules
+		WHERE vpc_id = ? AND enabled = 1
+		ORDER BY priority ASC, created_at ASC
+	`, vpcID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	ingress := make([]map[string]any, 0)
+	egress := make([]map[string]any, 0)
+	for rows.Next() {
+		var rName, dir, action, proto, srcCIDR, dstCIDR, portRange, desc string
+		if rows.Scan(&rName, &dir, &action, &proto, &srcCIDR, &dstCIDR, &portRange, &desc) != nil {
+			continue
+		}
+		entry := map[string]any{
+			"action":      action,
+			"state":       "enabled",
+			"description": rName,
+		}
+		if desc != "" {
+			entry["description"] = rName + ": " + desc
+		}
+		if proto != "" && proto != "any" {
+			entry["protocol"] = proto
+		}
+		if srcCIDR != "" && srcCIDR != "0.0.0.0/0" {
+			entry["source"] = srcCIDR
+		}
+		if dstCIDR != "" && dstCIDR != "0.0.0.0/0" {
+			entry["destination"] = dstCIDR
+		}
+		if portRange != "" {
+			entry["destination_port"] = portRange
+		}
+		if dir == "egress" {
+			egress = append(egress, entry)
+		} else {
+			ingress = append(ingress, entry)
+		}
+	}
+
+	aclName := "ic-" + vpcID
+	// Replace existing ACL definition in Incus.
+	_ = conn.DeleteNetworkACL(r.Context(), aclName)
+	acl := incus.NetworkACL{
+		Name:        aclName,
+		Description: fmt.Sprintf("IncusCenter microsegmentation ACL for VPC %s", vpcName),
+		Ingress:     ingress,
+		Egress:      egress,
+	}
+	if err := conn.CreateNetworkACL(r.Context(), acl); err != nil {
+		writeError(w, http.StatusBadGateway, "failed to sync NetworkACL to Incus OVN: "+err.Error())
+		return
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, _ = s.db.Exec(`UPDATE sdn_vpcs SET status = 'ovn_synced', updated_at = ? WHERE id = ?`, now, vpcID)
+
+	u := auth.UserFromContext(r.Context())
+	s.authSvc.RecordAudit(r.Context(), u, "sdn.acl.sync_ovn", "sdn_vpc", vpcID, "success", map[string]any{"acl_name": aclName, "ingress": len(ingress), "egress": len(egress)})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ovn_synced",
+		"acl_name":      aclName,
+		"ingress_count": len(ingress),
+		"egress_count":  len(egress),
+	})
 }
 
 // handleVerifySDNPath evaluates cross-VPC peering policies and egress/ingress microsegmentation ACLs

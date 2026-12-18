@@ -19,6 +19,9 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 	createdVMs := map[string]bool{}
 	createdNetworks := map[string]string{} // name -> type
 	deletedNetworks := []string{}
+	createdPeers := []string{}
+	deletedPeers := []string{}
+	createdACLs := map[string]int{} // aclName -> ingress count
 	k3sYamlReady := false
 	failDeleteName := ""
 	failExecName := ""
@@ -55,6 +58,28 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 				"id": opID, "status": "Success", "status_code": 200,
 				"metadata": map[string]any{"return": 0},
 			}})
+		case r.Method == "POST" && strings.HasSuffix(p, "/peers"):
+			netName := strings.TrimSuffix(strings.TrimPrefix(p, "/1.0/networks/"), "/peers")
+			var body struct {
+				Name          string `json:"name"`
+				TargetNetwork string `json:"target_network"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdPeers = append(createdPeers, netName+"->"+body.TargetNetwork+":"+body.Name)
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
+		case r.Method == "DELETE" && strings.Contains(p, "/peers/"):
+			deletedPeers = append(deletedPeers, strings.TrimPrefix(p, "/1.0/networks/"))
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
+		case r.Method == "POST" && p == "/1.0/network-acls":
+			var body struct {
+				Name    string           `json:"name"`
+				Ingress []map[string]any `json:"ingress"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdACLs[body.Name] = len(body.Ingress)
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
+		case r.Method == "DELETE" && strings.HasPrefix(p, "/1.0/network-acls/"):
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
 		case r.Method == "POST" && p == "/1.0/networks":
 			var body struct {
 				Name string `json:"name"`
@@ -248,6 +273,52 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		mu.Unlock()
 		if delName != "ovn-tenant-1" {
 			t.Fatalf("expected DeleteNetwork(ovn-tenant-1), got %v", deletedNetworks)
+		}
+
+		// Sync VPC B microsegmentation ACLs to real Incus NetworkACL (/1.0/network-acls).
+		rrSyncACL := c.call(t, "POST", "sdn/vpcs/"+vpcB.ID+"/acls/sync-ovn", nil)
+		if rrSyncACL.Code != http.StatusOK {
+			t.Fatalf("sync ACL to OVN failed (%d): %s", rrSyncACL.Code, rrSyncACL.Body.String())
+		}
+		mu.Lock()
+		gotIngress := createdACLs["ic-"+vpcB.ID]
+		mu.Unlock()
+		if gotIngress != 2 {
+			t.Fatalf("expected 2 ingress rules synced to Incus NetworkACL ic-%s, got %d (%v)", vpcB.ID, gotIngress, createdACLs)
+		}
+
+		// Verify OVN peering sync (bidirectional creates forward + reverse peers, delete removes both).
+		rrV3 := c.call(t, "POST", "sdn/vpcs", map[string]any{
+			"name": "ovn-peer-a", "host_id": hostID, "ovn_network": "ovn-a", "ipv4_cidr": "10.31.0.0/24",
+		})
+		rrV4 := c.call(t, "POST", "sdn/vpcs", map[string]any{
+			"name": "ovn-peer-b", "host_id": hostID, "ovn_network": "ovn-b", "ipv4_cidr": "10.32.0.0/24",
+		})
+		var v3, v4 SDNVPC
+		_ = json.Unmarshal(rrV3.Body.Bytes(), &v3)
+		_ = json.Unmarshal(rrV4.Body.Bytes(), &v4)
+		rrSyncPeer := c.call(t, "POST", "sdn/vpcs/peerings", map[string]any{
+			"source_vpc_id": v3.ID, "target_vpc_id": v4.ID, "direction": "bidirectional", "action": "allow", "sync_ovn": true,
+		})
+		if rrSyncPeer.Code != http.StatusCreated {
+			t.Fatalf("sync OVN peering failed (%d): %s", rrSyncPeer.Code, rrSyncPeer.Body.String())
+		}
+		var syncedPeer SDNVPCPeering
+		_ = json.Unmarshal(rrSyncPeer.Body.Bytes(), &syncedPeer)
+		mu.Lock()
+		pCount := len(createdPeers)
+		mu.Unlock()
+		if syncedPeer.Status != "ovn_synced" || pCount != 2 {
+			t.Fatalf("expected 2 OVN peers (fwd+rev) and status=ovn_synced, got status=%s peers=%v", syncedPeer.Status, createdPeers)
+		}
+		if rrDelPeer := c.call(t, "DELETE", "sdn/vpcs/peerings/"+syncedPeer.ID+"?sync_ovn=true", nil); rrDelPeer.Code != http.StatusOK {
+			t.Fatalf("delete synced OVN peering failed (%d): %s", rrDelPeer.Code, rrDelPeer.Body.String())
+		}
+		mu.Lock()
+		dpCount := len(deletedPeers)
+		mu.Unlock()
+		if dpCount != 2 {
+			t.Fatalf("expected both fwd+rev OVN peers deleted, got %v", deletedPeers)
 		}
 	})
 
