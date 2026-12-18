@@ -1092,7 +1092,16 @@ func (c *HTTPConnector) ListProfiles(ctx context.Context, project string) ([]Pro
 }
 
 func (c *HTTPConnector) GetMetricsRaw(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/1.0/metrics", nil)
+	return c.GetMetricsRawForTarget(ctx, "")
+}
+
+// GetMetricsRawForTarget fetches /1.0/metrics, optionally scoped to a specific cluster member via ?target=.
+func (c *HTTPConnector) GetMetricsRawForTarget(ctx context.Context, target string) (string, error) {
+	endpoint := c.baseURL + "/1.0/metrics"
+	if t := strings.TrimSpace(target); t != "" {
+		endpoint += "?target=" + url.QueryEscape(t)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}

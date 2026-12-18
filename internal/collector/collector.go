@@ -634,7 +634,31 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 	m.mu.Unlock()
 
 	// Collect and store Prometheus metrics into SQLite.
-	if rawMetrics, err := conn.GetMetricsRaw(ctx); err == nil && rawMetrics != "" {
+	// On clustered Incus hosts, /1.0/metrics only emits metrics for the queried member unless ?target=<member> is passed.
+	var rawMetrics string
+	if len(clusterMembers) > 0 {
+		if targeter, ok := conn.(interface {
+			GetMetricsRawForTarget(context.Context, string) (string, error)
+		}); ok {
+			var sb strings.Builder
+			for _, cm := range clusterMembers {
+				if !strings.EqualFold(cm.Status, "Online") || strings.TrimSpace(cm.ServerName) == "" {
+					continue
+				}
+				if part, mErr := targeter.GetMetricsRawForTarget(ctx, cm.ServerName); mErr == nil && part != "" {
+					sb.WriteString(part)
+					sb.WriteByte('\n')
+				}
+			}
+			rawMetrics = sb.String()
+		}
+	}
+	if rawMetrics == "" {
+		if rm, err := conn.GetMetricsRaw(ctx); err == nil && rm != "" {
+			rawMetrics = rm
+		}
+	}
+	if rawMetrics != "" {
 		m.ingestMetrics(ctx, hostID, now, resources, instances, pools, rawMetrics)
 	}
 }
@@ -729,10 +753,13 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 	var hasDiskIOPS, hasDiskBPS, hasNet bool
 
 	for key, cur := range parsed {
+		inst, known := instLookup[key]
+		if len(instLookup) > 0 && !known {
+			continue
+		}
 		prev, hasPrev := prevMap[key]
 		prevMap[key] = prevCounterRecord{ts: now, snap: cur}
 
-		inst := instLookup[key]
 		kind := inst.WorkloadKind
 		if kind == "" {
 			kind = incus.WorkloadContainer

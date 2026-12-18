@@ -39,6 +39,22 @@ func ParsePrometheusMetrics(raw string) map[string]*InstanceCounterSnapshot {
 		if !ok {
 			continue
 		}
+		switch metricName {
+		case "incus_cpu_seconds_total",
+			"incus_memory_MemTotal_bytes",
+			"incus_memory_MemAvailable_bytes",
+			"incus_memory_RSS_bytes",
+			"incus_disk_reads_completed_total",
+			"incus_disk_writes_completed_total",
+			"incus_disk_read_bytes_total",
+			"incus_disk_written_bytes_total",
+			"incus_network_receive_bytes_total",
+			"incus_network_transmit_bytes_total":
+		default:
+			// Ignore non-instance host/OS metrics (e.g. node_systemd_unit_state{name="..."})
+			// so they never pollute metric_samples_instance.
+			continue
+		}
 
 		name := labels["name"]
 		if name == "" {
