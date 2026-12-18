@@ -187,7 +187,8 @@ cmd_up() {
         -c limits.cpu=4 \
         -c limits.memory=4GiB \
         -c security.secureboot=false \
-        -d root,size=55GiB,boot.priority=10
+        -d root,size=55GiB
+      incus config device set "$vm" root boot.priority=10
       incus config device set "$vm" eth0 ipv4.address="$ip"
       incus config device add "$vm" vtpm tpm
       incus config device add "$vm" boot-media disk pool="$POOL_NAME" source="$ISO_VOL" boot.priority=5

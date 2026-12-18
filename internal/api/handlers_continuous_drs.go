@@ -455,6 +455,15 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "get instance: "+err.Error())
 		return
 	}
+	if inst.Location != "" && strings.EqualFold(inst.Location, targetMember) {
+		msg := fmt.Sprintf("instance %q is already running on target member %q", req.InstanceName, targetMember)
+		if req.DryRun {
+			writeJSON(w, http.StatusOK, map[string]any{"ready": false, "stateful": strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true"), "blocker": msg})
+			return
+		}
+		writeError(w, http.StatusConflict, msg)
+		return
+	}
 	stateful := strings.EqualFold(inst.ExpandedConfig["migration.stateful"], "true")
 	var warnings []string
 	if inst.Type != "virtual-machine" {
