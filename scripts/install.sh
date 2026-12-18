@@ -72,7 +72,7 @@ curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
 echo "==> Verifying SHA-256 checksum..."
 (
   cd "$TMP_DIR"
-  grep " ${ASSET}\$" SHA256SUMS | sha256sum -c -
+  sed 's|  dist/|  |' SHA256SUMS | grep " ${ASSET}\$" | sha256sum -c -
 )
 
 if [ -f "$INSTALL_BIN" ]; then

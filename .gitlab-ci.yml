@@ -42,7 +42,7 @@ build:binary:
     - GOOS=windows GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o dist/incuscenter-windows-amd64.exe ./cmd/incuscenter
     - GOOS=darwin GOARCH=arm64 go build -ldflags="${LDFLAGS}" -o dist/incuscenter-darwin-arm64 ./cmd/incuscenter
     - GOOS=darwin GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o dist/incuscenter-darwin-amd64 ./cmd/incuscenter
-    - sha256sum dist/incuscenter-* > dist/SHA256SUMS
+    - (cd dist && sha256sum incuscenter-* > SHA256SUMS)
   artifacts:
     paths:
       - dist/
