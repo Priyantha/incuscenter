@@ -17,10 +17,13 @@ import (
 func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 	var mu sync.Mutex
 	createdVMs := map[string]bool{}
+	createdNetworks := map[string]string{} // name -> type
+	deletedNetworks := []string{}
 	k3sYamlReady := false
 	failDeleteName := ""
 	failExecName := ""
 	execCalls := []string{}
+	execCommands := map[string][]string{}
 
 	c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -52,9 +55,27 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 				"id": opID, "status": "Success", "status_code": 200,
 				"metadata": map[string]any{"return": 0},
 			}})
+		case r.Method == "POST" && p == "/1.0/networks":
+			var body struct {
+				Name string `json:"name"`
+				Type string `json:"type"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdNetworks[body.Name] = body.Type
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
+		case r.Method == "DELETE" && strings.HasPrefix(p, "/1.0/networks/"):
+			name := strings.TrimPrefix(p, "/1.0/networks/")
+			deletedNetworks = append(deletedNetworks, name)
+			delete(createdNetworks, name)
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
 		case r.Method == "POST" && strings.HasSuffix(p, "/exec"):
 			name := strings.TrimSuffix(strings.TrimPrefix(p, "/1.0/instances/"), "/exec")
+			var body struct {
+				Command []string `json:"command"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
 			execCalls = append(execCalls, name)
+			execCommands[name] = body.Command
 			if failExecName != "" && name == failExecName {
 				writeJSON(w, 202, map[string]any{"type": "async", "status_code": 100, "operation": "/1.0/operations/op-exec-fail", "metadata": map[string]any{"id": "op-exec-fail", "status": "Running"}})
 				return
@@ -197,6 +218,36 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		}).Body.Bytes(), &resOut)
 		if resOut.Allowed {
 			t.Fatalf("expected 10.20.0.200 outside allowed_cidrs dropped, got %+v", resOut)
+		}
+
+		// Verify provision_ovn passes (name=ovn_network, type="ovn") and delete_ovn=true deletes the same name.
+		rrOVN := c.call(t, "POST", "sdn/vpcs", map[string]any{
+			"name": "ovn-live", "host_id": hostID, "project": "tenant-ovn", "ovn_network": "ovn-tenant-1",
+			"ipv4_cidr": "10.30.0.0/24", "provision_ovn": true,
+		})
+		if rrOVN.Code != http.StatusCreated {
+			t.Fatalf("create OVN VPC failed (%d): %s", rrOVN.Code, rrOVN.Body.String())
+		}
+		var vpcOVN SDNVPC
+		_ = json.Unmarshal(rrOVN.Body.Bytes(), &vpcOVN)
+		mu.Lock()
+		gotType := createdNetworks["ovn-tenant-1"]
+		mu.Unlock()
+		if gotType != "ovn" {
+			t.Fatalf("expected CreateNetwork(ovn-tenant-1, type=ovn), got map=%v", createdNetworks)
+		}
+		if rrDelOVN := c.call(t, "DELETE", "sdn/vpcs/"+vpcOVN.ID+"?delete_ovn=true", nil); rrDelOVN.Code != http.StatusOK {
+			t.Fatalf("delete OVN VPC failed (%d): %s", rrDelOVN.Code, rrDelOVN.Body.String())
+		}
+		mu.Lock()
+		delCount := len(deletedNetworks)
+		delName := ""
+		if delCount > 0 {
+			delName = deletedNetworks[delCount-1]
+		}
+		mu.Unlock()
+		if delName != "ovn-tenant-1" {
+			t.Fatalf("expected DeleteNetwork(ovn-tenant-1), got %v", deletedNetworks)
 		}
 	})
 
@@ -368,14 +419,22 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		failExecName = ""
 		mu.Unlock()
 
-		// Retry upgrade -> succeeds on both nodes via real /exec!
+		// Retry upgrade -> succeeds on both nodes via real /exec with full bootstrap flags!
 		rrUpg := c.call(t, "POST", "k8s/clusters/"+cluster.ID+"/upgrade", map[string]any{"target_version": "v1.32.1+k3s1"})
 		if rrUpg.Code != http.StatusOK {
 			t.Fatalf("upgrade failed (%d): %s", rrUpg.Code, rrUpg.Body.String())
 		}
 		mu.Lock()
+		cpCmd := strings.Join(execCommands["prod-k8s-cp-1"], " ")
+		wCmd := strings.Join(execCommands["prod-k8s-w-1"], " ")
 		if len(execCalls) != 2 || execCalls[0] != "prod-k8s-cp-1" {
 			t.Fatalf("expected real in-guest /exec calls on upgrade, got %v", execCalls)
+		}
+		if !strings.Contains(cpCmd, "--cluster-init") || !strings.Contains(cpCmd, "K3S_TOKEN=") {
+			t.Fatalf("expected primary CP upgrade to preserve --cluster-init and K3S_TOKEN, got: %s", cpCmd)
+		}
+		if !strings.Contains(wCmd, "K3S_URL=") || !strings.Contains(wCmd, "K3S_TOKEN=") || !strings.Contains(wCmd, "agent") {
+			t.Fatalf("expected worker upgrade to preserve K3S_URL, K3S_TOKEN and agent, got: %s", wCmd)
 		}
 		mu.Unlock()
 

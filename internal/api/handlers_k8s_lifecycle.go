@@ -489,8 +489,8 @@ func (s *Server) handleUpgradeK8sCluster(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var name, hostID, project, currentVer string
-	if err := s.db.QueryRow(`SELECT name, host_id, project, k8s_version FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &hostID, &project, &currentVer); err != nil {
+	var name, hostID, project, currentVer, apiEndpoint, joinTokenEnc string
+	if err := s.db.QueryRow(`SELECT name, host_id, project, k8s_version, api_endpoint, join_token_enc FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &hostID, &project, &currentVer, &apiEndpoint, &joinTokenEnc); err != nil {
 		if err == sql.ErrNoRows {
 			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
 			return
@@ -501,6 +501,16 @@ func (s *Server) handleUpgradeK8sCluster(w http.ResponseWriter, r *http.Request)
 	if req.TargetVersion == currentVer {
 		writeError(w, http.StatusBadRequest, "cluster is already running "+currentVer)
 		return
+	}
+	joinTokenBytes, err := s.vault.Decrypt(joinTokenEnc)
+	if err != nil || len(joinTokenBytes) == 0 {
+		writeError(w, http.StatusInternalServerError, "failed to decrypt cluster join token for upgrade")
+		return
+	}
+	joinToken := string(joinTokenBytes)
+	cpHost := strings.TrimPrefix(strings.TrimSuffix(apiEndpoint, ":6443"), "https://")
+	if cpHost == "" {
+		cpHost = name + "-cp-1.incus"
 	}
 
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
@@ -523,19 +533,35 @@ func (s *Server) handleUpgradeK8sCluster(w http.ResponseWriter, r *http.Request)
 	nodes := s.loadK8sNodes(id)
 	upgraded := make([]string, 0, len(nodes))
 	// Rolling order: control-plane nodes first, then worker nodes. Fail-closed on first node error.
+	// Use the exact same k3s install flags as initial cloud-init bootstrap so systemd units stay intact.
+	cpIdx := 0
 	for _, role := range []string{"control-plane", "worker"} {
 		for _, n := range nodes {
 			if n.Role != role {
 				continue
 			}
-			mode := "agent"
+			var cmd []string
 			if role == "control-plane" {
-				mode = "server"
-			}
-			cmd := []string{
-				"/bin/sh", "-c",
-				"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=\"$1\" sh -s - \"$2\"",
-				"_", req.TargetVersion, mode,
+				cpIdx++
+				if cpIdx == 1 {
+					cmd = []string{
+						"/bin/sh", "-c",
+						"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=\"$1\" K3S_TOKEN=\"$2\" sh -s - server --cluster-init",
+						"_", req.TargetVersion, joinToken,
+					}
+				} else {
+					cmd = []string{
+						"/bin/sh", "-c",
+						"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=\"$1\" K3S_TOKEN=\"$2\" sh -s - server --server \"https://$3:6443\"",
+						"_", req.TargetVersion, joinToken, cpHost,
+					}
+				}
+			} else {
+				cmd = []string{
+					"/bin/sh", "-c",
+					"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=\"$1\" K3S_URL=\"https://$3:6443\" K3S_TOKEN=\"$2\" sh -s - agent",
+					"_", req.TargetVersion, joinToken, cpHost,
+				}
 			}
 			res, execErr := execConn.ExecCommandCapture(r.Context(), project, n.InstanceName, cmd)
 			if execErr != nil || res == nil || res.ReturnCode != 0 {

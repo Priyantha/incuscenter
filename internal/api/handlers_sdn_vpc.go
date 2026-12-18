@@ -253,7 +253,7 @@ func (s *Server) handleCreateSDNVPC(w http.ResponseWriter, r *http.Request) {
 			gw6 := v6Pfx.Addr().Next()
 			cfg["ipv6.address"] = fmt.Sprintf("%s/%d", gw6.String(), v6Pfx.Bits())
 		}
-		if err := conn.CreateNetwork(r.Context(), req.Project, req.OVNNetwork, "ovn", cfg); err != nil {
+		if err := conn.CreateNetwork(r.Context(), req.OVNNetwork, "ovn", req.Description, cfg); err != nil {
 			writeError(w, http.StatusBadGateway, "failed to provision OVN network: "+err.Error())
 			return
 		}
@@ -314,11 +314,14 @@ func (s *Server) handleDeleteSDNVPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("delete_ovn") == "true" && ovnNet != "" {
-		if conn, _, err := s.collector.GetConnector(r.Context(), hostID); err == nil {
-			if err := conn.DeleteNetwork(r.Context(), ovnNet); err != nil {
-				writeError(w, http.StatusBadGateway, "failed to delete OVN network "+ovnNet+": "+err.Error())
-				return
-			}
+		conn, _, err := s.collector.GetConnector(r.Context(), hostID)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "host connector unavailable for OVN network deletion: "+err.Error())
+			return
+		}
+		if err := conn.DeleteNetwork(r.Context(), ovnNet); err != nil {
+			writeError(w, http.StatusBadGateway, "failed to delete OVN network "+ovnNet+": "+err.Error())
+			return
 		}
 	}
 	if _, err := s.db.Exec(`DELETE FROM sdn_vpcs WHERE id = ?`, id); err != nil {

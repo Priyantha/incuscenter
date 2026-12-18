@@ -133,8 +133,8 @@ func (s *Server) handleRightsizing(w http.ResponseWriter, r *http.Request) {
 		       AVG(mem_used_bytes),
 		       MAX(mem_used_bytes),
 		       MAX(mem_limit_bytes),
-		       AVG(COALESCE(disk_read_iops, 0) + COALESCE(disk_write_iops, 0)),
-		       AVG(COALESCE(net_rx_bps, 0) + COALESCE(net_tx_bps, 0))
+		       AVG(disk_read_iops + disk_write_iops),
+		       AVG(net_rx_bps + net_tx_bps)
 		FROM metric_samples_instance
 		WHERE ts >= ?
 	`
