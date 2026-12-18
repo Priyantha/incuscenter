@@ -81,11 +81,15 @@ type SDNPathHop struct {
 }
 
 type SDNPathVerifyResult struct {
-	Allowed bool         `json:"allowed"`
-	Verdict string       `json:"verdict"`
-	Reason  string       `json:"reason"`
-	Hops    []SDNPathHop `json:"hops"`
+	EvaluationMode string       `json:"evaluation_mode"`
+	Note           string       `json:"note"`
+	Allowed        bool         `json:"allowed"`
+	Verdict        string       `json:"verdict"`
+	Reason         string       `json:"reason"`
+	Hops           []SDNPathHop `json:"hops"`
 }
+
+const sdnPolicyModelNote = "Evaluated against the IncusCenter VPC peering and ACL policy model (not live OVN dataplane flows)."
 
 func (s *Server) registerSDNVPCRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sdn/vpcs", s.authSvc.RequireRole(auth.RoleViewer, s.handleListSDNVPCs))
@@ -300,14 +304,22 @@ func (s *Server) handleCreateSDNVPC(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteSDNVPC(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var name, hostID, project string
-	if err := s.db.QueryRow(`SELECT name, host_id, project FROM sdn_vpcs WHERE id = ?`, id).Scan(&name, &hostID, &project); err != nil {
+	var name, hostID, project, ovnNet string
+	if err := s.db.QueryRow(`SELECT name, host_id, project, ovn_network FROM sdn_vpcs WHERE id = ?`, id).Scan(&name, &hostID, &project, &ovnNet); err != nil {
 		if err == sql.ErrNoRows {
 			writeError(w, http.StatusNotFound, "VPC not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if r.URL.Query().Get("delete_ovn") == "true" && ovnNet != "" {
+		if conn, _, err := s.collector.GetConnector(r.Context(), hostID); err == nil {
+			if err := conn.DeleteNetwork(r.Context(), ovnNet); err != nil {
+				writeError(w, http.StatusBadGateway, "failed to delete OVN network "+ovnNet+": "+err.Error())
+				return
+			}
+		}
 	}
 	if _, err := s.db.Exec(`DELETE FROM sdn_vpcs WHERE id = ?`, id); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -714,10 +726,12 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 				Detail:  "no explicit peering policy between tenant VPCs (default-deny isolation)",
 			})
 			writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-				Allowed: false,
-				Verdict: "drop",
-				Reason:  "blocked by tenant VPC isolation: no active peering between " + srcVPCName + " and " + dstVPCName,
-				Hops:    hops,
+				EvaluationMode: "policy_model",
+				Note:           sdnPolicyModelNote,
+				Allowed:        false,
+				Verdict:        "drop",
+				Reason:         "blocked by tenant VPC isolation: no active peering between " + srcVPCName + " and " + dstVPCName,
+				Hops:           hops,
 			})
 			return
 		}
@@ -730,10 +744,12 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 				Detail:  "explicit deny peering policy",
 			})
 			writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-				Allowed: false,
-				Verdict: "drop",
-				Reason:  "blocked by explicit deny peering policy " + peerID,
-				Hops:    hops,
+				EvaluationMode: "policy_model",
+				Note:           sdnPolicyModelNote,
+				Allowed:        false,
+				Verdict:        "drop",
+				Reason:         "blocked by explicit deny peering policy " + peerID,
+				Hops:           hops,
 			})
 			return
 		}
@@ -756,10 +772,12 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 					Detail:  "destination IP " + dstAddr.String() + " not in peering allowed_cidrs",
 				})
 				writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-					Allowed: false,
-					Verdict: "drop",
-					Reason:  "destination IP outside peered allowed_cidrs",
-					Hops:    hops,
+					EvaluationMode: "policy_model",
+					Note:           sdnPolicyModelNote,
+					Allowed:        false,
+					Verdict:        "drop",
+					Reason:         "destination IP outside peered allowed_cidrs",
+					Hops:           hops,
 				})
 				return
 			}
@@ -784,10 +802,12 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 	if blocked, hop := s.evaluateVPCACL(req.SourceVPCID, srcVPCName, "egress", srcAddr, dstAddr, proto, req.Port); blocked {
 		hops = append(hops, hop)
 		writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-			Allowed: false,
-			Verdict: hop.Verdict,
-			Reason:  "blocked at source VPC egress ACL: " + hop.Detail,
-			Hops:    hops,
+			EvaluationMode: "policy_model",
+			Note:           sdnPolicyModelNote,
+			Allowed:        false,
+			Verdict:        hop.Verdict,
+			Reason:         "blocked at source VPC egress ACL: " + hop.Detail,
+			Hops:           hops,
 		})
 		return
 	} else {
@@ -798,10 +818,12 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 	if blocked, hop := s.evaluateVPCACL(req.DestinationVPCID, dstVPCName, "ingress", srcAddr, dstAddr, proto, req.Port); blocked {
 		hops = append(hops, hop)
 		writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-			Allowed: false,
-			Verdict: hop.Verdict,
-			Reason:  "blocked at destination VPC ingress ACL: " + hop.Detail,
-			Hops:    hops,
+			EvaluationMode: "policy_model",
+			Note:           sdnPolicyModelNote,
+			Allowed:        false,
+			Verdict:        hop.Verdict,
+			Reason:         "blocked at destination VPC ingress ACL: " + hop.Detail,
+			Hops:           hops,
 		})
 		return
 	} else {
@@ -809,10 +831,12 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-		Allowed: true,
-		Verdict: "allow",
-		Reason:  "traffic permitted across VPC peering and egress/ingress microsegmentation ACLs",
-		Hops:    hops,
+		EvaluationMode: "policy_model",
+		Note:           sdnPolicyModelNote,
+		Allowed:        true,
+		Verdict:        "allow",
+		Reason:         "traffic permitted across VPC peering and egress/ingress microsegmentation ACLs",
+		Hops:           hops,
 	})
 }
 
@@ -824,7 +848,8 @@ func (s *Server) evaluateVPCACL(vpcID, vpcName, direction string, src, dst netip
 		ORDER BY priority ASC, created_at ASC
 	`, vpcID, direction)
 	if err != nil {
-		return false, SDNPathHop{Stage: direction + "_acl", Target: vpcName, Verdict: "allow", Detail: "no ACL rules evaluated"}
+		// Fail-closed: never allow traffic when ACL evaluation fails.
+		return true, SDNPathHop{Stage: direction + "_acl", Target: vpcName, Verdict: "drop", Detail: "fail-closed: ACL policy lookup error: " + err.Error()}
 	}
 	defer rows.Close()
 

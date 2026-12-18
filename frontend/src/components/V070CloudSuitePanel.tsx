@@ -465,7 +465,7 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
 
       {sub === 'k8s' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-4">
-          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Managed Kubernetes Clusters (k3s / Talos on Incus VMs)</h3>
+          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Managed Kubernetes Clusters (k3s on Incus VMs)</h3>
           {canOperate && (
             <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs">
               <input placeholder="Cluster name" value={k8sForm.name} onChange={(e) => setK8sForm({ ...k8sForm, name: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
@@ -473,7 +473,7 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
                 {snapshots.map((s) => <option key={s.host.id} value={s.host.id}>{s.host.name}</option>)}
               </select>
               <select value={k8sForm.distro} onChange={(e) => setK8sForm({ ...k8sForm, distro: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
-                <option value="k3s">k3s</option><option value="talos">talos</option>
+                <option value="k3s">k3s</option>
               </select>
               <input value={k8sForm.k8s_version} onChange={(e) => setK8sForm({ ...k8sForm, k8s_version: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
               <input type="number" min={0} max={20} value={k8sForm.worker_count} onChange={(e) => setK8sForm({ ...k8sForm, worker_count: Number(e.target.value) })} placeholder="Workers" className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />

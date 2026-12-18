@@ -124,12 +124,15 @@ func (s *Server) handleRightsizing(w http.ResponseWriter, r *http.Request) {
 
 	query := `
 		SELECT host_id, project, instance_name, workload_kind,
-		       COUNT(*) AS cnt,
-		       AVG(COALESCE(cpu_pct, 0)),
-		       MAX(COALESCE(cpu_pct, 0)),
-		       AVG(COALESCE(mem_used_bytes, 0)),
-		       MAX(COALESCE(mem_used_bytes, 0)),
-		       MAX(COALESCE(mem_limit_bytes, 0)),
+		       COUNT(cpu_pct) AS cpu_cnt,
+		       COUNT(mem_used_bytes) AS mem_cnt,
+		       COUNT(disk_read_iops) AS disk_cnt,
+		       COUNT(net_rx_bps) AS net_cnt,
+		       AVG(cpu_pct),
+		       MAX(cpu_pct),
+		       AVG(mem_used_bytes),
+		       MAX(mem_used_bytes),
+		       MAX(mem_limit_bytes),
 		       AVG(COALESCE(disk_read_iops, 0) + COALESCE(disk_write_iops, 0)),
 		       AVG(COALESCE(net_rx_bps, 0) + COALESCE(net_tx_bps, 0))
 		FROM metric_samples_instance
@@ -155,41 +158,62 @@ func (s *Server) handleRightsizing(w http.ResponseWriter, r *http.Request) {
 
 	for rows.Next() {
 		var rec RightsizingRecommendation
-		var avgMemB, peakMemB, limMemB float64
+		var cpuCnt, memCnt, diskCnt, netCnt int
+		var avgCPU, peakCPU, avgMemB, peakMemB, limMemB, avgDisk, avgNet sql.NullFloat64
 		if err := rows.Scan(
 			&rec.HostID, &rec.Project, &rec.InstanceName, &rec.WorkloadKind,
-			&rec.SampleCount, &rec.AvgCPUPct, &rec.PeakCPUPct,
-			&avgMemB, &peakMemB, &limMemB, &rec.AvgDiskIOPS, &rec.AvgNetBps,
+			&cpuCnt, &memCnt, &diskCnt, &netCnt,
+			&avgCPU, &peakCPU, &avgMemB, &peakMemB, &limMemB, &avgDisk, &avgNet,
 		); err != nil {
 			continue
 		}
 		rec.WindowHours = windowHours
-		rec.AvgMemUsedMB = round2(avgMemB / (1024 * 1024))
-		rec.PeakMemUsedMB = round2(peakMemB / (1024 * 1024))
-		rec.MemLimitMB = round2(limMemB / (1024 * 1024))
-		rec.AvgCPUPct = round2(rec.AvgCPUPct)
-		rec.PeakCPUPct = round2(rec.PeakCPUPct)
-		rec.AvgDiskIOPS = round2(rec.AvgDiskIOPS)
-		rec.AvgNetBps = round2(rec.AvgNetBps)
-		if rec.MemLimitMB > 0 {
+		// Only rows with real non-NULL CPU and RAM measurements count as valid samples (never treat NULL as 0).
+		validSamples := cpuCnt
+		if memCnt < validSamples {
+			validSamples = memCnt
+		}
+		rec.SampleCount = validSamples
+		if avgCPU.Valid {
+			rec.AvgCPUPct = round2(avgCPU.Float64)
+		}
+		if peakCPU.Valid {
+			rec.PeakCPUPct = round2(peakCPU.Float64)
+		}
+		if avgMemB.Valid {
+			rec.AvgMemUsedMB = round2(avgMemB.Float64 / (1024 * 1024))
+		}
+		if peakMemB.Valid {
+			rec.PeakMemUsedMB = round2(peakMemB.Float64 / (1024 * 1024))
+		}
+		if limMemB.Valid {
+			rec.MemLimitMB = round2(limMemB.Float64 / (1024 * 1024))
+		}
+		if diskCnt > 0 && avgDisk.Valid {
+			rec.AvgDiskIOPS = round2(avgDisk.Float64)
+		}
+		if netCnt > 0 && avgNet.Valid {
+			rec.AvgNetBps = round2(avgNet.Float64)
+		}
+		if rec.MemLimitMB > 0 && peakMemB.Valid {
 			rec.PeakMemPct = round2((rec.PeakMemUsedMB / rec.MemLimitMB) * 100.0)
 		}
 
-		// Confidence derived from sample coverage (AL10).
+		// Confidence derived from real non-NULL sample coverage (AL10).
 		switch {
-		case rec.SampleCount < minSamples:
+		case validSamples < minSamples:
 			rec.Confidence = "low"
-		case rec.SampleCount < minSamples*4:
+		case validSamples < minSamples*4:
 			rec.Confidence = "medium"
 		default:
 			rec.Confidence = "high"
 		}
 
-		if rec.SampleCount < minSamples {
+		if validSamples < minSamples {
 			rec.Action = "insufficient_data"
 			rec.RequiresApproval = false
-			rec.Reason = fmt.Sprintf("only %d samples in %dh window (minimum %d required)", rec.SampleCount, windowHours, minSamples)
-			rec.ExpectedEffect = "collect additional telemetry before changing allocation"
+			rec.Reason = fmt.Sprintf("only %d valid CPU/RAM samples in %dh window (minimum %d required; NULL rows excluded)", validSamples, windowHours, minSamples)
+			rec.ExpectedEffect = "collect additional non-NULL telemetry before changing allocation"
 		} else if rec.PeakCPUPct >= 85 || rec.PeakMemPct >= 88 {
 			rec.Action = "upsize"
 			rec.RequiresApproval = true
@@ -198,16 +222,15 @@ func (s *Server) handleRightsizing(w http.ResponseWriter, r *http.Request) {
 			}
 			rec.Reason = fmt.Sprintf("sustained high demand (peak CPU %.1f%%, peak RAM %.1f%%)", rec.PeakCPUPct, rec.PeakMemPct)
 			rec.ExpectedEffect = fmt.Sprintf("reduces contention risk; target RAM %d MiB", rec.RecommendedMemMB)
-		} else if rec.PeakCPUPct < 2.0 && rec.AvgDiskIOPS < 1.0 && rec.AvgNetBps < 1024 && rec.PeakMemPct < 25.0 {
-			// OP09: Never flag solely on CPU; require low CPU + low Disk IOPS + low Network + low RAM,
-			// and ALWAYS require explicit human approval before reclamation.
+		} else if diskCnt >= minSamples && netCnt >= minSamples && rec.PeakCPUPct < 2.0 && rec.AvgDiskIOPS < 1.0 && rec.AvgNetBps < 1024 && rec.PeakMemPct < 25.0 {
+			// OP09: Never flag solely on CPU or missing I/O telemetry; require real non-NULL CPU, RAM, Disk IOPS and Network samples.
 			rec.Action = "reclaim_review"
 			rec.RequiresApproval = true
 			if rec.MemLimitMB > 0 {
 				rec.ReclaimableMemMB = int64(rec.MemLimitMB)
 				totalReclaimableMB += rec.ReclaimableMemMB
 			}
-			rec.Reason = fmt.Sprintf("near-zero CPU (%.1f%%), disk I/O (%.1f IOPS) and network (%.0f B/s) across %d samples", rec.PeakCPUPct, rec.AvgDiskIOPS, rec.AvgNetBps, rec.SampleCount)
+			rec.Reason = fmt.Sprintf("near-zero CPU (%.1f%%), disk I/O (%.1f IOPS) and network (%.0f B/s) across %d valid samples", rec.PeakCPUPct, rec.AvgDiskIOPS, rec.AvgNetBps, validSamples)
 			rec.ExpectedEffect = fmt.Sprintf("manual review required before stopping/reclaiming up to %d MiB RAM", rec.ReclaimableMemMB)
 		} else if rec.MemLimitMB >= 1024 && rec.PeakMemPct > 0 && rec.PeakMemPct < 35.0 && rec.PeakCPUPct < 35.0 {
 			rec.Action = "downsize"
@@ -298,6 +321,7 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 	var totalMemBefore, usedMemBefore int64
 	var survivingMemTotal, survivingMemUsed int64
 	var failedMemToRecover int64
+	var failedStorageToRecoverGB float64
 	var survivingCount, failedCount, totalSamples int
 	var totalDailyGrowthMB float64
 
@@ -336,6 +360,7 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 		if isFailed {
 			failedCount++
 			failedMemToRecover += memUsedMB
+			failedStorageToRecoverGB += storUsedGB
 		} else {
 			survivingCount++
 			survivingMemTotal += memTotalMB
@@ -362,47 +387,99 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 	if totalDailyGrowthMB > 0 {
 		extraDemandMemMB += int64(math.Round(totalDailyGrowthMB * float64(req.ForecastDays)))
 	}
+	extraDemandStorageGB := float64(addedDiskGB) + failedStorageToRecoverGB
 
 	warnings := make([]string, 0)
+	if addedVCPU > 0 {
+		warnings = append(warnings, fmt.Sprintf("vCPU demand (+%d vCPU) is reported for planning; feasibility enforces RAM and storage limits", addedVCPU))
+	}
 	feasible := true
 
 	if survivingCount == 0 {
 		feasible = false
 		warnings = append(warnings, "no surviving hosts remain after simulated failures")
 	} else {
-		// Distribute added + recovered memory greedily across surviving hosts with most free RAM.
-		perHostExtra := extraDemandMemMB / int64(survivingCount)
-		remainder := extraDemandMemMB % int64(survivingCount)
-		perHostDisk := float64(addedDiskGB) / float64(survivingCount)
-		idx := 0
+		// Distribute added + failed-host demand greedily onto surviving hosts proportional to available free RAM/storage.
+		var survivingIdx []int
 		for i := range projections {
 			if projections[i].SimulatedFailed {
 				projections[i].MemAfterMB = 0
 				projections[i].MemPctAfter = 0
+				projections[i].StoragePctAfter = 0
 				projections[i].Fits = false
-				continue
+			} else {
+				survivingIdx = append(survivingIdx, i)
 			}
-			extra := perHostExtra
-			if int64(idx) < remainder {
-				extra++
+		}
+		// Place each new workload + recovered failed-host demand onto the surviving host with the most free RAM.
+		remMem := extraDemandMemMB
+		remStorage := extraDemandStorageGB
+		sort.Slice(survivingIdx, func(a, b int) bool {
+			freeA := projections[survivingIdx[a]].MemTotalMB - projections[survivingIdx[a]].MemAfterMB
+			freeB := projections[survivingIdx[b]].MemTotalMB - projections[survivingIdx[b]].MemAfterMB
+			return freeA > freeB
+		})
+		for _, idx := range survivingIdx {
+			if remMem <= 0 {
+				break
 			}
-			idx++
-			projections[i].MemAfterMB = projections[i].MemUsedMB + extra
-			if projections[i].MemTotalMB > 0 {
-				projections[i].MemPctAfter = round2((float64(projections[i].MemAfterMB) / float64(projections[i].MemTotalMB)) * 100.0)
-				if projections[i].MemAfterMB > projections[i].MemTotalMB {
-					projections[i].Fits = false
+			free := projections[idx].MemTotalMB - projections[idx].MemAfterMB
+			if free > 0 {
+				take := remMem
+				if take > free {
+					take = free
+				}
+				projections[idx].MemAfterMB += take
+				remMem -= take
+			}
+		}
+		if remMem > 0 {
+			// Overflow onto the largest surviving host so the violation is visible per host.
+			projections[survivingIdx[0]].MemAfterMB += remMem
+		}
+
+		// Greedily allocate extra + failed-host storage onto surviving hosts with most free storage.
+		sort.Slice(survivingIdx, func(a, b int) bool {
+			freeA := projections[survivingIdx[a]].StorageTotalGB - projections[survivingIdx[a]].StorageUsedGB
+			freeB := projections[survivingIdx[b]].StorageTotalGB - projections[survivingIdx[b]].StorageUsedGB
+			return freeA > freeB
+		})
+		addedPerHostStor := make(map[int]float64, len(survivingIdx))
+		for _, idx := range survivingIdx {
+			if remStorage <= 0 {
+				break
+			}
+			free := projections[idx].StorageTotalGB - projections[idx].StorageUsedGB
+			if free > 0 {
+				take := remStorage
+				if take > free {
+					take = free
+				}
+				addedPerHostStor[idx] += take
+				remStorage -= take
+			}
+		}
+		if remStorage > 0 {
+			addedPerHostStor[survivingIdx[0]] += remStorage
+		}
+
+		for _, idx := range survivingIdx {
+			if projections[idx].MemTotalMB > 0 {
+				projections[idx].MemPctAfter = round2((float64(projections[idx].MemAfterMB) / float64(projections[idx].MemTotalMB)) * 100.0)
+				if projections[idx].MemAfterMB > projections[idx].MemTotalMB {
+					projections[idx].Fits = false
 					feasible = false
-					warnings = append(warnings, fmt.Sprintf("host %s exceeds 100%% RAM (%.1f%%)", projections[i].HostName, projections[i].MemPctAfter))
-				} else if projections[i].MemPctAfter >= 90.0 {
-					warnings = append(warnings, fmt.Sprintf("host %s exceeds 90%% RAM threshold (%.1f%%)", projections[i].HostName, projections[i].MemPctAfter))
+					warnings = append(warnings, fmt.Sprintf("host %s exceeds 100%% RAM (%.1f%%)", projections[idx].HostName, projections[idx].MemPctAfter))
+				} else if projections[idx].MemPctAfter >= 90.0 {
+					warnings = append(warnings, fmt.Sprintf("host %s exceeds 90%% RAM threshold (%.1f%%)", projections[idx].HostName, projections[idx].MemPctAfter))
 				}
 			}
-			if projections[i].StorageTotalGB > 0 {
-				projections[i].StoragePctAfter = round2(((projections[i].StorageUsedGB + perHostDisk) / projections[i].StorageTotalGB) * 100.0)
-				if projections[i].StoragePctAfter > 95.0 {
+			if projections[idx].StorageTotalGB > 0 {
+				projections[idx].StoragePctAfter = round2(((projections[idx].StorageUsedGB + addedPerHostStor[idx]) / projections[idx].StorageTotalGB) * 100.0)
+				if projections[idx].StoragePctAfter > 95.0 {
+					projections[idx].Fits = false
 					feasible = false
-					warnings = append(warnings, fmt.Sprintf("host %s exceeds 95%% storage capacity (%.1f%%)", projections[i].HostName, projections[i].StoragePctAfter))
+					warnings = append(warnings, fmt.Sprintf("host %s exceeds 95%% storage capacity (%.1f%%)", projections[idx].HostName, projections[idx].StoragePctAfter))
 				}
 			}
 		}
