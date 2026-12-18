@@ -75,23 +75,14 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 			t.Fatalf("expected 2 evacuates and 2 restores across 2-node cluster, got evac=%d restore=%d", evacCalls.Load(), restoreCalls.Load())
 		}
 
-		// package_upgrade on a non-SSH connector MUST fail-closed (never falsely report success without upgrading packages)
+		// package_upgrade on a non-SSH connector MUST be rejected BEFORE evacuating any node (HTTP 409, evacCalls unchanged!)
+		evacBefore := evacCalls.Load()
 		pkgRun := c.call(t, "POST", "ops/lifecycle/runs", map[string]any{"cluster_host_id": "target", "strategy": "package_upgrade", "dry_run": false})
-		if pkgRun.Code == http.StatusAccepted {
-			var pObj struct{ Run clusterUpgradeRun }
-			_ = json.Unmarshal(pkgRun.Body.Bytes(), &pObj)
-			dl := time.Now().Add(3 * time.Second)
-			var st string
-			for time.Now().Before(dl) {
-				_ = c.s.db.QueryRow(`SELECT status FROM cluster_upgrade_runs WHERE id = ?`, pObj.Run.ID).Scan(&st)
-				if st == "failed" || st == "completed" {
-					break
-				}
-				time.Sleep(30 * time.Millisecond)
-			}
-			if st != "failed" {
-				t.Fatalf("expected package_upgrade without SSH host access to fail-closed, got status=%q", st)
-			}
+		if pkgRun.Code != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict rejecting package_upgrade before evacuation on non-SSH host, got %d %s", pkgRun.Code, pkgRun.Body.String())
+		}
+		if evacCalls.Load() != evacBefore {
+			t.Fatalf("expected 0 additional evacuations when package_upgrade rejected upfront, got %d", evacCalls.Load()-evacBefore)
 		}
 	})
 
@@ -205,13 +196,15 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 		parityOK(t, prRepl)
 		var polRepl struct{ Policy storagePolicy }
 		_ = json.Unmarshal(prRepl.Body.Bytes(), &polRepl)
+		// Insert a replication job in project 'blue' for 'unreplicated-db' -> creating 'unreplicated-db' in project 'default' MUST STILL be blocked (project-scoped)!
+		_, _ = c.s.db.Exec(`INSERT INTO replication_jobs(id,name,source_host_id,source_project,instance_name,target_host_id,target_name,enabled) VALUES('r-blue','r-blue','target','blue','unreplicated-db','peer','unreplicated-db-r',1)`)
 		noRepl := c.call(t, "POST", "hosts/target/instances", map[string]any{
 			"name": "unreplicated-db", "project": "default", "type": "container",
 			"source_type": "remote", "remote_alias": "alpine/3.21",
 			"pool": "fast-zfs", "storage_policy_id": polRepl.Policy.ID,
 		})
 		if noRepl.Code != http.StatusConflict || !strings.Contains(noRepl.Body.String(), "replication") {
-			t.Fatalf("expected 409 Conflict blocking workload without replication job, got %d %s", noRepl.Code, noRepl.Body.String())
+			t.Fatalf("expected 409 Conflict blocking workload in project 'default' even when project 'blue' has replication, got %d %s", noRepl.Code, noRepl.Body.String())
 		}
 	})
 
@@ -278,12 +271,41 @@ func TestStrategicVCenterEpicsE2E(t *testing.T) {
 			t.Fatalf("expected live vMotion preflight with non-existent target host to report ready=false, got %+v", mtRes)
 		}
 
+		// Live vMotion preflight with valid target_host_id + conflicting/non-existent target_cluster_member MUST report ready=false!
+		conflictTarget := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
+			"source_host_id": "target", "target_host_id": "peer", "target_cluster_member": "missing-node",
+			"project": "default", "instance_name": "app-vm", "dry_run": true,
+		})
+		parityOK(t, conflictTarget)
+		var ctRes struct {
+			Ready   bool   `json:"ready"`
+			Blocker string `json:"blocker"`
+		}
+		_ = json.Unmarshal(conflictTarget.Body.Bytes(), &ctRes)
+		if ctRes.Ready || ctRes.Blocker == "" {
+			t.Fatalf("expected conflicting target_host_id + target_cluster_member to report ready=false, got %+v", ctRes)
+		}
+
+		// Continuous DRS in fully_automated mode MUST actually execute the migration!
+		parityOK(t, c.call(t, "PUT", "ops/drs/scheduler", map[string]any{
+			"enabled": true, "automation_level": "fully_automated", "interval_minutes": 10,
+			"migration_mode": "live", "imbalance_threshold_pct": 15, "respect_ha_admission": false,
+		}))
+		autoTick := c.call(t, "POST", "ops/drs/scheduler/tick", map[string]any{})
+		parityOK(t, autoTick)
+		var autoRes struct{ Run drsHistoryRecord }
+		_ = json.Unmarshal(autoTick.Body.Bytes(), &autoRes)
+		if autoRes.Run.ExecutedCount != 1 || liveMigrated.Load() < 1 {
+			t.Fatalf("expected fully_automated DRS to execute 1 live migration, got executed=%d live=%d", autoRes.Run.ExecutedCount, liveMigrated.Load())
+		}
+
 		// Live vMotion execution must send Live: true and persist operation_id
+		beforeVM := liveMigrated.Load()
 		vm := c.call(t, "POST", "migrations/live-vmotion", map[string]any{
 			"source_host_id": "target", "target_host_id": "peer",
 			"project": "default", "instance_name": "app-vm",
 		})
-		if vm.Code != http.StatusAccepted || liveMigrated.Load() != 1 {
+		if vm.Code != http.StatusAccepted || liveMigrated.Load() != beforeVM+1 {
 			t.Fatalf("expected 202 Accepted + 1 live migration call, got HTTP %d live=%d body=%s", vm.Code, liveMigrated.Load(), vm.Body.String())
 		}
 	})

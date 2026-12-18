@@ -239,6 +239,24 @@ func (s *Server) handleStartLifecycleRun(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusConflict, "Rolling upgrade blocked by preflight checks: "+strings.Join(blockers, "; "))
 		return
 	}
+	// Pre-evacuation guard: package_upgrade requires SSH transport (ssh_unix) with ExecHostSSH support.
+	if req.Strategy == "package_upgrade" {
+		connCheck, hostCheck, cErr := s.collector.GetConnector(r.Context(), req.ClusterHostID)
+		if cErr != nil || hostCheck == nil {
+			writeError(w, http.StatusNotFound, "cluster host not found")
+			return
+		}
+		_, hasSSH := connCheck.(incus.HostSSHExecutor)
+		if !hasSSH || hostCheck.TransportType != incus.TransportSSHUnix {
+			msg := fmt.Sprintf("strategy package_upgrade requires SSH transport (ssh_unix) on host %q (current transport: %s) — use incusos_update for IncusOS or rolling_maintenance", hostCheck.Name, hostCheck.TransportType)
+			if !req.DryRun {
+				writeError(w, http.StatusConflict, msg)
+				return
+			}
+			ready = false
+			blockers = append(blockers, msg)
+		}
+	}
 
 	var memberNames []string
 	for _, m := range preflightMembers {
@@ -383,22 +401,34 @@ func (s *Server) executeLifecycleRun(runID, hostID, strategy, channel string, me
 				appendLog(member, "upgrading", "ok", fmt.Sprintf("Non-IncusOS connector; completed maintenance window for %s", member))
 			}
 		case "package_upgrade":
-			// Fail-closed: only report a package upgrade if we actually execute it via Host SSH.
-			sshRunner, hasSSH := conn.(interface {
-				RunHostSSH(context.Context, string) (string, error)
-			})
+			// Execute real OS package upgrade over the connector's pinned SSH connection; rollback/restore member on failure.
+			sshExec, hasSSH := conn.(incus.HostSSHExecutor)
 			if !hasSSH {
-				appendLog(member, "upgrading", "failed", fmt.Sprintf("package_upgrade requires SSH host access on %s (use incusos_update for IncusOS or rolling_maintenance for manual maintenance)", member))
+				appendLog(member, "upgrading", "failed", fmt.Sprintf("package_upgrade requires HostSSHExecutor on %s", member))
+				if rbOp, rbErr := conn.SetClusterMemberState(ctx, member, "restore"); rbErr == nil {
+					_ = waitAndVerifyOperation(ctx, conn, rbOp)
+					appendLog(member, "rollback", "ok", fmt.Sprintf("Automatically restored evacuated member %s after upgrade pre-check failure", member))
+				}
 				s.updateLifecycleRunState(ctx, runID, member, "upgrading", "failed", logs)
 				return
 			}
 			cmd := "if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; sudo -n apt-get update -qq && sudo -n apt-get upgrade -y -qq; elif command -v dnf >/dev/null 2>&1; then sudo -n dnf upgrade -y -q; else echo 'no supported package manager' >&2; exit 1; fi"
-			if out, uErr := sshRunner.RunHostSSH(ctx, cmd); uErr != nil {
-				appendLog(member, "upgrading", "failed", fmt.Sprintf("Host package upgrade failed on %s: %v (%s)", member, uErr, strings.TrimSpace(out)))
+			stdout, stderr, uErr := sshExec.ExecHostSSH(ctx, cmd)
+			if uErr != nil {
+				appendLog(member, "upgrading", "failed", fmt.Sprintf("Host package upgrade failed on %s: %v (%s %s)", member, uErr, strings.TrimSpace(stdout), strings.TrimSpace(stderr)))
+				if rbOp, rbErr := conn.SetClusterMemberState(ctx, member, "restore"); rbErr == nil {
+					if rbWErr := waitAndVerifyOperation(ctx, conn, rbOp); rbWErr == nil {
+						appendLog(member, "rollback", "ok", fmt.Sprintf("Automatically restored evacuated member %s after failed package upgrade", member))
+					} else {
+						appendLog(member, "rollback", "failed", fmt.Sprintf("Automatic restore of %s failed: %v", member, rbWErr))
+					}
+				} else {
+					appendLog(member, "rollback", "failed", fmt.Sprintf("Automatic restore of %s failed: %v", member, rbErr))
+				}
 				s.updateLifecycleRunState(ctx, runID, member, "upgrading", "failed", logs)
 				return
 			}
-			appendLog(member, "upgrading", "ok", fmt.Sprintf("Executed OS package upgrade cleanly on %s", member))
+			appendLog(member, "upgrading", "ok", fmt.Sprintf("Executed OS package upgrade cleanly on %s via pinned SSH", member))
 		default:
 			appendLog(member, "upgrading", "ok", fmt.Sprintf("Rolling maintenance window completed for evacuated member %s", member))
 		}

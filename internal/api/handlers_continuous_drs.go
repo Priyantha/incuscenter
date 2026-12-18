@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"incuscenter/internal/auth"
+	"incuscenter/internal/collector"
 	"incuscenter/internal/incus"
 )
 
@@ -43,9 +44,13 @@ type drsHistoryRecord struct {
 }
 
 var (
-	drsCooldownMu sync.Mutex
-	drsLastMoved  = map[string]time.Time{} // "project/instance" -> last migration timestamp
+	drsCooldownMu       sync.Mutex
+	drsLastMoved        = map[string]time.Time{} // "project/instance" -> last migration timestamp
+	vmotionConcMu       sync.Mutex
+	vmotionActiveByHost = map[string]int{} // hostID -> active live vMotion count
 )
+
+const maxConcurrentLiveVMotionsPerHost = 2
 
 func (s *Server) registerContinuousDRSRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/ops/drs/scheduler", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetDRSScheduler))
@@ -375,42 +380,73 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify target host or cluster member exists and is online before proceeding or reporting ready=true.
+	// Verify target host & cluster member consistency, existence, online status, CPU architecture & concurrency limits.
 	snaps, _ := s.collector.GetAllSnapshots(r.Context())
 	targetIDForChecks := strings.TrimSpace(req.TargetHostID)
 	targetMember := strings.TrimSpace(req.TargetClusterMember)
+	var srcSnap, dstSnap *collector.HostSnapshot
+	for i := range snaps {
+		if snaps[i].Host.ID == req.SourceHostID {
+			srcSnap = &snaps[i]
+		}
+		if targetIDForChecks != "" && snaps[i].Host.ID == targetIDForChecks {
+			dstSnap = &snaps[i]
+		}
+	}
 	if targetIDForChecks != "" {
-		foundTarget := false
-		targetOnline := false
-		for _, sn := range snaps {
-			if sn.Host.ID == targetIDForChecks {
-				foundTarget = true
-				targetOnline = sn.Host.Status == "online"
-				if targetMember == "" {
-					targetMember = sn.Host.Name
+		if dstSnap == nil {
+			msg := fmt.Sprintf("target host %q does not exist", targetIDForChecks)
+			if req.DryRun {
+				writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": msg})
+				return
+			}
+			writeError(w, http.StatusNotFound, msg)
+			return
+		}
+		if dstSnap.Host.Status != "online" {
+			msg := fmt.Sprintf("target host %q is not online", targetIDForChecks)
+			if req.DryRun {
+				writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": msg})
+				return
+			}
+			writeError(w, http.StatusConflict, msg)
+			return
+		}
+		if targetMember == "" {
+			targetMember = dstSnap.Host.Name
+		} else if !strings.EqualFold(targetMember, dstSnap.Host.Name) {
+			// Verify whether targetMember matches dstSnap by cluster member URL; if not, reject conflicting target info!
+			matchedByURL := false
+			epNorm := strings.ToLower(strings.TrimRight(strings.TrimSpace(dstSnap.Host.Endpoint), "/"))
+			for _, cm := range dstSnap.ClusterMembers {
+				if strings.EqualFold(cm.ServerName, targetMember) && strings.ToLower(strings.TrimRight(strings.TrimSpace(cm.URL), "/")) == epNorm {
+					matchedByURL = true
+					break
 				}
-				break
 			}
-		}
-		if !foundTarget {
-			if req.DryRun {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"ready": false, "blocker": fmt.Sprintf("target host %q does not exist", targetIDForChecks),
-				})
+			if !matchedByURL {
+				msg := fmt.Sprintf("conflicting target: target_host_id %q (%s) does not match target_cluster_member %q", targetIDForChecks, dstSnap.Host.Name, targetMember)
+				if req.DryRun {
+					writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": msg})
+					return
+				}
+				writeError(w, http.StatusConflict, msg)
 				return
 			}
-			writeError(w, http.StatusNotFound, fmt.Sprintf("target host %q not found", targetIDForChecks))
-			return
 		}
-		if !targetOnline {
-			if req.DryRun {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"ready": false, "blocker": fmt.Sprintf("target host %q is not online", targetIDForChecks),
-				})
+		// Operational guardrail: verify CPU architecture compatibility (EVC / baseline safety).
+		if srcSnap != nil && srcSnap.Resources != nil && dstSnap.Resources != nil {
+			srcArch := strings.TrimSpace(srcSnap.Resources.CPU.Architecture)
+			dstArch := strings.TrimSpace(dstSnap.Resources.CPU.Architecture)
+			if srcArch != "" && dstArch != "" && !strings.EqualFold(srcArch, dstArch) {
+				msg := fmt.Sprintf("CPU architecture mismatch: source=%s, target=%s — live migration requires compatible CPU architecture", srcArch, dstArch)
+				if req.DryRun {
+					writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": msg})
+					return
+				}
+				writeError(w, http.StatusConflict, msg)
 				return
 			}
-			writeError(w, http.StatusConflict, fmt.Sprintf("target host %q is not online", targetIDForChecks))
-			return
 		}
 		if allowed, reason := s.checkPlacementAllowed(r.Context(), snaps, targetIDForChecks, req.InstanceName, req.Project); !allowed {
 			if req.DryRun {
@@ -422,26 +458,24 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	conn, _, err := s.collector.GetConnector(r.Context(), req.SourceHostID)
+	conn, srcHostRec, err := s.collector.GetConnector(r.Context(), req.SourceHostID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if targetIDForChecks == "" && targetMember != "" {
-		members, mErr := conn.ListClusterMembers(r.Context())
+	// If the source host is clustered, verify targetMember is an Online member of the SAME cluster!
+	if members, mErr := conn.ListClusterMembers(r.Context()); mErr == nil && len(members) > 0 {
 		foundMember := false
 		onlineMember := false
-		if mErr == nil {
-			for _, m := range members {
-				if strings.EqualFold(m.ServerName, targetMember) {
-					foundMember = true
-					onlineMember = strings.EqualFold(m.Status, "Online")
-					break
-				}
+		for _, m := range members {
+			if strings.EqualFold(m.ServerName, targetMember) {
+				foundMember = true
+				onlineMember = strings.EqualFold(m.Status, "Online")
+				break
 			}
 		}
 		if !foundMember || !onlineMember {
-			msg := fmt.Sprintf("target cluster member %q not found or offline", targetMember)
+			msg := fmt.Sprintf("target cluster member %q not found or offline in source cluster", targetMember)
 			if req.DryRun {
 				writeJSON(w, http.StatusOK, map[string]any{"ready": false, "blocker": msg})
 				return
@@ -450,6 +484,7 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	encryptedTransport := srcHostRec != nil && (strings.HasPrefix(strings.ToLower(srcHostRec.Endpoint), "https://") || srcHostRec.TransportType == incus.TransportSSHUnix)
 	inst, err := conn.GetInstance(r.Context(), req.Project, req.InstanceName)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "get instance: "+err.Error())
@@ -482,15 +517,37 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.DryRun {
+		vmotionConcMu.Lock()
+		activeCnt := vmotionActiveByHost[req.SourceHostID]
+		vmotionConcMu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ready": true, "stateful": stateful, "target_member": targetMember,
+			"ready": activeCnt < maxConcurrentLiveVMotionsPerHost, "stateful": stateful, "target_member": targetMember,
 			"instance": inst.Name, "type": inst.Type, "warnings": warnings,
+			"encrypted_transport": encryptedTransport, "active_migrations": activeCnt, "concurrency_limit": maxConcurrentLiveVMotionsPerHost,
 		})
 		return
 	}
 
+	// Operational guardrail: enforce per-host live vMotion concurrency limit.
+	vmotionConcMu.Lock()
+	if vmotionActiveByHost[req.SourceHostID] >= maxConcurrentLiveVMotionsPerHost {
+		vmotionConcMu.Unlock()
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("live vMotion concurrency limit (%d) reached on host %s", maxConcurrentLiveVMotionsPerHost, req.SourceHostID))
+		return
+	}
+	vmotionActiveByHost[req.SourceHostID]++
+	vmotionConcMu.Unlock()
+	releaseSlot := func() {
+		vmotionConcMu.Lock()
+		if vmotionActiveByHost[req.SourceHostID] > 0 {
+			vmotionActiveByHost[req.SourceHostID]--
+		}
+		vmotionConcMu.Unlock()
+	}
+
 	if !stateful && req.EnableStateful {
 		if _, uErr := conn.UpdateInstanceConfig(r.Context(), req.Project, req.InstanceName, incus.InstanceConfigPatch{Config: map[string]string{"migration.stateful": "true"}}); uErr != nil {
+			releaseSlot()
 			writeError(w, http.StatusBadGateway, "failed enabling migration.stateful: "+uErr.Error())
 			return
 		}
@@ -499,6 +556,7 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 	task, _ := s.tasks.Create(r.Context(), req.SourceHostID, actor, "instance.live_vmotion", req.Project, "instance", req.InstanceName)
 	op, err := conn.MigrateInstanceIntraCluster(r.Context(), req.Project, req.InstanceName, targetMember, "", "", true, false)
 	if err != nil {
+		releaseSlot()
 		if task != nil {
 			s.tasks.Complete(r.Context(), task.ID, "", "failed", err.Error())
 		}
@@ -514,6 +572,7 @@ func (s *Server) handleLiveVMotion(w http.ResponseWriter, r *http.Request) {
 	}
 
 	go func(tID, oID string) {
+		defer releaseSlot()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		if oID != "" {
