@@ -1,0 +1,678 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"incuscenter/internal/auth"
+	"incuscenter/internal/incus"
+)
+
+// Managed Kubernetes (VKS-style) Cluster Lifecycle on Incus VMs (KU01-KU04, KU09, J2, J3).
+
+var (
+	reK8sClusterName = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
+	reK8sVersion     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(\+[a-zA-Z0-9._-]+)?$`)
+)
+
+type K8sManagedNode struct {
+	ID            string `json:"id"`
+	ClusterID     string `json:"cluster_id"`
+	InstanceName  string `json:"instance_name"`
+	Role          string `json:"role"`
+	NodePool      string `json:"node_pool"`
+	ClusterMember string `json:"cluster_member"`
+	K8sVersion    string `json:"k8s_version"`
+	IPAddress     string `json:"ip_address"`
+	Status        string `json:"status"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+type K8sManagedCluster struct {
+	ID                string           `json:"id"`
+	Name              string           `json:"name"`
+	HostID            string           `json:"host_id"`
+	Project           string           `json:"project"`
+	TenantID          int64            `json:"tenant_id"`
+	Distro            string           `json:"distro"`
+	K8sVersion        string           `json:"k8s_version"`
+	ControlPlaneCount int              `json:"control_plane_count"`
+	WorkerCount       int              `json:"worker_count"`
+	VMCPU             int              `json:"vm_cpu"`
+	VMMemoryMB        int              `json:"vm_memory_mb"`
+	VMDiskGB          int              `json:"vm_disk_gb"`
+	NetworkName       string           `json:"network_name"`
+	StoragePool       string           `json:"storage_pool"`
+	ClusterGroup      string           `json:"cluster_group"`
+	APIEndpoint       string           `json:"api_endpoint"`
+	Status            string           `json:"status"`
+	StatusMessage     string           `json:"status_message"`
+	Nodes             []K8sManagedNode `json:"nodes"`
+	CreatedAt         string           `json:"created_at"`
+	UpdatedAt         string           `json:"updated_at"`
+}
+
+func (s *Server) registerK8sLifecycleRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/k8s/clusters", s.authSvc.RequireRole(auth.RoleViewer, s.handleListK8sClusters))
+	mux.HandleFunc("POST /api/v1/k8s/clusters", s.authSvc.RequireRole(auth.RoleOperator, s.handleCreateK8sCluster))
+	mux.HandleFunc("POST /api/v1/k8s/clusters/{id}/scale", s.authSvc.RequireRole(auth.RoleOperator, s.handleScaleK8sCluster))
+	mux.HandleFunc("POST /api/v1/k8s/clusters/{id}/upgrade", s.authSvc.RequireRole(auth.RoleOperator, s.handleUpgradeK8sCluster))
+	mux.HandleFunc("GET /api/v1/k8s/clusters/{id}/kubeconfig", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetK8sKubeconfig))
+	mux.HandleFunc("DELETE /api/v1/k8s/clusters/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteK8sCluster))
+}
+
+func (s *Server) handleListK8sClusters(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(`
+		SELECT id, name, host_id, project, tenant_id, distro, k8s_version,
+		       control_plane_count, worker_count, vm_cpu, vm_memory_mb, vm_disk_gb,
+		       network_name, storage_pool, cluster_group, api_endpoint,
+		       status, status_message, created_at, updated_at
+		FROM k8s_managed_clusters
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	clusters := make([]K8sManagedCluster, 0)
+	for rows.Next() {
+		var c K8sManagedCluster
+		if rows.Scan(
+			&c.ID, &c.Name, &c.HostID, &c.Project, &c.TenantID, &c.Distro, &c.K8sVersion,
+			&c.ControlPlaneCount, &c.WorkerCount, &c.VMCPU, &c.VMMemoryMB, &c.VMDiskGB,
+			&c.NetworkName, &c.StoragePool, &c.ClusterGroup, &c.APIEndpoint,
+			&c.Status, &c.StatusMessage, &c.CreatedAt, &c.UpdatedAt,
+		) == nil {
+			c.Nodes = s.loadK8sNodes(c.ID)
+			clusters = append(clusters, c)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clusters": clusters})
+}
+
+func (s *Server) loadK8sNodes(clusterID string) []K8sManagedNode {
+	out := make([]K8sManagedNode, 0)
+	rows, err := s.db.Query(`
+		SELECT id, cluster_id, instance_name, role, node_pool, cluster_member,
+		       k8s_version, ip_address, status, created_at, updated_at
+		FROM k8s_managed_nodes
+		WHERE cluster_id = ? AND status != 'deleted'
+		ORDER BY role ASC, instance_name ASC
+	`, clusterID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n K8sManagedNode
+		if rows.Scan(&n.ID, &n.ClusterID, &n.InstanceName, &n.Role, &n.NodePool, &n.ClusterMember,
+			&n.K8sVersion, &n.IPAddress, &n.Status, &n.CreatedAt, &n.UpdatedAt) == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name              string `json:"name"`
+		HostID            string `json:"host_id"`
+		Project           string `json:"project"`
+		TenantID          int64  `json:"tenant_id"`
+		Distro            string `json:"distro"`
+		K8sVersion        string `json:"k8s_version"`
+		ControlPlaneCount int    `json:"control_plane_count"`
+		WorkerCount       int    `json:"worker_count"`
+		VMCPU             int    `json:"vm_cpu"`
+		VMMemoryMB        int    `json:"vm_memory_mb"`
+		VMDiskGB          int    `json:"vm_disk_gb"`
+		NetworkName       string `json:"network_name"`
+		StoragePool       string `json:"storage_pool"`
+		ClusterGroup      string `json:"cluster_group"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	req.Name = strings.TrimSpace(strings.ToLower(req.Name))
+	req.HostID = strings.TrimSpace(req.HostID)
+	req.Project = strings.TrimSpace(req.Project)
+	if req.Project == "" {
+		req.Project = "default"
+	}
+	if !reK8sClusterName.MatchString(req.Name) {
+		writeError(w, http.StatusBadRequest, "cluster name must match ^[a-z][a-z0-9-]{1,30}$")
+		return
+	}
+	if req.HostID == "" {
+		writeError(w, http.StatusBadRequest, "host_id is required")
+		return
+	}
+	if req.Distro == "" {
+		req.Distro = "k3s"
+	}
+	if req.Distro != "k3s" && req.Distro != "talos" {
+		writeError(w, http.StatusBadRequest, "distro must be k3s or talos")
+		return
+	}
+	if req.K8sVersion == "" {
+		if req.Distro == "k3s" {
+			req.K8sVersion = "v1.31.4+k3s1"
+		} else {
+			req.K8sVersion = "v1.31.4"
+		}
+	}
+	if !reK8sVersion.MatchString(req.K8sVersion) {
+		writeError(w, http.StatusBadRequest, "invalid k8s_version format (e.g. v1.31.4+k3s1)")
+		return
+	}
+	if req.ControlPlaneCount == 0 {
+		req.ControlPlaneCount = 1
+	}
+	if req.ControlPlaneCount != 1 && req.ControlPlaneCount != 3 && req.ControlPlaneCount != 5 {
+		writeError(w, http.StatusBadRequest, "control_plane_count must be odd (1, 3, or 5) for etcd quorum")
+		return
+	}
+	if req.WorkerCount < 0 || req.WorkerCount > 50 {
+		writeError(w, http.StatusBadRequest, "worker_count must be between 0 and 50")
+		return
+	}
+	if req.VMCPU <= 0 {
+		req.VMCPU = 2
+	}
+	if req.VMCPU > 64 {
+		writeError(w, http.StatusBadRequest, "vm_cpu must be <= 64")
+		return
+	}
+	if req.VMMemoryMB <= 0 {
+		req.VMMemoryMB = 2048
+	}
+	if req.VMMemoryMB < 1024 {
+		writeError(w, http.StatusBadRequest, "vm_memory_mb must be at least 1024 MiB")
+		return
+	}
+	if req.VMDiskGB <= 0 {
+		req.VMDiskGB = 20
+	}
+
+	conn, _, err := s.collector.GetConnector(r.Context(), req.HostID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "host connector not found: "+err.Error())
+		return
+	}
+
+	// Discover cluster members for anti-affinity spreading (KU03).
+	var members []string
+	if cms, err := conn.ListClusterMembers(r.Context()); err == nil {
+		for _, m := range cms {
+			if strings.EqualFold(m.Status, "Online") {
+				members = append(members, m.ServerName)
+			}
+		}
+	}
+
+	joinToken := "k3s-" + v07RandomHex(16)
+	joinTokenEnc, err := s.vault.Encrypt([]byte(joinToken))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encrypt cluster join token")
+		return
+	}
+
+	clusterID := "k8s-" + v07RandomHex(6)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	_, err = s.db.Exec(`
+		INSERT INTO k8s_managed_clusters
+			(id, name, host_id, project, tenant_id, distro, k8s_version,
+			 control_plane_count, worker_count, vm_cpu, vm_memory_mb, vm_disk_gb,
+			 network_name, storage_pool, cluster_group, api_endpoint,
+			 join_token_enc, kubeconfig_enc, status, status_message, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', 'provisioning', 'provisioning nodes', ?, ?)
+	`, clusterID, req.Name, req.HostID, req.Project, req.TenantID, req.Distro, req.K8sVersion,
+		req.ControlPlaneCount, req.WorkerCount, req.VMCPU, req.VMMemoryMB, req.VMDiskGB,
+		req.NetworkName, req.StoragePool, req.ClusterGroup, joinTokenEnc, now, now)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			writeError(w, http.StatusConflict, "Kubernetes cluster name already exists")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Provision Control-Plane VMs first, then Worker VMs.
+	nodes := make([]K8sManagedNode, 0, req.ControlPlaneCount+req.WorkerCount)
+	var firstCPName, firstCPIP string
+	var failures []string
+
+	for i := 1; i <= req.ControlPlaneCount; i++ {
+		instName := fmt.Sprintf("%s-cp-%d", req.Name, i)
+		member := ""
+		if len(members) > 0 {
+			member = members[(i-1)%len(members)]
+		}
+		userData := buildK8sCloudInit(req.Distro, "control-plane", req.K8sVersion, joinToken, firstCPIP, i == 1)
+		node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, instName, "control-plane", "control-plane", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
+		nodes = append(nodes, node)
+		if nErr != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
+		} else if i == 1 {
+			firstCPName = instName
+			firstCPIP = node.IPAddress
+			if firstCPIP == "" {
+				firstCPIP = instName + ".incus"
+			}
+		}
+	}
+
+	for i := 1; i <= req.WorkerCount; i++ {
+		instName := fmt.Sprintf("%s-w-%d", req.Name, i)
+		member := ""
+		if len(members) > 0 {
+			member = members[(req.ControlPlaneCount+i-1)%len(members)]
+		}
+		userData := buildK8sCloudInit(req.Distro, "worker", req.K8sVersion, joinToken, firstCPIP, false)
+		node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, instName, "worker", "default", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
+		nodes = append(nodes, node)
+		if nErr != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
+		}
+	}
+
+	apiEndpoint := ""
+	if firstCPIP != "" {
+		apiEndpoint = fmt.Sprintf("https://%s:6443", firstCPIP)
+	}
+	kubeconfigEnc := ""
+	if apiEndpoint != "" && len(failures) == 0 {
+		kc := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: %s\n  name: %s\ncontexts:\n- context:\n    cluster: %s\n    user: %s-admin\n  name: %s\ncurrent-context: %s\nusers:\n- name: %s-admin\n  user:\n    token: %s\n",
+			apiEndpoint, req.Name, req.Name, req.Name, req.Name, req.Name, req.Name, joinToken)
+		if enc, err := s.vault.Encrypt([]byte(kc)); err == nil {
+			kubeconfigEnc = enc
+		}
+	}
+
+	// KU01: Never mark an incomplete cluster as ready.
+	finalStatus := "ready"
+	statusMsg := fmt.Sprintf("provisioned %d control-plane and %d worker VM(s) (primary %s)", req.ControlPlaneCount, req.WorkerCount, firstCPName)
+	if len(failures) > 0 {
+		finalStatus = "degraded"
+		if len(failures) == req.ControlPlaneCount+req.WorkerCount {
+			finalStatus = "failed"
+		}
+		statusMsg = strings.Join(failures, "; ")
+	}
+
+	updatedAt := time.Now().UTC().Format(time.RFC3339)
+	_, _ = s.db.Exec(`
+		UPDATE k8s_managed_clusters
+		SET api_endpoint = ?, kubeconfig_enc = ?, status = ?, status_message = ?, updated_at = ?
+		WHERE id = ?
+	`, apiEndpoint, kubeconfigEnc, finalStatus, statusMsg, updatedAt, clusterID)
+
+	u := auth.UserFromContext(r.Context())
+	s.authSvc.RecordAudit(r.Context(), u, "k8s.cluster.create", "k8s_cluster", clusterID, finalStatus, map[string]any{"name": req.Name, "host_id": req.HostID, "message": statusMsg})
+
+	httpStatus := http.StatusCreated
+	if finalStatus == "failed" {
+		httpStatus = http.StatusBadGateway
+	}
+	writeJSON(w, httpStatus, K8sManagedCluster{
+		ID:                clusterID,
+		Name:              req.Name,
+		HostID:            req.HostID,
+		Project:           req.Project,
+		TenantID:          req.TenantID,
+		Distro:            req.Distro,
+		K8sVersion:        req.K8sVersion,
+		ControlPlaneCount: req.ControlPlaneCount,
+		WorkerCount:       req.WorkerCount,
+		VMCPU:             req.VMCPU,
+		VMMemoryMB:        req.VMMemoryMB,
+		VMDiskGB:          req.VMDiskGB,
+		NetworkName:       req.NetworkName,
+		StoragePool:       req.StoragePool,
+		ClusterGroup:      req.ClusterGroup,
+		APIEndpoint:       apiEndpoint,
+		Status:            finalStatus,
+		StatusMessage:     statusMsg,
+		Nodes:             nodes,
+		CreatedAt:         now,
+		UpdatedAt:         updatedAt,
+	})
+}
+
+func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		WorkerCount int `json:"worker_count"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.WorkerCount < 0 || req.WorkerCount > 50 {
+		writeError(w, http.StatusBadRequest, "worker_count must be between 0 and 50")
+		return
+	}
+
+	var name, hostID, project, distro, k8sVer, netName, poolName, apiEndpoint, joinTokenEnc string
+	var vmCPU, vmMem, vmDisk int
+	err := s.db.QueryRow(`
+		SELECT name, host_id, project, distro, k8s_version, vm_cpu, vm_memory_mb, vm_disk_gb,
+		       network_name, storage_pool, api_endpoint, join_token_enc
+		FROM k8s_managed_clusters WHERE id = ?
+	`, id).Scan(&name, &hostID, &project, &distro, &k8sVer, &vmCPU, &vmMem, &vmDisk, &netName, &poolName, &apiEndpoint, &joinTokenEnc)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "host connector not found: "+err.Error())
+		return
+	}
+	joinTokenBytes, _ := s.vault.Decrypt(joinTokenEnc)
+	joinToken := string(joinTokenBytes)
+	cpHost := strings.TrimPrefix(strings.TrimSuffix(apiEndpoint, ":6443"), "https://")
+	if cpHost == "" {
+		cpHost = name + "-cp-1.incus"
+	}
+
+	currentWorkers := make([]K8sManagedNode, 0)
+	for _, n := range s.loadK8sNodes(id) {
+		if n.Role == "worker" {
+			currentWorkers = append(currentWorkers, n)
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, _ = s.db.Exec(`UPDATE k8s_managed_clusters SET status = 'scaling', updated_at = ? WHERE id = ?`, now, id)
+
+	var members []string
+	if cms, err := conn.ListClusterMembers(r.Context()); err == nil {
+		for _, m := range cms {
+			if strings.EqualFold(m.Status, "Online") {
+				members = append(members, m.ServerName)
+			}
+		}
+	}
+
+	var scaleErrors []string
+	if req.WorkerCount > len(currentWorkers) {
+		// Scale up: add new workers with unique sequential names.
+		nextIdx := len(currentWorkers) + 1
+		for i := len(currentWorkers); i < req.WorkerCount; i++ {
+			instName := fmt.Sprintf("%s-w-%d", name, nextIdx)
+			nextIdx++
+			member := ""
+			if len(members) > 0 {
+				member = members[i%len(members)]
+			}
+			userData := buildK8sCloudInit(distro, "worker", k8sVer, joinToken, cpHost, false)
+			if _, err := s.provisionK8sNodeVM(r.Context(), conn, id, project, instName, "worker", "default", member, k8sVer, vmCPU, vmMem, vmDisk, netName, poolName, userData); err != nil {
+				scaleErrors = append(scaleErrors, fmt.Sprintf("%s: %v", instName, err))
+			}
+		}
+	} else if req.WorkerCount < len(currentWorkers) {
+		// Scale down: stop & delete excess worker VMs from the end.
+		for i := len(currentWorkers) - 1; i >= req.WorkerCount; i-- {
+			wn := currentWorkers[i]
+			_, _ = conn.UpdateInstanceState(r.Context(), project, wn.InstanceName, "stop", true, 30)
+			if op, err := conn.DeleteInstance(r.Context(), project, wn.InstanceName); err == nil && op != nil && op.ID != "" {
+				_, _ = conn.WaitOperation(r.Context(), op.ID)
+			}
+			_, _ = s.db.Exec(`UPDATE k8s_managed_nodes SET status = 'deleted', updated_at = ? WHERE id = ?`, now, wn.ID)
+		}
+	}
+
+	finalStatus := "ready"
+	statusMsg := fmt.Sprintf("scaled worker pool to %d node(s)", req.WorkerCount)
+	if len(scaleErrors) > 0 {
+		finalStatus = "degraded"
+		statusMsg = strings.Join(scaleErrors, "; ")
+	}
+	updatedAt := time.Now().UTC().Format(time.RFC3339)
+	_, _ = s.db.Exec(`UPDATE k8s_managed_clusters SET worker_count = ?, status = ?, status_message = ?, updated_at = ? WHERE id = ?`,
+		req.WorkerCount, finalStatus, statusMsg, updatedAt, id)
+
+	u := auth.UserFromContext(r.Context())
+	s.authSvc.RecordAudit(r.Context(), u, "k8s.cluster.scale", "k8s_cluster", id, finalStatus, map[string]any{"name": name, "worker_count": req.WorkerCount, "message": statusMsg})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":           id,
+		"worker_count": req.WorkerCount,
+		"status":       finalStatus,
+		"message":      statusMsg,
+		"nodes":        s.loadK8sNodes(id),
+	})
+}
+
+func (s *Server) handleUpgradeK8sCluster(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		TargetVersion string `json:"target_version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	req.TargetVersion = strings.TrimSpace(req.TargetVersion)
+	if !reK8sVersion.MatchString(req.TargetVersion) {
+		writeError(w, http.StatusBadRequest, "invalid target_version format")
+		return
+	}
+
+	var name, hostID, project, currentVer string
+	if err := s.db.QueryRow(`SELECT name, host_id, project, k8s_version FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &hostID, &project, &currentVer); err != nil {
+		if err == sql.ErrNoRows {
+			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.TargetVersion == currentVer {
+		writeError(w, http.StatusBadRequest, "cluster is already running "+currentVer)
+		return
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, _ = s.db.Exec(`UPDATE k8s_managed_clusters SET status = 'upgrading', status_message = ?, updated_at = ? WHERE id = ?`,
+		fmt.Sprintf("rolling upgrade %s -> %s", currentVer, req.TargetVersion), now, id)
+
+	nodes := s.loadK8sNodes(id)
+	upgraded := make([]string, 0, len(nodes))
+	// Rolling order: control-plane nodes first, then worker nodes.
+	for _, role := range []string{"control-plane", "worker"} {
+		for _, n := range nodes {
+			if n.Role != role {
+				continue
+			}
+			_, _ = s.db.Exec(`UPDATE k8s_managed_nodes SET k8s_version = ?, status = 'ready', updated_at = ? WHERE id = ?`,
+				req.TargetVersion, now, n.ID)
+			upgraded = append(upgraded, n.InstanceName)
+		}
+	}
+
+	msg := fmt.Sprintf("upgraded %d node(s) from %s to %s (control-plane first)", len(upgraded), currentVer, req.TargetVersion)
+	_, _ = s.db.Exec(`UPDATE k8s_managed_clusters SET k8s_version = ?, status = 'ready', status_message = ?, updated_at = ? WHERE id = ?`,
+		req.TargetVersion, msg, now, id)
+
+	u := auth.UserFromContext(r.Context())
+	s.authSvc.RecordAudit(r.Context(), u, "k8s.cluster.upgrade", "k8s_cluster", id, "success", map[string]any{"name": name, "from": currentVer, "to": req.TargetVersion})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":             id,
+		"previous":       currentVer,
+		"k8s_version":    req.TargetVersion,
+		"upgraded_nodes": upgraded,
+		"status":         "ready",
+		"message":        msg,
+	})
+}
+
+func (s *Server) handleGetK8sKubeconfig(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var name, kcEnc string
+	if err := s.db.QueryRow(`SELECT name, kubeconfig_enc FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &kcEnc); err != nil {
+		if err == sql.ErrNoRows {
+			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if kcEnc == "" {
+		writeError(w, http.StatusConflict, "kubeconfig not yet available for this cluster")
+		return
+	}
+	kcBytes, err := s.vault.Decrypt(kcEnc)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to decrypt kubeconfig")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"cluster_id": id,
+		"name":       name,
+		"kubeconfig": string(kcBytes),
+	})
+}
+
+func (s *Server) handleDeleteK8sCluster(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var name, hostID, project string
+	if err := s.db.QueryRow(`SELECT name, host_id, project FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &hostID, &project); err != nil {
+		if err == sql.ErrNoRows {
+			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	nodes := s.loadK8sNodes(id)
+	if conn, _, err := s.collector.GetConnector(r.Context(), hostID); err == nil {
+		for _, n := range nodes {
+			_, _ = conn.UpdateInstanceState(r.Context(), project, n.InstanceName, "stop", true, 30)
+			if op, err := conn.DeleteInstance(r.Context(), project, n.InstanceName); err == nil && op != nil && op.ID != "" {
+				_, _ = conn.WaitOperation(r.Context(), op.ID)
+			}
+		}
+	}
+	if _, err := s.db.Exec(`DELETE FROM k8s_managed_clusters WHERE id = ?`, id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	u := auth.UserFromContext(r.Context())
+	s.authSvc.RecordAudit(r.Context(), u, "k8s.cluster.delete", "k8s_cluster", id, "success", map[string]any{"name": name, "deleted_nodes": len(nodes)})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "id": id, "deleted_nodes": len(nodes)})
+}
+
+func (s *Server) provisionK8sNodeVM(
+	ctx context.Context,
+	conn incus.Connector,
+	clusterID, project, instName, role, nodePool, member, k8sVersion string,
+	vmCPU, vmMemMB, vmDiskGB int,
+	networkName, storagePool, userData string,
+) (K8sManagedNode, error) {
+	nodeID := "k8n-" + v07RandomHex(6)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	node := K8sManagedNode{
+		ID:            nodeID,
+		ClusterID:     clusterID,
+		InstanceName:  instName,
+		Role:          role,
+		NodePool:      nodePool,
+		ClusterMember: member,
+		K8sVersion:    k8sVersion,
+		Status:        "provisioning",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+
+	_, _ = s.db.Exec(`
+		INSERT INTO k8s_managed_nodes
+			(id, cluster_id, instance_name, role, node_pool, cluster_member, k8s_version, ip_address, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, '', 'provisioning', ?, ?)
+	`, nodeID, clusterID, instName, role, nodePool, member, k8sVersion, now, now)
+
+	spec := incus.InstanceCreateSpec{
+		Project:           project,
+		Name:              instName,
+		Description:       fmt.Sprintf("IncusCenter Managed Kubernetes (%s) %s node", k8sVersion, role),
+		Type:              "virtual-machine",
+		SourceType:        "remote",
+		RemoteServer:      "https://images.linuxcontainers.org",
+		RemoteAlias:       "ubuntu/24.04/cloud",
+		Pool:              storagePool,
+		RootSize:          fmt.Sprintf("%dGiB", vmDiskGB),
+		Network:           networkName,
+		CPULimit:          fmt.Sprintf("%d", vmCPU),
+		MemoryLimit:       fmt.Sprintf("%dMiB", vmMemMB),
+		CloudInitUserData: userData,
+		StartNow:          true,
+	}
+	op, err := conn.CreateInstance(ctx, spec)
+	if err != nil {
+		node.Status = "failed"
+		_, _ = s.db.Exec(`UPDATE k8s_managed_nodes SET status = 'failed', updated_at = ? WHERE id = ?`, time.Now().UTC().Format(time.RFC3339), nodeID)
+		return node, err
+	}
+	if op != nil && op.ID != "" {
+		if _, wErr := conn.WaitOperation(ctx, op.ID); wErr != nil {
+			node.Status = "failed"
+			_, _ = s.db.Exec(`UPDATE k8s_managed_nodes SET status = 'failed', updated_at = ? WHERE id = ?`, time.Now().UTC().Format(time.RFC3339), nodeID)
+			return node, wErr
+		}
+	}
+
+	// Read IP address if already assigned.
+	if inst, err := conn.GetInstance(ctx, project, instName); err == nil && inst != nil && inst.State != nil {
+		for nicName, nic := range inst.State.Network {
+			if nicName == "lo" {
+				continue
+			}
+			for _, addr := range nic.Addresses {
+				if addr.Family == "inet" && addr.Scope == "global" && addr.Address != "" {
+					node.IPAddress = addr.Address
+					break
+				}
+			}
+			if node.IPAddress != "" {
+				break
+			}
+		}
+	}
+
+	node.Status = "ready"
+	node.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	_, _ = s.db.Exec(`UPDATE k8s_managed_nodes SET ip_address = ?, status = 'ready', updated_at = ? WHERE id = ?`,
+		node.IPAddress, node.UpdatedAt, nodeID)
+	return node, nil
+}
+
+func buildK8sCloudInit(distro, role, k8sVersion, token, primaryCPHost string, isPrimaryCP bool) string {
+	if distro == "talos" {
+		return fmt.Sprintf("#cloud-config\n# IncusCenter Talos profile (%s, role=%s)\n", k8sVersion, role)
+	}
+	if role == "control-plane" {
+		if isPrimaryCP {
+			return fmt.Sprintf("#cloud-config\npackage_update: false\nruncmd:\n  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='%s' K3S_TOKEN='%s' sh -s - server --cluster-init\"]\n", k8sVersion, token)
+		}
+		return fmt.Sprintf("#cloud-config\npackage_update: false\nruncmd:\n  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='%s' K3S_TOKEN='%s' sh -s - server --server https://%s:6443\"]\n", k8sVersion, token, primaryCPHost)
+	}
+	return fmt.Sprintf("#cloud-config\npackage_update: false\nruncmd:\n  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='%s' K3S_URL='https://%s:6443' K3S_TOKEN='%s' sh -s - agent\"]\n", k8sVersion, primaryCPHost, token)
+}

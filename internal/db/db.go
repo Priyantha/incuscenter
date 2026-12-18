@@ -1226,7 +1226,109 @@ var schemaMigrations = []SchemaMigration{
 		}
 		return nil
 	}},
+	{
+		Version: 7,
+		Name:    "0007_v0_7_sdn_ops_k8s",
+		Apply: func(conn *sql.DB) error {
+			if _, err := conn.Exec(migration0007SQL); err != nil {
+				return fmt.Errorf("migration 0007: %w", err)
+			}
+			return nil
+		},
+	},
 }
+
+const migration0007SQL = `
+CREATE TABLE IF NOT EXISTS sdn_vpcs (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	tenant_id INTEGER NOT NULL DEFAULT 0,
+	ovn_network TEXT NOT NULL DEFAULT '',
+	ipv4_cidr TEXT NOT NULL DEFAULT '',
+	ipv6_cidr TEXT NOT NULL DEFAULT '',
+	uplink_network TEXT NOT NULL DEFAULT '',
+	snat_enabled INTEGER NOT NULL DEFAULT 1,
+	isolation_mode TEXT NOT NULL DEFAULT 'strict' CHECK(isolation_mode IN ('strict', 'peered')),
+	status TEXT NOT NULL DEFAULT 'active',
+	description TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_sdn_vpcs_host_project ON sdn_vpcs(host_id, project);
+
+CREATE TABLE IF NOT EXISTS sdn_vpc_peerings (
+	id TEXT PRIMARY KEY,
+	source_vpc_id TEXT NOT NULL REFERENCES sdn_vpcs(id) ON DELETE CASCADE,
+	target_vpc_id TEXT NOT NULL REFERENCES sdn_vpcs(id) ON DELETE CASCADE,
+	direction TEXT NOT NULL DEFAULT 'bidirectional' CHECK(direction IN ('bidirectional', 'egress_only')),
+	allowed_cidrs TEXT NOT NULL DEFAULT '[]',
+	action TEXT NOT NULL DEFAULT 'allow' CHECK(action IN ('allow', 'deny')),
+	status TEXT NOT NULL DEFAULT 'active',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(source_vpc_id, target_vpc_id)
+);
+
+CREATE TABLE IF NOT EXISTS sdn_acl_rules (
+	id TEXT PRIMARY KEY,
+	vpc_id TEXT NOT NULL REFERENCES sdn_vpcs(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	direction TEXT NOT NULL DEFAULT 'ingress' CHECK(direction IN ('ingress', 'egress')),
+	priority INTEGER NOT NULL DEFAULT 100,
+	action TEXT NOT NULL DEFAULT 'allow' CHECK(action IN ('allow', 'drop', 'reject')),
+	protocol TEXT NOT NULL DEFAULT 'any' CHECK(protocol IN ('any', 'tcp', 'udp', 'icmp')),
+	source_cidr TEXT NOT NULL DEFAULT '0.0.0.0/0',
+	destination_cidr TEXT NOT NULL DEFAULT '0.0.0.0/0',
+	port_range TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	description TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_sdn_acl_rules_vpc ON sdn_acl_rules(vpc_id, direction, priority);
+
+CREATE TABLE IF NOT EXISTS k8s_managed_clusters (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	tenant_id INTEGER NOT NULL DEFAULT 0,
+	distro TEXT NOT NULL DEFAULT 'k3s' CHECK(distro IN ('k3s', 'talos')),
+	k8s_version TEXT NOT NULL DEFAULT 'v1.31.4+k3s1',
+	control_plane_count INTEGER NOT NULL DEFAULT 1,
+	worker_count INTEGER NOT NULL DEFAULT 2,
+	vm_cpu INTEGER NOT NULL DEFAULT 2,
+	vm_memory_mb INTEGER NOT NULL DEFAULT 2048,
+	vm_disk_gb INTEGER NOT NULL DEFAULT 20,
+	network_name TEXT NOT NULL DEFAULT '',
+	storage_pool TEXT NOT NULL DEFAULT '',
+	cluster_group TEXT NOT NULL DEFAULT '',
+	api_endpoint TEXT NOT NULL DEFAULT '',
+	join_token_enc TEXT NOT NULL DEFAULT '',
+	kubeconfig_enc TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'provisioning',
+	status_message TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_k8s_managed_clusters_host ON k8s_managed_clusters(host_id, project);
+
+CREATE TABLE IF NOT EXISTS k8s_managed_nodes (
+	id TEXT PRIMARY KEY,
+	cluster_id TEXT NOT NULL REFERENCES k8s_managed_clusters(id) ON DELETE CASCADE,
+	instance_name TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'worker' CHECK(role IN ('control-plane', 'worker')),
+	node_pool TEXT NOT NULL DEFAULT 'default',
+	cluster_member TEXT NOT NULL DEFAULT '',
+	k8s_version TEXT NOT NULL DEFAULT '',
+	ip_address TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'provisioning',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(cluster_id, instance_name)
+);
+CREATE INDEX IF NOT EXISTS idx_k8s_managed_nodes_cluster ON k8s_managed_nodes(cluster_id, role);
+`
 
 var drsGainColumns = map[string]string{
 	"min_iops_gain_absolute": "DOUBLE PRECISION NOT NULL DEFAULT 50",

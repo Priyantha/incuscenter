@@ -521,6 +521,11 @@ func (s *Server) Handler() http.Handler {
 	s.registerResourcePoolRoutes(mux)
 	s.registerStorageDRSRoutes(mux)
 
+	// v0.7.0 Epics: NSX/OVN Tenant VPCs & Microsegmentation, VCF Operations (Rightsizing/What-If/Log Correlation) & Managed Kubernetes Lifecycle
+	s.registerSDNVPCRoutes(mux)
+	s.registerVCFOpsRoutes(mux)
+	s.registerK8sLifecycleRoutes(mux)
+
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": time.Now().UTC()})
