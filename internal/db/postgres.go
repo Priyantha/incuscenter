@@ -100,29 +100,61 @@ func TranslateSchemaToPostgres(sqliteDDL string) string {
 }
 
 func migratePostgres(conn *sql.DB) error {
-	pgDDL := TranslateSchemaToPostgres(schemaSQL)
-	for _, stmt := range splitSQLStatements(pgDDL) {
-		if _, err := conn.Exec(stmt); err != nil {
-			preview := stmt
-			if len(preview) > 120 {
-				preview = preview[:120] + "..."
-			}
-			return fmt.Errorf("exec postgres DDL (%s): %w", preview, err)
+	if _, err := conn.Exec(`
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version BIGINT PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)
+	`); err != nil {
+		return fmt.Errorf("create postgres schema_migrations: %w", err)
+	}
+	applied := map[int]bool{}
+	rows, err := conn.Query(`SELECT version FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("read postgres schema_migrations: %w", err)
+	}
+	for rows.Next() {
+		var v int
+		if rows.Scan(&v) == nil {
+			applied[v] = true
 		}
 	}
-	// Idempotent column additions for existing PostgreSQL deployments.
-	alterStmts := []string{
-		`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BIGINT NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret_enc TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enrolled_at TIMESTAMPTZ`,
-		`ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id BIGINT`,
-		`ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS entry_hash TEXT NOT NULL DEFAULT ''`,
+	_ = rows.Close()
+
+	if !applied[1] {
+		pgDDL := TranslateSchemaToPostgres(schemaSQL)
+		for _, stmt := range splitSQLStatements(pgDDL) {
+			if _, err := conn.Exec(stmt); err != nil {
+				preview := stmt
+				if len(preview) > 120 {
+					preview = preview[:120] + "..."
+				}
+				return fmt.Errorf("exec postgres DDL (%s): %w", preview, err)
+			}
+		}
+		if _, err := conn.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, 1, "0001_baseline_v0_5_schema"); err != nil {
+			return fmt.Errorf("record postgres migration 1: %w", err)
+		}
 	}
-	for _, stmt := range alterStmts {
-		if _, err := conn.Exec(stmt); err != nil {
-			return fmt.Errorf("alter postgres table: %w", err)
+	if !applied[2] {
+		// Idempotent column additions for existing PostgreSQL deployments.
+		alterStmts := []string{
+			`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BIGINT NOT NULL DEFAULT 0`,
+			`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret_enc TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enrolled_at TIMESTAMPTZ`,
+			`ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id BIGINT`,
+			`ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS entry_hash TEXT NOT NULL DEFAULT ''`,
+		}
+		for _, stmt := range alterStmts {
+			if _, err := conn.Exec(stmt); err != nil {
+				return fmt.Errorf("alter postgres table: %w", err)
+			}
+		}
+		if _, err := conn.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, 2, "0002_legacy_columns_and_tenant_roles"); err != nil {
+			return fmt.Errorf("record postgres migration 2: %w", err)
 		}
 	}
 	return nil

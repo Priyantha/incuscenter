@@ -16,7 +16,7 @@ SERVICE_FILE="/etc/systemd/system/incuscenter.service"
 ACTION="install"
 VERSION=""
 BIND_ADDR="127.0.0.1:8080"
-COOKIE_SECURE="true"
+COOKIE_SECURE="false"
 
 for arg in "$@"; do
   case "$arg" in
@@ -24,7 +24,7 @@ for arg in "$@"; do
     --uninstall) ACTION="uninstall" ;;
     --version=*) VERSION="${arg#*=}" ;;
     --bind=*) BIND_ADDR="${arg#*=}" ;;
-    --insecure-http) COOKIE_SECURE="false" ;;
+    --cookie-secure) COOKIE_SECURE="true" ;;
   esac
 done
 
@@ -98,6 +98,7 @@ if [ "$ACTION" = "install" ]; then
     MASTER_KEY="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     cat > "$ENV_FILE" <<EOF
 # Bind to loopback by default; place a TLS reverse proxy (Caddy/nginx) in front for remote access.
+# Set INCUSCENTER_COOKIE_SECURE=true once your reverse proxy terminates HTTPS (browsers drop Secure cookies over plain HTTP).
 INCUSCENTER_LISTEN=${BIND_ADDR}
 INCUSCENTER_COOKIE_SECURE=${COOKIE_SECURE}
 INCUSCENTER_DATA_DIR=${DATA_DIR}
@@ -142,6 +143,6 @@ systemctl --no-pager status incuscenter | head -n 12 || true
 
 echo ""
 echo "==> IncusCenter ${VERSION} is installed and running on ${BIND_ADDR} (cookie_secure=${COOKIE_SECURE})!"
-echo "    Recommended: put a TLS reverse proxy (Caddy/nginx) in front of http://${BIND_ADDR}"
-echo "    Or open locally via SSH tunnel: ssh -L 8080:127.0.0.1:8080 <user>@<server> -> http://127.0.0.1:8080"
+echo "    Local access via SSH tunnel: ssh -L 8080:127.0.0.1:8080 <user>@<server> -> http://127.0.0.1:8080"
+echo "    Production HTTPS: place Caddy/nginx in front of http://${BIND_ADDR}, then set INCUSCENTER_COOKIE_SECURE=true in ${ENV_FILE} and restart incuscenter."
 echo "    Config: ${ENV_FILE}"

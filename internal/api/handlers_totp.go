@@ -135,12 +135,29 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ip := clientIP(r)
+	totpThrottleID := "totp:" + user.Username
+	if locked, retryAfter := s.authSvc.CheckLoginThrottle(totpThrottleID, ip); locked {
+		_, _ = s.db.ExecContext(r.Context(), `DELETE FROM totp_challenges WHERE token_hash = ?`, tokenHash)
+		s.authSvc.RecordAudit(r.Context(), user, "auth.login.totp.throttled", "user", user.Username, "throttled", map[string]string{"ip": ip})
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, auth.ErrLoginThrottled.Error())
+		return
+	}
+
 	var generatedRecovery []string
 	usedRecovery := false
 
 	if purpose == "enroll" {
 		secret, err := s.vault.Decrypt(pendingSecretEnc)
 		if err != nil || !auth.VerifyTOTPCode(string(secret), req.Code, time.Now().UTC()) {
+			lockedNow, failCount := s.authSvc.RecordLoginFailure(totpThrottleID, ip)
+			s.authSvc.RecordAudit(r.Context(), user, "auth.totp.enroll", "user", user.Username, "failed", map[string]any{"ip": ip, "failures": failCount, "locked": lockedNow})
+			if lockedNow {
+				_, _ = s.db.ExecContext(r.Context(), `DELETE FROM totp_challenges WHERE token_hash = ?`, tokenHash)
+				writeError(w, http.StatusTooManyRequests, auth.ErrLoginThrottled.Error())
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "invalid verification code")
 			return
 		}
@@ -166,13 +183,20 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		ok, rec := s.verifyUserTOTPOrRecovery(r.Context(), userID, req.Code)
 		if !ok {
-			s.authSvc.RecordAudit(r.Context(), user, "auth.login.totp", "user", user.Username, "failed", map[string]string{"ip": clientIP(r)})
+			lockedNow, failCount := s.authSvc.RecordLoginFailure(totpThrottleID, ip)
+			s.authSvc.RecordAudit(r.Context(), user, "auth.login.totp", "user", user.Username, "failed", map[string]any{"ip": ip, "failures": failCount, "locked": lockedNow})
+			if lockedNow {
+				_, _ = s.db.ExecContext(r.Context(), `DELETE FROM totp_challenges WHERE token_hash = ?`, tokenHash)
+				writeError(w, http.StatusTooManyRequests, auth.ErrLoginThrottled.Error())
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "invalid authenticator or recovery code")
 			return
 		}
 		usedRecovery = rec
 	}
 
+	s.authSvc.ResetLoginThrottle(totpThrottleID, ip)
 	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM totp_challenges WHERE token_hash = ?`, tokenHash)
 	token, _, err := s.authSvc.IssueSession(r.Context(), user, clientIP(r), r.UserAgent())
 	if err != nil {

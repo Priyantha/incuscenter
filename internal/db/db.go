@@ -1141,7 +1141,8 @@ type SchemaMigration struct {
 }
 
 // schemaMigrations is the ordered, forward-only migration registry.
-// Never edit or reorder applied migrations; always append a new higher Version.
+// IMPORTANT: schemaSQL (Version 1) is FROZEN. Never modify schemaSQL or reorder applied migrations;
+// any future schema change MUST be appended as Version 3+ (and mirrored in migratePostgres).
 var schemaMigrations = []SchemaMigration{
 	{
 		Version: 1,
