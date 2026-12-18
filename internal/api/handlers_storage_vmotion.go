@@ -37,7 +37,9 @@ type storageRequest struct {
 }
 
 type storagePlan struct {
-	minimumFree int64
+	minimumFree, total int64
+	drsThreshold       int
+	drsReserved        int64
 	storageRequest
 	conn                                                 incus.Connector
 	source, member, status, driver                       string
@@ -157,6 +159,7 @@ func (s *Server) planStorage(ctx context.Context, r storageRequest) (*storagePla
 	if target == nil || target.SpaceTotal == nil || target.SpaceUsed == nil || *target.SpaceUsed < 0 || *target.SpaceTotal <= *target.SpaceUsed {
 		return nil, errors.New("destination pool missing, full or capacity unavailable")
 	}
+	p.total = *target.SpaceTotal
 	p.free = *target.SpaceTotal - *target.SpaceUsed
 	p.driver = target.Driver
 	if p.size <= 0 || p.size > p.free {
@@ -253,7 +256,16 @@ func (p *storagePlan) slot(ctx context.Context, d *sql.DB, owner string) error {
 	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(reserved_bytes),0) FROM storage_moves WHERE target_path=? AND expires_at>?", dst, now).Scan(&used); err != nil {
 		return err
 	}
+	if used < 0 || used > p.free || p.minimumFree > p.free-used {
+		return errors.New("insufficient unreserved capacity")
+	}
 	p.available = p.free - used - p.minimumFree
+	if p.drsThreshold > 0 && used > p.drsReserved {
+		return errors.New("destination reservations changed since DRS preflight")
+	}
+	if p.drsThreshold > 0 && 100*(float64(p.total-p.free+used)+float64(p.size)) >= float64(p.drsThreshold)*float64(p.total) {
+		return errors.New("DRS destination threshold reached during reservation")
+	}
 	if p.available < p.size {
 		return errors.New("insufficient unreserved capacity")
 	}

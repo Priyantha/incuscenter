@@ -3,7 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
+
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"incuscenter/internal/auth"
@@ -137,30 +138,21 @@ func (s *Server) handleUpdateStorageDRSConfig(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "config": s.loadStorageDRSConfig(r.Context())})
 }
 
+var storageCycle sync.Mutex
+
 func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storageDRSHistoryRecord, error) {
+	if !storageCycle.TryLock() {
+		return storageDRSHistoryRecord{}, fmt.Errorf("storage DRS cycle already running")
+	}
+	defer storageCycle.Unlock()
+	epoch := s.controlEpoch()
 	cfg := s.loadStorageDRSConfig(ctx)
 	snaps, err := s.collector.GetAllSnapshots(ctx)
 	if err != nil {
 		return storageDRSHistoryRecord{}, err
 	}
 
-	epoch := s.controlEpoch()
-	type sdrsAction struct {
-		TargetMember  string  `json:"target_cluster_member,omitempty"`
-		RequiredBytes int64   `json:"required_bytes,omitempty"`
-		HostID        string  `json:"host_id"`
-		Project       string  `json:"project"`
-		InstanceName  string  `json:"instance_name"`
-		SourcePool    string  `json:"source_pool"`
-		TargetPool    string  `json:"target_pool"`
-		Reason        string  `json:"reason"`
-		TriggerKind   string  `json:"trigger_kind"` // space_threshold | space_imbalance | io_pressure
-		DeltaPct      float64 `json:"delta_pct"`
-		Status        string  `json:"status"` // recommended | executed | skipped
-	}
-
-	actions := []sdrsAction{}
-	budget := newStorageBudget()
+	actions := []balanceAction{}
 	proposals, executed, skipped := 0, 0, 0
 
 	// Query recent per-instance disk IOPS (read+write) from metric_samples_instance (last 10 minutes) for I/O pressure detection.
@@ -187,7 +179,6 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 		}
 	}
 
-	// Evaluate each online host's storage pools independently.
 	for _, sn := range snaps {
 		if proposals >= cfg.MaxMigrationsPerCycle {
 			break
@@ -195,156 +186,23 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 		if sn.Host.Status != "online" || len(sn.StoragePools) < 2 {
 			continue
 		}
-		type poolStat struct {
-			name    string
-			driver  string
-			usedPct float64
-			freeB   uint64
-			iops    float64
+		batch, e := s.balanceHost(ctx, sn, cfg, iopsByInst, cfg.MaxMigrationsPerCycle-proposals, epoch)
+		if e != nil {
+			return storageDRSHistoryRecord{}, e
 		}
-		var stats []poolStat
-		poolIdx := map[string]int{}
-		for _, p := range sn.StoragePools {
-			if p.SpaceTotal == nil || *p.SpaceTotal <= 0 {
-				continue
-			}
-			var usedB int64
-			if p.SpaceUsed != nil {
-				usedB = *p.SpaceUsed
-			}
-			usedPct := float64(usedB) / float64(*p.SpaceTotal) * 100.0
-			var freeB uint64
-			if *p.SpaceTotal > usedB {
-				freeB = uint64(*p.SpaceTotal - usedB)
-			}
-			poolIdx[p.Name] = len(stats)
-			stats = append(stats, poolStat{name: p.Name, driver: p.Driver, usedPct: usedPct, freeB: freeB})
-		}
-		if len(stats) < 2 {
-			continue
-		}
-		// Aggregate IOPS per pool from resident instances.
-		for _, inst := range sn.Instances {
-			proj := inst.Project
-			if proj == "" {
-				proj = "default"
-			}
-			if rootDev, ok := inst.ExpandedDevices["root"]; ok {
-				if idx, okP := poolIdx[rootDev["pool"]]; okP {
-					stats[idx].iops += iopsByInst[sn.Host.ID+"/"+proj+"/"+inst.Name]
-				}
-			}
-		}
-
-		// Pick hottest source pool (by space or I/O) and coolest destination pool (lowest space utilization & below threshold).
-		hotPool, coolPool := stats[0], stats[0]
-		for _, st := range stats[1:] {
-			if st.usedPct > hotPool.usedPct {
-				hotPool = st
-			}
-			if st.usedPct < coolPool.usedPct {
-				coolPool = st
-			}
-		}
-		triggerKind := ""
-		delta := hotPool.usedPct - coolPool.usedPct
-		if hotPool.name != coolPool.name {
-			if hotPool.usedPct >= float64(cfg.SpaceThresholdPct) && coolPool.usedPct < float64(cfg.SpaceThresholdPct) {
-				triggerKind = "space_threshold"
-			} else if delta >= float64(cfg.ImbalanceThresholdPct) {
-				triggerKind = "space_imbalance"
-			}
-		}
-		if triggerKind == "" {
-			// Check I/O pressure imbalance across pools.
-			ioHot, ioCool := stats[0], stats[0]
-			for _, st := range stats[1:] {
-				if st.iops > ioHot.iops {
-					ioHot = st
-				}
-				if st.iops < ioCool.iops {
-					ioCool = st
-				}
-			}
-			if ioHot.name != ioCool.name && ioHot.iops >= float64(cfg.IOLatencyThresholdIOPS) && ioCool.usedPct < float64(cfg.SpaceThresholdPct) {
-				hotPool, coolPool = ioHot, ioCool
-				delta = ioHot.usedPct - ioCool.usedPct
-				triggerKind = "io_pressure"
-			}
-		}
-		if triggerKind == "" {
-			continue
-		}
-
-		// Find candidate instances residing on hotPool.
-		for _, inst := range sn.Instances {
-			if proposals >= cfg.MaxMigrationsPerCycle {
-				break
-			}
-			rootPool := ""
-			if rootDev, ok := inst.ExpandedDevices["root"]; ok {
-				rootPool = rootDev["pool"]
-			}
-			if rootPool != hotPool.name {
-				continue
-			}
-			proj := inst.Project
-			if proj == "" {
-				proj = "default"
-			}
-			cdKey := sn.Host.ID + "/" + proj + "/" + inst.Name
-			var last int64
-			err := s.db.QueryRowContext(ctx, "SELECT completed_at FROM storage_moves WHERE workload=?", cdKey).Scan(&last)
-			if err != nil && err != sql.ErrNoRows {
-				return storageDRSHistoryRecord{}, err
-			}
-			if last > 0 && time.Since(time.Unix(last, 0)) < time.Duration(cfg.CooldownMinutes)*time.Minute {
+		for _, a := range batch {
+			switch a.Status {
+			case "executed":
+				executed++
+				proposals++
+			case "recommended":
+				proposals++
+			default:
 				skipped++
-				actions = append(actions, sdrsAction{
-					HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name,
-					SourcePool: hotPool.name, TargetPool: coolPool.name, TriggerKind: triggerKind, DeltaPct: delta,
-					Status: "skipped", Reason: fmt.Sprintf("within %dm storage DRS cooldown", cfg.CooldownMinutes),
-				})
-				continue
 			}
-
-			proposals++
-			reason := fmt.Sprintf("%s: %s (%.1f%%, %.0f IOPS) -> %s (%.1f%%, %.0f IOPS)",
-				triggerKind, hotPool.name, hotPool.usedPct, hotPool.iops, coolPool.name, coolPool.usedPct, coolPool.iops)
-
-			status := "recommended"
-			var member string
-			var required int64
-			request := storageRequest{HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name, TargetPool: coolPool.name, expectedSource: hotPool.name}
-			plan, e := s.selectStorage(ctx, request, budget)
-			if e == nil {
-				member = plan.member
-				required = plan.size
-			}
-			if cfg.AutomationLevel == "fully_automated" {
-				if e == nil {
-					e = s.dispatchStorage(ctx, plan.storageRequest, epoch, nil)
-				}
-				if e != nil {
-					skipped++
-					status = "skipped"
-					reason += "; " + e.Error()
-				} else {
-					executed++
-					status = "executed"
-				}
-			} else if e != nil {
-				status = "blocked"
-				reason += "; " + e.Error()
-			}
-			actions = append(actions, sdrsAction{
-				HostID: sn.Host.ID, Project: proj, InstanceName: inst.Name,
-				SourcePool: hotPool.name, TargetPool: coolPool.name, TriggerKind: triggerKind, DeltaPct: delta,
-				Status: status, Reason: reason, TargetMember: member, RequiredBytes: required,
-			})
 		}
+		actions = append(actions, batch...)
 	}
-
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
 	recID := "sdrs-" + hex.EncodeToString(rnd[:])
@@ -353,11 +211,14 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 	detB, _ := json.Marshal(details)
 	summary := fmt.Sprintf("%d proposal(s), %d executed, %d skipped (level=%s)", proposals, executed, skipped, cfg.AutomationLevel)
 
-	_, _ = s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO storage_drs_run_history (id, trigger_source, automation_level, proposals_count, executed_count, skipped_count, details_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, recID, trigger, cfg.AutomationLevel, proposals, executed, skipped, string(detB), now)
-	_, _ = s.db.ExecContext(ctx, `
+	if err != nil {
+		return storageDRSHistoryRecord{}, fmt.Errorf("record storage DRS decisions: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO storage_drs_config
 		(id, enabled, automation_level, interval_minutes, space_threshold_pct, imbalance_threshold_pct,
 		 io_latency_threshold_iops, max_migrations_per_cycle, cooldown_minutes, respect_spbm, last_run_at, last_summary, updated_at)
@@ -365,6 +226,9 @@ func (s *Server) runStorageDRSCycle(ctx context.Context, trigger string) (storag
 		ON CONFLICT(id) DO UPDATE SET last_run_at = excluded.last_run_at, last_summary = excluded.last_summary, updated_at = excluded.updated_at
 	`, b2i(cfg.Enabled), cfg.AutomationLevel, cfg.IntervalMinutes, cfg.SpaceThresholdPct, cfg.ImbalanceThresholdPct,
 		cfg.IOLatencyThresholdIOPS, cfg.MaxMigrationsPerCycle, cfg.CooldownMinutes, b2i(cfg.RespectSPBM), now, summary, now)
+	if err != nil {
+		return storageDRSHistoryRecord{}, fmt.Errorf("record storage DRS run: %w", err)
+	}
 
 	return storageDRSHistoryRecord{
 		ID: recID, TriggerSource: trigger, AutomationLevel: cfg.AutomationLevel,

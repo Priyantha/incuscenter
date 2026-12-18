@@ -457,7 +457,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
                 <option value="fully_automated">Fully Automated</option>
               </select>
               <div>
-                <div className="text-slate-500 mb-0.5">Space Threshold (%)</div>
+                <div className="text-slate-500 mb-0.5">Space threshold and destination ceiling (%)</div>
                 <input type="number" value={sdrsCfg.space_threshold_pct} onChange={(e) => setSdrsCfg({ ...sdrsCfg, space_threshold_pct: Number(e.target.value) })} className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100" />
               </div>
               <div>
@@ -554,10 +554,26 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
               <h4 className="font-semibold text-slate-900 dark:text-slate-100 mb-2">Recent Storage DRS Runs</h4>
               <div className="space-y-1">
                 {sdrsHistory.slice(0, 8).map((h) => (
-                  <div key={h.id} className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800">
+                  <details key={h.id} className="py-1 border-b border-slate-100 dark:border-slate-800">
+                    <summary className="cursor-pointer">
                     <span className="font-mono">{h.id} ({h.trigger_source} · {h.automation_level})</span>
                     <span>{h.proposals_count} proposals · {h.executed_count} executed · {h.skipped_count} skipped</span>
-                  </div>
+                    </summary>
+                    {(h.details?.actions || []).map((a: any, i: number) => (
+                      <div key={i} className="my-2 rounded bg-slate-50 p-2 dark:bg-slate-800">
+                        <strong>{a.project}/{a.instance_name} · {a.status}</strong>
+                        <div>{a.source_member || a.host_id}/{a.source_pool} → {a.target_cluster_member || a.host_id}/{a.target_pool || '—'}</div>
+                        <div>{a.reason}</div>
+                        {a.required_bytes > 0 && a.score != null && (
+                          <div className="mt-1 tabular-nums">
+                            Target {a.target_pct.toFixed(1)}% → {a.projected_target_pct.toFixed(1)}% · {(a.required_bytes / 2 ** 30).toFixed(2)} GiB ·
+                            Gap reduction {a.gap_reduction_pct_points.toFixed(2)} pp / {a.gap_reduction_iops.toFixed(0)} IOPS ·
+                            Score {a.score.toFixed(4)} per GiB
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </details>
                 ))}
               </div>
             </div>

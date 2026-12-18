@@ -94,7 +94,9 @@ func TestControlStorageRegression(t *testing.T) {
 				case r.URL.Path == "/1.0/storage-pools/pool-free/resources":
 					io.WriteString(w, `{"type":"sync","metadata":{"space":{"used":15000000000,"total":100000000000}}}`)
 				case r.URL.Path == "/1.0/instances":
-					io.WriteString(w, `{"type":"sync","metadata":[{"name":"vm-hot","type":"virtual-machine","status":"Running","project":"default","expanded_devices":{"root":{"type":"disk","path":"/","pool":"pool-full"}}}]}`)
+					io.WriteString(w, `{"type":"sync","metadata":[{"name":"vm-hot","status":"Stopped","expanded_devices":{"root":{"pool":"pool-full"}}},{"name":"vm-other","status":"Stopped","expanded_devices":{"root":{"pool":"pool-full"}}}]}`)
+				case r.URL.Path == "/1.0/instances/vm-hot" || r.URL.Path == "/1.0/instances/vm-other":
+					io.WriteString(w, `{"type":"sync","metadata":{"name":"`+strings.TrimPrefix(r.URL.Path, "/1.0/instances/")+`","status":"Stopped","expanded_devices":{"root":{"pool":"pool-full","size":"1GiB"}}}}`)
 				default:
 					io.WriteString(w, assuranceOK)
 				}
@@ -104,7 +106,7 @@ func TestControlStorageRegression(t *testing.T) {
 			parityOK(t, c.call(t, "PUT", "ops/storage-drs/config", map[string]any{
 				"enabled": true, "automation_level": "partially_automated", "space_threshold_pct": 80, "imbalance_threshold_pct": 15,
 			}))
-			_, e := c.s.db.Exec("INSERT INTO metric_samples_instance(host_id,project,instance_name,workload_kind,ts,disk_read_iops) VALUES ('target','default','vm-hot','vm',?,10000)", time.Now().Unix())
+			_, e := c.s.db.Exec("INSERT INTO metric_samples_instance(host_id,project,instance_name,workload_kind,ts,disk_read_iops) VALUES ('target','default','vm-hot','vm',?,6000),('target','default','vm-other','vm',?,4000)", time.Now().Unix(), time.Now().Unix())
 			if e != nil {
 				t.Fatal(e)
 			}

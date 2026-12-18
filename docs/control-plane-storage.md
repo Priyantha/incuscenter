@@ -78,3 +78,28 @@ inside a stateful VM. Verify that same-member preflight fails, then move to
 a different pool on a different member. Record the operation ID, pool,
 member, guest uptime, sequence gaps and disk checksums. HTTP 202 alone
 only confirms dispatch.
+
+## Automatic Storage DRS decisions
+
+Storage DRS evaluates each eligible pool on the actual source and destination
+members. Local pools are grouped by member and pool. Other drivers use a
+common pool budget. The configured space threshold doubles as an exclusive
+upper bound on projected destination usage. At 80%, a destination projected
+to reach exactly 80% is rejected. An enforced SPBM free-space minimum and
+pending reservations still apply. Explicit evacuation does not require
+a positive balancing score.
+
+The planner compares the absolute gap before and after each move. For
+capacity pressure it uses percentage points. For I/O pressure it uses the
+ten-minute average of instance read and write IOPS attributed to the root
+pool. An idle VM cannot resolve I/O pressure. Transferring an entire peak
+to an empty pool leaves the gap unchanged and receives no recommendation.
+The score is the fraction of the original gap removed per estimated GiB
+moved. Space triggers take precedence over I/O on the same pair.
+
+The planner updates the projected disk, RAM and IOPS budgets between
+choices. It rechecks member capacity and policy before automatic dispatch.
+Estimates use root volume size and workload-level counters. Thin provisioning,
+compression, extra disks and other users of a pool can change actual results.
+Review the member names, projected percentages, estimated gain and score
+in the expandable history before enabling full automation.
