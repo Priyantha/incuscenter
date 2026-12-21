@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -86,5 +87,86 @@ func TestV080ParityGates(t *testing.T) {
 	var status string
 	if err := c.s.db.QueryRow(`SELECT status FROM k8s_managed_clusters WHERE id = 'k-talos'`).Scan(&status); err != nil || status != "ready" {
 		t.Fatalf("status %q err %v", status, err)
+	}
+}
+
+func TestV080SnapshotSchedulePruneFailClosed(t *testing.T) {
+	failList := true
+	failDeleteName := ""
+	c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/snapshots"):
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"type":"async","status_code":100,"operation":"/1.0/operations/op-snap","metadata":{"id":"op-snap","status":"Running","status_code":103}}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/op-del-fail"):
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"id":"op-del-fail","status":"Failure","status_code":400,"err":"busy snapshot"}}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"id":"op-ok","status":"Success","status_code":200}}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/snapshots"):
+			if failList {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"type":"error","error":"list boom","error_code":500}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"name":"sched-1"},{"name":"sched-2"},{"name":"sched-3"}]}`))
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/snapshots/"):
+			if failDeleteName != "" && strings.HasSuffix(r.URL.Path, "/"+failDeleteName) {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"type":"async","status_code":100,"operation":"/1.0/operations/op-del-fail","metadata":{"id":"op-del-fail","status":"Running","status_code":103}}`))
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"type":"async","status_code":100,"operation":"/1.0/operations/op-del-ok","metadata":{"id":"op-del-ok","status":"Running","status_code":103}}`))
+		default:
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{}}`))
+		}
+	})
+
+	rrCreate := c.call(t, "POST", "snapshots/schedules", map[string]any{
+		"host_id": "target", "project": "default", "instance_name": "vm-a", "retain_count": 1, "name_prefix": "sched",
+	})
+	if rrCreate.Code != http.StatusCreated {
+		t.Fatalf("create schedule: %d %s", rrCreate.Code, rrCreate.Body.String())
+	}
+	var sched struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rrCreate.Body.Bytes(), &sched)
+
+	// Case 1: ListSnapshots fails -> must return 502, empty pruned, and audit status='failed'.
+	rrListFail := c.call(t, "POST", "snapshots/schedules/"+sched.ID+"/run", nil)
+	if rrListFail.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when ListSnapshots fails, got %d: %s", rrListFail.Code, rrListFail.Body.String())
+	}
+	var listFailResp struct {
+		Pruned []string `json:"pruned"`
+	}
+	_ = json.Unmarshal(rrListFail.Body.Bytes(), &listFailResp)
+	if len(listFailResp.Pruned) != 0 {
+		t.Fatalf("expected empty pruned on ListSnapshots failure, got %v", listFailResp.Pruned)
+	}
+	var auditStatus string
+	if err := c.s.db.QueryRow(`SELECT status FROM audit_logs WHERE action = 'snapshot.schedule.run' ORDER BY id DESC LIMIT 1`).Scan(&auditStatus); err != nil || auditStatus != "failed" {
+		t.Fatalf("expected failed audit log on ListSnapshots failure, got %q err=%v", auditStatus, err)
+	}
+
+	// Case 2: DeleteSnapshot WaitOperation fails on sched-2 while sched-1 succeeds -> must return 502,
+	// pruned MUST only contain ["sched-1"] (never sched-2), and audit status='failed'.
+	failList = false
+	failDeleteName = "sched-2"
+	rrDelFail := c.call(t, "POST", "snapshots/schedules/"+sched.ID+"/run", nil)
+	if rrDelFail.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when prune DeleteSnapshot fails, got %d: %s", rrDelFail.Code, rrDelFail.Body.String())
+	}
+	var delFailResp struct {
+		Pruned []string `json:"pruned"`
+	}
+	_ = json.Unmarshal(rrDelFail.Body.Bytes(), &delFailResp)
+	if len(delFailResp.Pruned) != 1 || delFailResp.Pruned[0] != "sched-1" {
+		t.Fatalf("expected pruned=[sched-1] only, got %v", delFailResp.Pruned)
+	}
+	if err := c.s.db.QueryRow(`SELECT status FROM audit_logs WHERE action = 'snapshot.schedule.run' ORDER BY id DESC LIMIT 1`).Scan(&auditStatus); err != nil || auditStatus != "failed" {
+		t.Fatalf("expected failed audit log on prune failure, got %q err=%v", auditStatus, err)
 	}
 }

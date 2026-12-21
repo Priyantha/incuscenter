@@ -218,28 +218,60 @@ func (s *Server) handleRunSnapshotSchedule(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	existing, _ := conn.ListSnapshots(r.Context(), project, instance)
+	opID := ""
+	if op != nil {
+		opID = op.ID
+	}
+	u := auth.UserFromContext(r.Context())
+
+	existing, err := conn.ListSnapshots(r.Context(), project, instance)
+	if err != nil {
+		s.authSvc.RecordAudit(r.Context(), u, "snapshot.schedule.run", "instance", hostID+"/"+instance, "failed", map[string]any{"snapshot": snap, "error": "list snapshots failed: " + err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"snapshot":     snap,
+			"pruned":       []string{},
+			"operation_id": opID,
+			"error":        "snapshot created but listing snapshots for retention failed: " + err.Error(),
+		})
+		return
+	}
 	names := make([]string, 0, len(existing))
 	for _, sn := range existing {
 		if strings.HasPrefix(sn.Name, prefix+"-") {
 			names = append(names, sn.Name)
 		}
 	}
-	deleted := snapshotNamesToDelete(names, retain)
-	for _, name := range deleted {
-		if delOp, dErr := conn.DeleteSnapshot(r.Context(), project, instance, name); dErr == nil && delOp != nil && delOp.ID != "" {
-			_, _ = conn.WaitOperation(r.Context(), delOp.ID)
+	toDelete := snapshotNamesToDelete(names, retain)
+	pruned := make([]string, 0, len(toDelete))
+	var pruneErrors []string
+	for _, name := range toDelete {
+		delOp, dErr := conn.DeleteSnapshot(r.Context(), project, instance, name)
+		if dErr != nil {
+			pruneErrors = append(pruneErrors, fmt.Sprintf("%s: %v", name, dErr))
+			continue
 		}
+		if delOp != nil && delOp.ID != "" {
+			if _, wErr := conn.WaitOperation(r.Context(), delOp.ID); wErr != nil {
+				pruneErrors = append(pruneErrors, fmt.Sprintf("%s: %v", name, wErr))
+				continue
+			}
+		}
+		pruned = append(pruned, name)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, _ = s.db.Exec(`UPDATE snapshot_schedules SET last_run_at = ? WHERE id = ?`, now, id)
-	u := auth.UserFromContext(r.Context())
-	s.authSvc.RecordAudit(r.Context(), u, "snapshot.schedule.run", "instance", hostID+"/"+instance, "success", map[string]any{"snapshot": snap, "pruned": deleted})
-	opID := ""
-	if op != nil {
-		opID = op.ID
+	if len(pruneErrors) > 0 {
+		s.authSvc.RecordAudit(r.Context(), u, "snapshot.schedule.run", "instance", hostID+"/"+instance, "failed", map[string]any{"snapshot": snap, "pruned": pruned, "errors": pruneErrors})
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"snapshot":     snap,
+			"pruned":       pruned,
+			"operation_id": opID,
+			"error":        "snapshot retention pruning failed: " + strings.Join(pruneErrors, "; "),
+		})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"snapshot": snap, "pruned": deleted, "operation_id": opID})
+	s.authSvc.RecordAudit(r.Context(), u, "snapshot.schedule.run", "instance", hostID+"/"+instance, "success", map[string]any{"snapshot": snap, "pruned": pruned})
+	writeJSON(w, http.StatusOK, map[string]any{"snapshot": snap, "pruned": pruned, "operation_id": opID})
 }
 
 func snapshotNamesToDelete(names []string, retain int) []string {
