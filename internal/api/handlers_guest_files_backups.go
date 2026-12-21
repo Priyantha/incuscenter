@@ -313,13 +313,14 @@ func (s *Server) handleImportInstanceBackupArchive(w http.ResponseWriter, r *htt
 	}
 	targetName := strings.TrimSpace(r.URL.Query().Get("name"))
 	targetPool := strings.TrimSpace(r.URL.Query().Get("pool"))
+	asCopy := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("copy")), "true") || r.URL.Query().Get("copy") == "1"
 
 	hc := s.getHTTPConnector(w, r, hostID)
 	if hc == nil {
 		return
 	}
 
-	op, err := hc.ImportInstanceBackupStream(r.Context(), project, targetName, targetPool, r.Body)
+	op, err := hc.ImportInstanceBackupStreamWithOptions(r.Context(), project, targetName, targetPool, asCopy, r.Body)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -331,6 +332,6 @@ func (s *Server) handleImportInstanceBackupArchive(w http.ResponseWriter, r *htt
 		}
 	}
 	s.collector.PollHost(r.Context(), hostID)
-	s.authSvc.RecordAudit(r.Context(), actor, "instance.backup.import", "host", hostID, "success", map[string]any{"name": targetName, "pool": targetPool})
-	writeJSON(w, http.StatusCreated, map[string]any{"status": "imported", "name": targetName, "pool": targetPool})
+	s.authSvc.RecordAudit(r.Context(), actor, "instance.backup.import", "host", hostID, "success", map[string]any{"name": targetName, "pool": targetPool, "copy": asCopy})
+	writeJSON(w, http.StatusCreated, map[string]any{"status": "imported", "name": targetName, "pool": targetPool, "copy": asCopy})
 }

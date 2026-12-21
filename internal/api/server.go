@@ -527,6 +527,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerVCFOpsRoutes(mux)
 	s.registerK8sLifecycleRoutes(mux)
 	s.registerV080Routes(mux)
+	s.registerIncus78Routes(mux)
 
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
@@ -1093,7 +1094,13 @@ func (s *Server) handleGetInstance(w http.ResponseWriter, r *http.Request) {
 	if profiles, err := conn.ListProfiles(r.Context(), project); err == nil {
 		inst.ConfigOrigins = incus.ComputeConfigOrigins(inst, profiles)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"instance": inst})
+	// Incus 7.8 authorization_view_sensitive parity: strip sensitive keys for read-only viewers.
+	actor := auth.UserFromContext(r.Context())
+	sensitiveRedacted := 0
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		sensitiveRedacted = sanitizeInstanceSensitiveConfig(inst)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"instance": inst, "sensitive_keys_redacted": sensitiveRedacted})
 }
 
 func (s *Server) handleInstanceState(w http.ResponseWriter, r *http.Request) {

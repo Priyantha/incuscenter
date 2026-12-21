@@ -149,6 +149,13 @@ func (c *HTTPConnector) CreateInstanceBackupWithOptions(ctx context.Context, pro
 
 // ImportInstanceBackupStream imports an Incus instance backup archive (.tar.gz/.tar.zst/.tar.xz) directly via POST /1.0/instances.
 func (c *HTTPConnector) ImportInstanceBackupStream(ctx context.Context, project, targetName, targetPool string, body io.Reader) (*Operation, error) {
+	return c.ImportInstanceBackupStreamWithOptions(ctx, project, targetName, targetPool, false, body)
+}
+
+// ImportInstanceBackupStreamWithOptions imports an instance backup archive with optional Incus 7.8
+// backup_import_copy semantics (X-Incus-copy: true), which resets volatile.uuid and MAC addresses so
+// a test-restore or clone can coexist alongside the original instance.
+func (c *HTTPConnector) ImportInstanceBackupStreamWithOptions(ctx context.Context, project, targetName, targetPool string, asCopy bool, body io.Reader) (*Operation, error) {
 	if project == "" {
 		project = "default"
 	}
@@ -175,6 +182,9 @@ func (c *HTTPConnector) ImportInstanceBackupStream(ctx context.Context, project,
 			req.Header.Set("X-LXD-pool", strings.TrimSpace(targetPool))
 		}
 	}
+	if asCopy && !isLXD {
+		req.Header.Set("X-Incus-copy", "true")
+	}
 	longClient := &http.Client{Transport: c.client.Transport, Timeout: 0}
 	resp, err := longClient.Do(req)
 	if err != nil {
@@ -190,4 +200,114 @@ func (c *HTTPConnector) ImportInstanceBackupStream(ctx context.Context, project,
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&env)
 	return &env.Metadata, nil
+}
+
+// StorageVolumeSnapshotState represents the Incus 7.8 storage_volume_snapshot_state response.
+type StorageVolumeSnapshotState struct {
+	Usage struct {
+		Total int64 `json:"total"`
+	} `json:"usage"`
+}
+
+// GetStorageVolumeSnapshotState queries the actual disk usage of a custom storage volume snapshot (Incus 7.8).
+func (c *HTTPConnector) GetStorageVolumeSnapshotState(ctx context.Context, project, pool, volType, volume, snapshot string) (*StorageVolumeSnapshotState, error) {
+	if volType == "" {
+		volType = "custom"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/%s/%s/snapshots/%s/state",
+		url.PathEscape(pool), url.PathEscape(volType), url.PathEscape(volume), url.PathEscape(snapshot))
+	if project != "" {
+		p += "?project=" + url.QueryEscape(project)
+	}
+	var state StorageVolumeSnapshotState
+	if _, _, err := c.doJSON(ctx, http.MethodGet, p, nil, "", &state); err != nil {
+		return nil, err
+	}
+	return &state, nil
+}
+
+// RepairInstance invokes an Incus 7.8 low-level instance repair action (discard-bitmaps, rebuild-config-volume, rebuild-nvram).
+func (c *HTTPConnector) RepairInstance(ctx context.Context, project, name, action string) (*Operation, error) {
+	p := fmt.Sprintf("/1.0/instances/%s/debug/repair", url.PathEscape(name))
+	if project != "" {
+		p += "?project=" + url.QueryEscape(project)
+	}
+	_, op, err := c.doJSON(ctx, http.MethodPost, p, map[string]string{"action": action}, "", nil)
+	return op, err
+}
+
+// InstanceFileInfo holds metadata returned by HEAD /1.0/instances/{name}/files (Incus 7.8 file info).
+type InstanceFileInfo struct {
+	Path string `json:"path"`
+	Type string `json:"type"`
+	UID  string `json:"uid"`
+	GID  string `json:"gid"`
+	Mode string `json:"mode"`
+	Size int64  `json:"size"`
+}
+
+// GetInstanceFileInfo performs a HEAD request on /1.0/instances/{name}/files to inspect
+// type, ownership, mode, and size without downloading the file payload.
+func (c *HTTPConnector) GetInstanceFileInfo(ctx context.Context, project, name, filePath string) (*InstanceFileInfo, error) {
+	p := fmt.Sprintf("/1.0/instances/%s/files?path=%s", url.PathEscape(name), url.QueryEscape(filePath))
+	if project != "" {
+		p += "&project=" + url.QueryEscape(project)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.baseURL+p, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("file info HTTP %d", resp.StatusCode)
+	}
+	fileType := resp.Header.Get("X-Incus-type")
+	if fileType == "" {
+		fileType = resp.Header.Get("X-LXD-type")
+	}
+	uid := resp.Header.Get("X-Incus-uid")
+	if uid == "" {
+		uid = resp.Header.Get("X-LXD-uid")
+	}
+	gid := resp.Header.Get("X-Incus-gid")
+	if gid == "" {
+		gid = resp.Header.Get("X-LXD-gid")
+	}
+	mode := resp.Header.Get("X-Incus-mode")
+	if mode == "" {
+		mode = resp.Header.Get("X-LXD-mode")
+	}
+	return &InstanceFileInfo{
+		Path: filePath,
+		Type: fileType,
+		UID:  uid,
+		GID:  gid,
+		Mode: mode,
+		Size: resp.ContentLength,
+	}, nil
+}
+
+// GetDebugLocks queries Incus 7.8's /internal/debug/locks endpoint for active daemon lock diagnostics.
+func (c *HTTPConnector) GetDebugLocks(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/internal/debug/locks", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("debug locks HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return string(raw), nil
 }

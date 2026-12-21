@@ -32,8 +32,9 @@ type HostSnapshot struct {
 	Profiles           []incus.Profile       `json:"profiles"`
 	CollectedAt        *time.Time            `json:"collected_at,omitempty"`
 	Error              string                `json:"error,omitempty"`
-	IsIncusOS          bool                  `json:"is_incus_os,omitempty"`
-	IncusOSVersion     string                `json:"incus_os_version,omitempty"`
+	IsIncusOS          bool               `json:"is_incus_os,omitempty"`
+	IncusOSVersion     string             `json:"incus_os_version,omitempty"`
+	IncusOSMetrics     map[string]float64 `json:"incus_os_metrics,omitempty"`
 	// MetricsFailedMembers are online members whose /1.0/metrics?target= scrape
 	// failed this poll. Their IOPS are withheld instead of treated as zero.
 	MetricsFailedMembers []string `json:"metrics_failed_members,omitempty"`
@@ -676,6 +677,19 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 		}
 	}
 	if len(scrapes) > 0 {
+		osMetrics := make(map[string]float64)
+		for _, sc := range scrapes {
+			for k, v := range incus.ParseIncusOSMetrics(sc.raw) {
+				osMetrics[k] = v
+			}
+		}
+		if len(osMetrics) > 0 {
+			m.mu.Lock()
+			if snap, ok := m.snapshots[hostID]; ok {
+				snap.IncusOSMetrics = osMetrics
+			}
+			m.mu.Unlock()
+		}
 		m.ingestMetrics(ctx, hostID, now, resources, instances, pools, scrapes)
 	}
 }

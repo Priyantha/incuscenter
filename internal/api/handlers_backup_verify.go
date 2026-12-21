@@ -405,7 +405,9 @@ func (s *Server) executeBackupVerification(ctx context.Context, policyID, hostID
 			if oErr != nil {
 				return finish("failed", shaHex, sizeBytes, entries, true, false, "open backup for test-restore failed: "+oErr.Error()), nil
 			}
-			impOp, impErr := hc.ImportInstanceBackupStream(ctx, project, tmpInst, targetPool, restoreFile)
+			// Send X-Incus-copy: true (Incus 7.8 backup_import_copy) so test-restore resets
+			// volatile.uuid/MACs and succeeds alongside the live production instance.
+			impOp, impErr := hc.ImportInstanceBackupStreamWithOptions(ctx, project, tmpInst, targetPool, true, restoreFile)
 			_ = restoreFile.Close()
 			if impErr != nil {
 				return finish("failed", shaHex, sizeBytes, entries, true, false, "test-restore failed: "+impErr.Error()), nil

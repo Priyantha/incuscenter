@@ -445,6 +445,9 @@ type InstanceCreateSpec struct {
 	CloudInitUserData string   `json:"cloud_init_user_data,omitempty"`
 	SSHAuthorizedKey  string   `json:"ssh_authorized_key,omitempty"`
 	SecureBoot        *bool    `json:"secure_boot,omitempty"`
+	SecuritySEV       bool     `json:"security_sev,omitempty"`
+	SecuritySEVES     bool     `json:"security_sev_es,omitempty"`
+	SecuritySEVSNP    bool     `json:"security_sev_snp,omitempty"`
 	StatefulMigration bool     `json:"stateful_migration,omitempty"`
 	ISOPool           string   `json:"iso_pool,omitempty"`   // VM02: optional pool containing ISO volume
 	ISOVolume         string   `json:"iso_volume,omitempty"` // VM02: optional custom ISO volume to attach as boot disk

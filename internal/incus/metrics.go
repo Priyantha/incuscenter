@@ -118,6 +118,32 @@ func addFloat(dst **float64, v float64) {
 	**dst += v
 }
 
+// ParseIncusOSMetrics extracts native Incus 7.8 IncusOS metrics (incusos_*) from /1.0/metrics.
+func ParseIncusOSMetrics(raw string) map[string]float64 {
+	out := make(map[string]float64)
+	scanner := bufio.NewScanner(strings.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, labels, val, ok := parsePromLine(line)
+		if !ok || !strings.HasPrefix(name, "incusos_") {
+			continue
+		}
+		key := name
+		if len(labels) > 0 {
+			if unit, ok := labels["unit"]; ok && unit != "" {
+				key += "{unit=" + unit + "}"
+			} else if target, ok := labels["name"]; ok && target != "" {
+				key += "{name=" + target + "}"
+			}
+		}
+		out[key] = val
+	}
+	return out
+}
+
 func parsePromLine(line string) (string, map[string]string, float64, bool) {
 	labels := make(map[string]string)
 	braceStart := strings.IndexByte(line, '{')

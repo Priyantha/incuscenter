@@ -122,8 +122,8 @@ func (s *Server) evaluateLifecyclePreflight(ctx context.Context, hostID string, 
 			onlineCount++
 		}
 	}
-	if len(members) >= 3 && onlineCount < len(members) {
-		blockers = append(blockers, fmt.Sprintf("Only %d/%d cluster members are currently Online — resolve degraded members before rolling upgrade", onlineCount, len(members)))
+	if len(members) >= 2 && onlineCount < len(members) {
+		blockers = append(blockers, fmt.Sprintf("Only %d/%d cluster members are currently Online — all members must be Online before a cluster upgrade (schema updates block when any node is offline)", onlineCount, len(members)))
 	}
 
 	filter := map[string]bool{}

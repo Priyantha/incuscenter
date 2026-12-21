@@ -617,6 +617,15 @@ func (c *HTTPConnector) CreateInstance(ctx context.Context, spec InstanceCreateS
 		if spec.StatefulMigration {
 			cfg["migration.stateful"] = "true"
 		}
+		if spec.SecuritySEV || spec.SecuritySEVES || spec.SecuritySEVSNP {
+			cfg["security.sev"] = "true"
+		}
+		if spec.SecuritySEVES {
+			cfg["security.sev.policy.es"] = "true"
+		}
+		if spec.SecuritySEVSNP {
+			cfg["security.sev.policy.snp"] = "true"
+		}
 	}
 
 	// Build cloud-init user-data if SSH key or custom YAML was provided (GS08)
