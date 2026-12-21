@@ -526,6 +526,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerSDNL7Routes(mux)
 	s.registerVCFOpsRoutes(mux)
 	s.registerK8sLifecycleRoutes(mux)
+	s.registerV080Routes(mux)
 
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {

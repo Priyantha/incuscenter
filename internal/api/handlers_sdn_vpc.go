@@ -1,8 +1,8 @@
 package api
 
 import (
-	"crypto/rand"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -1068,6 +1068,7 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "destination VPC not found")
 		return
 	}
+	evalMode, evalNote := s.sdnPathMode(req.SourceVPCID)
 
 	hops := make([]SDNPathHop, 0, 3)
 
@@ -1088,8 +1089,8 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 				Detail:  "no explicit peering policy between tenant VPCs (default-deny isolation)",
 			})
 			writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-				EvaluationMode: "policy_model",
-				Note:           sdnPolicyModelNote,
+				EvaluationMode: evalMode,
+				Note:           evalNote,
 				Allowed:        false,
 				Verdict:        "drop",
 				Reason:         "blocked by tenant VPC isolation: no active peering between " + srcVPCName + " and " + dstVPCName,
@@ -1106,8 +1107,8 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 				Detail:  "explicit deny peering policy",
 			})
 			writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-				EvaluationMode: "policy_model",
-				Note:           sdnPolicyModelNote,
+				EvaluationMode: evalMode,
+				Note:           evalNote,
 				Allowed:        false,
 				Verdict:        "drop",
 				Reason:         "blocked by explicit deny peering policy " + peerID,
@@ -1134,8 +1135,8 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 					Detail:  "destination IP " + dstAddr.String() + " not in peering allowed_cidrs",
 				})
 				writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-					EvaluationMode: "policy_model",
-					Note:           sdnPolicyModelNote,
+					EvaluationMode: evalMode,
+					Note:           evalNote,
 					Allowed:        false,
 					Verdict:        "drop",
 					Reason:         "destination IP outside peered allowed_cidrs",
@@ -1164,8 +1165,8 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 	if blocked, hop := s.evaluateVPCACL(req.SourceVPCID, srcVPCName, "egress", srcAddr, dstAddr, proto, req.Port); blocked {
 		hops = append(hops, hop)
 		writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-			EvaluationMode: "policy_model",
-			Note:           sdnPolicyModelNote,
+			EvaluationMode: evalMode,
+			Note:           evalNote,
 			Allowed:        false,
 			Verdict:        hop.Verdict,
 			Reason:         "blocked at source VPC egress ACL: " + hop.Detail,
@@ -1180,8 +1181,8 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 	if blocked, hop := s.evaluateVPCACL(req.DestinationVPCID, dstVPCName, "ingress", srcAddr, dstAddr, proto, req.Port); blocked {
 		hops = append(hops, hop)
 		writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-			EvaluationMode: "policy_model",
-			Note:           sdnPolicyModelNote,
+			EvaluationMode: evalMode,
+			Note:           evalNote,
 			Allowed:        false,
 			Verdict:        hop.Verdict,
 			Reason:         "blocked at destination VPC ingress ACL: " + hop.Detail,
@@ -1193,8 +1194,8 @@ func (s *Server) handleVerifySDNPath(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, SDNPathVerifyResult{
-		EvaluationMode: "policy_model",
-		Note:           sdnPolicyModelNote,
+		EvaluationMode: evalMode,
+		Note:           evalNote,
 		Allowed:        true,
 		Verdict:        "allow",
 		Reason:         "traffic permitted across VPC peering and egress/ingress microsegmentation ACLs",

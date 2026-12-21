@@ -238,6 +238,24 @@ func migratePostgres(conn *sql.DB) error {
 			return fmt.Errorf("record postgres migration 8: %w", err)
 		}
 	}
+	if !applied[9] {
+		pgDDL := TranslateSchemaToPostgres(migration0009SQL)
+		for _, stmt := range splitSQLStatements(pgDDL) {
+			if _, err := conn.Exec(stmt); err != nil {
+				preview := stmt
+				if len(preview) > 120 {
+					preview = preview[:120] + "..."
+				}
+				return fmt.Errorf("exec postgres migration 9 (%s): %w", preview, err)
+			}
+		}
+		if _, err := conn.Exec(`ALTER TABLE k8s_cluster_addons ADD COLUMN IF NOT EXISTS manifest_sha256 TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("postgres migration 9 addon digest column: %w", err)
+		}
+		if _, err := conn.Exec("INSERT INTO schema_migrations (version,name) VALUES (?,?)", 9, "0009_v0_8_parity"); err != nil {
+			return fmt.Errorf("record postgres migration 9: %w", err)
+		}
+	}
 	return nil
 }
 

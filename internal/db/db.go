@@ -1246,6 +1246,19 @@ var schemaMigrations = []SchemaMigration{
 			return nil
 		},
 	},
+	{
+		Version: 9,
+		Name:    "0009_v0_8_parity",
+		Apply: func(conn *sql.DB) error {
+			if _, err := conn.Exec(migration0009SQL); err != nil {
+				return fmt.Errorf("migration 0009: %w", err)
+			}
+			if _, err := conn.Exec(`ALTER TABLE k8s_cluster_addons ADD COLUMN manifest_sha256 TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fmt.Errorf("migration 0009 addon digest column: %w", err)
+			}
+			return nil
+		},
+	},
 }
 
 const migration0008SQL = `
@@ -1294,6 +1307,69 @@ CREATE TABLE IF NOT EXISTS k8s_cluster_addons (
 	UNIQUE(cluster_id, addon_name)
 );
 CREATE INDEX IF NOT EXISTS idx_k8s_cluster_addons_cluster ON k8s_cluster_addons(cluster_id);
+`
+
+const migration0009SQL = `
+CREATE TABLE IF NOT EXISTS inventory_folders (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	parent_id TEXT NOT NULL DEFAULT '',
+	location TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS inventory_folder_objects (
+	id TEXT PRIMARY KEY,
+	folder_id TEXT NOT NULL,
+	host_id TEXT NOT NULL DEFAULT '',
+	object_type TEXT NOT NULL,
+	object_name TEXT NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(folder_id, host_id, object_type, object_name)
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_schedules (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	interval_hours INTEGER NOT NULL DEFAULT 24,
+	retain_count INTEGER NOT NULL DEFAULT 7,
+	name_prefix TEXT NOT NULL DEFAULT 'sched',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_run_at DATETIME,
+	next_run_at DATETIME,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS dhcp_reservations (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	network TEXT NOT NULL,
+	mac TEXT NOT NULL,
+	ipv4 TEXT NOT NULL,
+	hostname TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(host_id, network, mac),
+	UNIQUE(host_id, network, ipv4)
+);
+
+CREATE TABLE IF NOT EXISTS image_library_aliases (
+	id TEXT PRIMARY KEY,
+	alias TEXT NOT NULL UNIQUE,
+	fingerprint TEXT NOT NULL,
+	source_host_id TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS k8s_etcd_backups (
+	id TEXT PRIMARY KEY,
+	cluster_id TEXT NOT NULL,
+	status TEXT NOT NULL,
+	message TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 const migration0007SQL = `
