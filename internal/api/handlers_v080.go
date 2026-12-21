@@ -212,6 +212,12 @@ func (s *Server) handleRunSnapshotSchedule(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadGateway, "snapshot create failed: "+err.Error())
 		return
 	}
+	if op != nil && op.ID != "" {
+		if _, wErr := conn.WaitOperation(r.Context(), op.ID); wErr != nil {
+			writeError(w, http.StatusBadGateway, "snapshot create operation failed: "+wErr.Error())
+			return
+		}
+	}
 	existing, _ := conn.ListSnapshots(r.Context(), project, instance)
 	names := make([]string, 0, len(existing))
 	for _, sn := range existing {
@@ -221,7 +227,9 @@ func (s *Server) handleRunSnapshotSchedule(w http.ResponseWriter, r *http.Reques
 	}
 	deleted := snapshotNamesToDelete(names, retain)
 	for _, name := range deleted {
-		_, _ = conn.DeleteSnapshot(r.Context(), project, instance, name)
+		if delOp, dErr := conn.DeleteSnapshot(r.Context(), project, instance, name); dErr == nil && delOp != nil && delOp.ID != "" {
+			_, _ = conn.WaitOperation(r.Context(), delOp.ID)
+		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, _ = s.db.Exec(`UPDATE snapshot_schedules SET last_run_at = ? WHERE id = ?`, now, id)
@@ -617,17 +625,32 @@ func (s *Server) handleCreateSDNL4(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "host connector does not support OVN load balancers")
 		return
 	}
+	backends := make([]incus.NetworkLoadBalancerBackend, 0, len(req.Backends))
+	targetNames := make([]string, 0, len(req.Backends))
+	for i, addr := range req.Backends {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			continue
+		}
+		bName := fmt.Sprintf("b%d", i+1)
+		backends = append(backends, incus.NetworkLoadBalancerBackend{
+			Name:          bName,
+			TargetAddress: addr,
+		})
+		targetNames = append(targetNames, bName)
+	}
+	if len(backends) == 0 {
+		writeError(w, http.StatusBadRequest, "at least one non-empty backend address is required")
+		return
+	}
 	lb := incus.NetworkLoadBalancer{
 		ListenAddress: req.ListenAddress,
 		Description:   req.Description,
-		Backends: []incus.NetworkLoadBalancerBackend{{
-			Name:          "b1",
-			TargetAddress: req.Backends[0],
-		}},
+		Backends:      backends,
 		Ports: []incus.NetworkLoadBalancerPort{{
 			Protocol:      req.Protocol,
 			ListenPort:    req.ListenPort,
-			TargetBackend: []string{"b1"},
+			TargetBackend: targetNames,
 		}},
 	}
 	if err := lbConn.CreateNetworkLoadBalancer(r.Context(), req.Network, lb); err != nil {
