@@ -60,12 +60,13 @@ type WhatIfHostProjection struct {
 	MemUsedMB           int64   `json:"mem_used_mb"`
 	MemAfterMB          int64   `json:"mem_after_mb"`
 	MemPctAfter         float64 `json:"mem_pct_after"`
-	VCPUTotal           int     `json:"vcpu_total"`
-	VCPUOvercommitRatio float64 `json:"vcpu_overcommit_ratio"`
-	VCPUUsed            int     `json:"vcpu_used"`
-	VCPUAfter           int     `json:"vcpu_after"`
-	VCPUPctAfter        float64 `json:"vcpu_pct_after"`
-	VCPUEnforced        bool    `json:"vcpu_enforced"`
+	VCPUTotal              int     `json:"vcpu_total"`
+	VCPUOvercommitRatio    float64 `json:"vcpu_overcommit_ratio"`
+	VCPUUsed               int     `json:"vcpu_used"`
+	VCPUAfter              int     `json:"vcpu_after"`
+	VCPUPctAfter           float64 `json:"vcpu_pct_after"`
+	VCPUEnforced           bool    `json:"vcpu_enforced"`
+	UnboundedVCPUWorkloads int     `json:"unbounded_vcpu_workloads"`
 	StorageTotalGB      float64 `json:"storage_total_gb"`
 	StorageUsedGB       float64 `json:"storage_used_gb"`
 	StoragePctAfter     float64 `json:"storage_pct_after"`
@@ -354,6 +355,7 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 		}
 		physCores := 0
 		allocVCPU := 0
+		unboundedVCPU := 0
 		if snap, sErr := s.collector.GetHostSnapshot(r.Context(), hm.id); sErr == nil && snap != nil {
 			if snap.Resources != nil && snap.Resources.CPU.Total > 0 {
 				physCores = int(snap.Resources.CPU.Total)
@@ -367,7 +369,15 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 					v = parseInstanceVCPU(inst.Config["limits.cpu"])
 				}
 				if v <= 0 {
-					v = 1
+					// Without limits.cpu, a container can consume all host cores and a VM uses
+					// Incus/QEMU default allocation. Never silently pretend it is a tight 1-vCPU limit:
+					// track it explicitly as unbounded and reserve conservative host cores when known.
+					unboundedVCPU++
+					if strings.EqualFold(inst.Type, "virtual-machine") {
+						v = 1
+					} else if physCores > 0 {
+						v = physCores
+					}
 				}
 				allocVCPU += v
 			}
@@ -410,11 +420,12 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 			MemTotalMB:          memTotalMB,
 			MemUsedMB:           memUsedMB,
 			MemAfterMB:          memUsedMB,
-			VCPUTotal:           effectiveVCPUTotal,
-			VCPUOvercommitRatio: round2(cpuRatio),
-			VCPUUsed:            allocVCPU,
-			VCPUAfter:           allocVCPU,
-			VCPUEnforced:        effectiveVCPUTotal > 0,
+			VCPUTotal:              effectiveVCPUTotal,
+			VCPUOvercommitRatio:    round2(cpuRatio),
+			VCPUUsed:               allocVCPU,
+			VCPUAfter:              allocVCPU,
+			VCPUEnforced:           effectiveVCPUTotal > 0,
+			UnboundedVCPUWorkloads: unboundedVCPU,
 			StorageTotalGB:      storTotalGB,
 			StorageUsedGB:       storUsedGB,
 			Fits:                !isFailed,
@@ -542,7 +553,16 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 			addedPerHostStor[survivingIdx[0]] += remStorage
 		}
 
+		enforcedSurvivingCount := 0
 		for _, idx := range survivingIdx {
+			if projections[idx].VCPUEnforced {
+				enforcedSurvivingCount++
+			}
+		}
+		for _, idx := range survivingIdx {
+			if projections[idx].UnboundedVCPUWorkloads > 0 {
+				warnings = append(warnings, fmt.Sprintf("host %s has %d running workload(s) without limits.cpu; vCPU headroom is conservative/approximate", projections[idx].HostName, projections[idx].UnboundedVCPUWorkloads))
+			}
 			if projections[idx].MemTotalMB > 0 {
 				projections[idx].MemPctAfter = round2((float64(projections[idx].MemAfterMB) / float64(projections[idx].MemTotalMB)) * 100.0)
 				if projections[idx].MemAfterMB > projections[idx].MemTotalMB {
@@ -563,7 +583,15 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 					warnings = append(warnings, fmt.Sprintf("host %s exceeds 90%% effective vCPU threshold (%.1f%%)", projections[idx].HostName, projections[idx].VCPUPctAfter))
 				}
 			} else if extraDemandVCPU > 0 {
-				warnings = append(warnings, fmt.Sprintf("host %s has unknown physical CPU core count; vCPU limit not enforced on this host", projections[idx].HostName))
+				if enforcedSurvivingCount == 0 {
+					// Fail-closed: if NO surviving host has a known physical CPU core count,
+					// we cannot claim vCPU feasibility.
+					projections[idx].Fits = false
+					feasible = false
+					warnings = append(warnings, fmt.Sprintf("host %s has unknown physical CPU core count; cannot verify vCPU feasibility for +%d vCPU demand", projections[idx].HostName, extraDemandVCPU))
+				} else {
+					warnings = append(warnings, fmt.Sprintf("host %s has unknown physical CPU core count; vCPU demand was placed on hosts with verified core counts", projections[idx].HostName))
+				}
 			}
 			if projections[idx].StorageTotalGB > 0 {
 				projections[idx].StoragePctAfter = round2(((projections[idx].StorageUsedGB + addedPerHostStor[idx]) / projections[idx].StorageTotalGB) * 100.0)

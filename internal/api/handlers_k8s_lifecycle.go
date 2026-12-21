@@ -2,9 +2,18 @@ package api
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net/http"
 	"regexp"
 	"strings"
@@ -172,7 +181,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	req.ImageFingerprint = strings.TrimSpace(req.ImageFingerprint)
 	req.ImageAlias = strings.TrimSpace(req.ImageAlias)
 	if req.Distro == "talos" && req.ImageFingerprint == "" && req.ImageAlias == "" {
-		writeError(w, http.StatusBadRequest, "distro 'talos' requires an explicit Talos VM image_fingerprint or image_alias on the Incus host (Ubuntu fallback is forbidden)")
+		writeError(w, http.StatusBadRequest, "distro 'talos' requires an explicit Talos nocloud VM image_fingerprint or image_alias on the Incus host (metal images ignore cloud-init.user-data; Ubuntu fallback is forbidden)")
 		return
 	}
 	if req.K8sVersion == "" {
@@ -231,10 +240,28 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	joinToken := "k3s-" + v07RandomHex(16)
-	joinTokenEnc, err := s.vault.Encrypt([]byte(joinToken))
+	var joinToken string
+	var talosSecrets *talosClusterSecrets
+	var secretPayload []byte
+	if req.Distro == "talos" {
+		ts, tsErr := generateTalosClusterSecrets(req.Name)
+		if tsErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate Talos cluster PKI secrets: "+tsErr.Error())
+			return
+		}
+		talosSecrets = ts
+		secretPayload, err = json.Marshal(ts)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to marshal Talos cluster secrets")
+			return
+		}
+	} else {
+		joinToken = "k3s-" + v07RandomHex(16)
+		secretPayload = []byte(joinToken)
+	}
+	joinTokenEnc, err := s.vault.Encrypt(secretPayload)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to encrypt cluster join token")
+		writeError(w, http.StatusInternalServerError, "failed to encrypt cluster credentials")
 		return
 	}
 
@@ -274,7 +301,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		}
 		var userData string
 		if req.Distro == "talos" {
-			userData = buildTalosMachineConfig(req.Name, "controlplane", req.K8sVersion, joinToken, firstCPIP)
+			userData = buildTalosMachineConfig(req.Name, "controlplane", req.K8sVersion, talosSecrets, firstCPIP)
 		} else {
 			userData = buildK3sCloudInit("control-plane", req.K8sVersion, joinToken, firstCPIP, i == 1)
 		}
@@ -304,7 +331,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 			}
 			var userData string
 			if req.Distro == "talos" {
-				userData = buildTalosMachineConfig(req.Name, "worker", req.K8sVersion, joinToken, firstCPIP)
+				userData = buildTalosMachineConfig(req.Name, "worker", req.K8sVersion, talosSecrets, firstCPIP)
 			} else {
 				userData = buildK3sCloudInit("worker", req.K8sVersion, joinToken, firstCPIP, false)
 			}
@@ -323,10 +350,13 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		apiEndpoint = fmt.Sprintf("https://%s:6443", firstCPIP)
 	}
 
-	// KU01: After CreateInstance succeeds, cloud-init/k3s is still bootstrapping inside the VMs.
+	// KU01: After CreateInstance succeeds, node OS bootstrap is still running inside the VMs.
 	// Do NOT mark the cluster 'ready' or fabricate a kubeconfig with the join token.
 	finalStatus := "bootstrapping"
 	statusMsg := fmt.Sprintf("created %d control-plane and %d worker VM(s) (primary %s); waiting for k3s cloud-init bootstrap", req.ControlPlaneCount, provisionedWorkers, firstCPName)
+	if req.Distro == "talos" {
+		statusMsg = fmt.Sprintf("created %d control-plane and %d worker Talos VM(s) (primary %s); waiting for Talos nocloud machine-config bootstrap (bootstrap etcd and fetch kubeconfig via talosctl)", req.ControlPlaneCount, provisionedWorkers, firstCPName)
+	}
 	if len(failures) > 0 {
 		finalStatus = "degraded"
 		if len(failures) == req.ControlPlaneCount+req.WorkerCount {
@@ -415,6 +445,13 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 	}
 	joinTokenBytes, _ := s.vault.Decrypt(joinTokenEnc)
 	joinToken := string(joinTokenBytes)
+	var talosSecrets *talosClusterSecrets
+	if distro == "talos" {
+		var ts talosClusterSecrets
+		if err := json.Unmarshal(joinTokenBytes, &ts); err == nil && ts.ClusterID != "" {
+			talosSecrets = &ts
+		}
+	}
 	cpHost := strings.TrimPrefix(strings.TrimSuffix(apiEndpoint, ":6443"), "https://")
 
 	currentWorkers := make([]K8sManagedNode, 0)
@@ -428,7 +465,11 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.WorkerCount > len(currentWorkers) && distro == "talos" && req.ImageFingerprint == "" && req.ImageAlias == "" {
-		writeError(w, http.StatusBadRequest, "scaling up a Talos cluster requires explicit image_fingerprint or image_alias")
+		writeError(w, http.StatusBadRequest, "scaling up a Talos cluster requires explicit Talos nocloud image_fingerprint or image_alias")
+		return
+	}
+	if req.WorkerCount > len(currentWorkers) && distro == "talos" && talosSecrets == nil {
+		writeError(w, http.StatusInternalServerError, "Talos cluster PKI secrets could not be loaded for worker scale-up")
 		return
 	}
 
@@ -456,7 +497,7 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 			}
 			var userData string
 			if distro == "talos" {
-				userData = buildTalosMachineConfig(name, "worker", k8sVer, joinToken, cpHost)
+				userData = buildTalosMachineConfig(name, "worker", k8sVer, talosSecrets, cpHost)
 			} else {
 				userData = buildK3sCloudInit("worker", k8sVer, joinToken, cpHost, false)
 			}
@@ -881,31 +922,262 @@ func buildK3sCloudInit(role, k8sVersion, token, primaryCPHost string, isPrimaryC
 	return fmt.Sprintf("#cloud-config\npackage_update: false\nruncmd:\n  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='%s' K3S_URL='https://%s:6443' K3S_TOKEN='%s' sh -s - agent\"]\n", k8sVersion, primaryCPHost, token)
 }
 
-func buildTalosMachineConfig(clusterName, machineType, k8sVersion, token, primaryCPHost string) string {
+type talosClusterSecrets struct {
+	ClusterID         string `json:"cluster_id"`
+	ClusterSecret     string `json:"cluster_secret"`
+	AESCBCKey         string `json:"aescbc_key"`
+	BootstrapToken    string `json:"bootstrap_token"`
+	TrustdToken       string `json:"trustd_token"`
+	OSCACrt           string `json:"os_ca_crt"`
+	OSCAKey           string `json:"os_ca_key"`
+	K8sCACrt          string `json:"k8s_ca_crt"`
+	K8sCAKey          string `json:"k8s_ca_key"`
+	AggCACrt          string `json:"agg_ca_crt"`
+	AggCAKey          string `json:"agg_ca_key"`
+	EtcdCACrt         string `json:"etcd_ca_crt"`
+	EtcdCAKey         string `json:"etcd_ca_key"`
+	ServiceAccountKey string `json:"service_account_key"`
+}
+
+func randomTalosToken() (string, error) {
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+	raw := make([]byte, 22)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for i := 0; i < 6; i++ {
+		b.WriteByte(alphabet[int(raw[i])%len(alphabet)])
+	}
+	b.WriteByte('.')
+	for i := 6; i < 22; i++ {
+		b.WriteByte(alphabet[int(raw[i])%len(alphabet)])
+	}
+	return b.String(), nil
+}
+
+func randomBase64Bytes(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(buf), nil
+}
+
+func generateSelfSignedEd25519CA(cn string) (crtB64, keyB64 string, err error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		return "", "", err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return "", "", err
+	}
+	crtPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "ED25519 PRIVATE KEY", Bytes: keyDER})
+	return base64.StdEncoding.EncodeToString(crtPEM), base64.StdEncoding.EncodeToString(keyPEM), nil
+}
+
+func generateSelfSignedECDSACA(cn string) (crtB64, keyB64 string, err error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return "", "", err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return "", "", err
+	}
+	crtPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return base64.StdEncoding.EncodeToString(crtPEM), base64.StdEncoding.EncodeToString(keyPEM), nil
+}
+
+func generateTalosClusterSecrets(clusterName string) (*talosClusterSecrets, error) {
+	cid, err := randomBase64Bytes(32)
+	if err != nil {
+		return nil, err
+	}
+	csec, err := randomBase64Bytes(32)
+	if err != nil {
+		return nil, err
+	}
+	aesKey, err := randomBase64Bytes(32)
+	if err != nil {
+		return nil, err
+	}
+	btok, err := randomTalosToken()
+	if err != nil {
+		return nil, err
+	}
+	ttok, err := randomTalosToken()
+	if err != nil {
+		return nil, err
+	}
+	osCrt, osKey, err := generateSelfSignedEd25519CA(clusterName + "-talos-os-ca")
+	if err != nil {
+		return nil, err
+	}
+	k8sCrt, k8sKey, err := generateSelfSignedECDSACA(clusterName + "-kubernetes-ca")
+	if err != nil {
+		return nil, err
+	}
+	aggCrt, aggKey, err := generateSelfSignedECDSACA(clusterName + "-front-proxy-ca")
+	if err != nil {
+		return nil, err
+	}
+	etcdCrt, etcdKey, err := generateSelfSignedECDSACA(clusterName + "-etcd-ca")
+	if err != nil {
+		return nil, err
+	}
+	saPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	saDER, err := x509.MarshalECPrivateKey(saPriv)
+	if err != nil {
+		return nil, err
+	}
+	saPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: saDER})
+	return &talosClusterSecrets{
+		ClusterID:         cid,
+		ClusterSecret:     csec,
+		AESCBCKey:         aesKey,
+		BootstrapToken:    btok,
+		TrustdToken:       ttok,
+		OSCACrt:           osCrt,
+		OSCAKey:           osKey,
+		K8sCACrt:          k8sCrt,
+		K8sCAKey:          k8sKey,
+		AggCACrt:          aggCrt,
+		AggCAKey:          aggKey,
+		EtcdCACrt:         etcdCrt,
+		EtcdCAKey:         etcdKey,
+		ServiceAccountKey: base64.StdEncoding.EncodeToString(saPEM),
+	}, nil
+}
+
+// buildTalosMachineConfig generates a complete Talos v1alpha1 machine configuration
+// with real cryptographic PKI CAs, cluster.id, cluster.secret, and bootstrap tokens.
+// Requires a Talos nocloud VM image so cloud-init.user-data is consumed at boot.
+func buildTalosMachineConfig(clusterName, machineType, k8sVersion string, sec *talosClusterSecrets, primaryCPHost string) string {
 	endpoint := "https://127.0.0.1:6443"
 	if primaryCPHost != "" {
 		endpoint = fmt.Sprintf("https://%s:6443", primaryCPHost)
 	}
-	return fmt.Sprintf(`version: v1alpha1
+	if machineType == "worker" {
+		return fmt.Sprintf(`version: v1alpha1
 debug: false
 persist: true
 machine:
-  type: %s
+  type: worker
   token: %s
+  ca:
+    crt: %s
+    key: ""
   kubelet:
     image: ghcr.io/siderolabs/kubelet:%s
   install:
     disk: /dev/sda
     wipe: false
 cluster:
-  clusterName: %s
+  id: %s
+  secret: %s
   controlPlane:
     endpoint: %s
+  clusterName: %s
   network:
     dnsDomain: cluster.local
     podSubnets:
       - 10.244.0.0/16
     serviceSubnets:
       - 10.96.0.0/12
-`, machineType, token, k8sVersion, clusterName, endpoint)
+  token: %s
+  ca:
+    crt: %s
+    key: ""
+`, sec.TrustdToken, sec.OSCACrt, k8sVersion, sec.ClusterID, sec.ClusterSecret, endpoint, clusterName, sec.BootstrapToken, sec.K8sCACrt)
+	}
+	return fmt.Sprintf(`version: v1alpha1
+debug: false
+persist: true
+machine:
+  type: controlplane
+  token: %s
+  ca:
+    crt: %s
+    key: %s
+  kubelet:
+    image: ghcr.io/siderolabs/kubelet:%s
+  install:
+    disk: /dev/sda
+    wipe: false
+cluster:
+  id: %s
+  secret: %s
+  controlPlane:
+    endpoint: %s
+  clusterName: %s
+  network:
+    dnsDomain: cluster.local
+    podSubnets:
+      - 10.244.0.0/16
+    serviceSubnets:
+      - 10.96.0.0/12
+  token: %s
+  aescbcEncryptionSecret: %s
+  ca:
+    crt: %s
+    key: %s
+  aggregatorCA:
+    crt: %s
+    key: %s
+  serviceAccount:
+    key: %s
+  etcd:
+    ca:
+      crt: %s
+      key: %s
+`, sec.TrustdToken, sec.OSCACrt, sec.OSCAKey, k8sVersion,
+		sec.ClusterID, sec.ClusterSecret, endpoint, clusterName,
+		sec.BootstrapToken, sec.AESCBCKey,
+		sec.K8sCACrt, sec.K8sCAKey,
+		sec.AggCACrt, sec.AggCAKey,
+		sec.ServiceAccountKey,
+		sec.EtcdCACrt, sec.EtcdCAKey)
 }

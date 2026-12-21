@@ -484,6 +484,17 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		_, _ = c.s.db.Exec(`INSERT INTO metric_samples_host (host_id, ts, cpu_pct, mem_used_bytes, mem_total_bytes, storage_used_bytes, storage_total_bytes) VALUES (?, ?, 40, ?, ?, ?, ?)`,
 			hostID, nowTS, 20*gib, 64*gib, 220*gib, 1000*gib)
 
+		// Grok regression: BEFORE collector has polled physical CPU core counts, What-If with vCPU demand
+		// MUST fail closed (feasible=false, fits=false) instead of reporting "feasible: true".
+		rrWIUnknownCPU := callAs("POST", "ops/whatif", WhatIfRequest{
+			HostID: hostID, AddWorkloadsCount: 1, WorkloadVCPU: 2, WorkloadMemoryMB: 1024, WorkloadDiskGB: 10, ForecastDays: 7, WindowHours: 168,
+		}, viewerCookie)
+		var wiUnknown WhatIfResponse
+		_ = json.Unmarshal(rrWIUnknownCPU.Body.Bytes(), &wiUnknown)
+		if wiUnknown.Feasible || len(wiUnknown.Hosts) != 1 || wiUnknown.Hosts[0].Fits || wiUnknown.Hosts[0].VCPUEnforced {
+			t.Fatalf("Grok regression failed: unknown CPU core count must not report feasible=true, got %+v", wiUnknown)
+		}
+
 		// Poll collector once so host snapshot has 4 physical CPU cores + 2 allocated vCPUs.
 		c.s.collector.PollAll(context.Background())
 
@@ -545,6 +556,20 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		}
 		if !strings.Contains(tCfgCP, "version: v1alpha1") || !strings.Contains(tCfgCP, "type: controlplane") || !strings.Contains(tCfgW, "type: worker") {
 			t.Fatalf("expected Talos v1alpha1 machine configs, got cp=%q w=%q", tCfgCP, tCfgW)
+		}
+		if strings.Contains(tCfgCP, "k3s-") || strings.Contains(tCfgW, "k3s-") {
+			t.Fatalf("Talos machine config must not contain k3s- tokens: cp=%q w=%q", tCfgCP, tCfgW)
+		}
+		for _, reqField := range []string{"id:", "secret:", "aescbcEncryptionSecret:", "aggregatorCA:", "serviceAccount:", "etcd:", "crt:", "key:"} {
+			if !strings.Contains(tCfgCP, reqField) {
+				t.Fatalf("Talos controlplane config missing required PKI/cluster field %q", reqField)
+			}
+		}
+		if !strings.Contains(tCfgW, "key: \"\"") {
+			t.Fatalf("Talos worker config must not include CA private keys: %q", tCfgW)
+		}
+		if strings.Contains(talosCluster.StatusMessage, "k3s") || !strings.Contains(talosCluster.StatusMessage, "Talos nocloud") {
+			t.Fatalf("Talos cluster status_message must reference Talos nocloud (not k3s), got: %q", talosCluster.StatusMessage)
 		}
 		// Talos must honestly refuse shell-based upgrade (501), k3s.yaml fetch (409), and k3s addon exec (501).
 		if rr := c.call(t, "POST", "k8s/clusters/"+talosCluster.ID+"/upgrade", map[string]any{"target_version": "v1.31.5"}); rr.Code != http.StatusNotImplemented {

@@ -455,7 +455,7 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
           </div>
 
           <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">L7 HTTP/HTTPS Load Balancers (Host/Path Routing, Active Health Probes & Caddy/Nginx Render)</h3>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">L7 Load Balancer Config Model (Active Health Probes & Caddy/Nginx Renderer)</h3>
             {canOperate && (
               <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs">
                 <input placeholder="LB name" value={l7Form.name} onChange={(e) => setL7Form({ ...l7Form, name: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
@@ -612,7 +612,7 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
               </select>
               <input value={k8sForm.k8s_version} onChange={(e) => setK8sForm({ ...k8sForm, k8s_version: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
               {k8sForm.distro === 'talos' ? (
-                <input placeholder="Local Talos image alias" value={k8sForm.image_alias} onChange={(e) => setK8sForm({ ...k8sForm, image_alias: e.target.value })} className="px-2 py-1.5 rounded border border-amber-400 dark:border-amber-600 bg-transparent" />
+                <input placeholder="Talos nocloud image alias" value={k8sForm.image_alias} onChange={(e) => setK8sForm({ ...k8sForm, image_alias: e.target.value })} className="px-2 py-1.5 rounded border border-amber-400 dark:border-amber-600 bg-transparent" />
               ) : (
                 <input type="number" min={0} max={20} value={k8sForm.worker_count} onChange={(e) => setK8sForm({ ...k8sForm, worker_count: Number(e.target.value) })} placeholder="Workers" className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
               )}
@@ -658,7 +658,7 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
                   </div>
                   {c.distro === 'k3s' && addonCatalog.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                      <span className="text-[11px] font-semibold text-slate-500">CSI & Add-ons:</span>
+                      <span className="text-[11px] font-semibold text-slate-500">CSI & Add-ons (upstream YAML apply):</span>
                       {addonCatalog.map((a) => {
                         const state = installed.find((x) => x.addon_name === a.name);
                         const active = state?.status === 'installed';
