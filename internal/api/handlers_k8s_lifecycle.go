@@ -200,6 +200,10 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		talosEndpoint = ep
+		if req.ControlPlaneCount > 1 {
+			writeError(w, http.StatusBadRequest, "distro 'talos' currently supports control_plane_count=1 only until multi-control-plane VIP orchestration is implemented")
+			return
+		}
 		if req.InstallDisk == "" {
 			req.InstallDisk = "/dev/sda"
 		}
@@ -851,6 +855,8 @@ func (s *Server) handleGetK8sTalosconfig(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to sign Talos admin client certificate: "+err.Error())
 		return
 	}
+	u := auth.UserFromContext(r.Context())
+	s.authSvc.RecordAudit(r.Context(), u, "k8s.cluster.talosconfig", "k8s_cluster", id, "success", map[string]any{"name": name, "endpoint": endpointHost})
 	writeJSON(w, http.StatusOK, map[string]string{
 		"cluster_id":  id,
 		"name":        name,

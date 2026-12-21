@@ -546,6 +546,11 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		}); rrTalosLoop.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for talos with loopback control_plane_endpoint, got %d", rrTalosLoop.Code)
 		}
+		if rrTalosMultiCP := c.call(t, "POST", "k8s/clusters", map[string]any{
+			"name": "talos-ha", "host_id": hostID, "distro": "talos", "image_alias": "talos-v1.8.3", "control_plane_endpoint": "10.50.0.10", "control_plane_count": 3,
+		}); rrTalosMultiCP.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for talos with control_plane_count > 1 (no VIP orchestration yet), got %d", rrTalosMultiCP.Code)
+		}
 
 		// Provision real Talos cluster with explicit Talos nocloud image_alias + fixed control_plane_endpoint!
 		rrTalosOK := c.call(t, "POST", "k8s/clusters", map[string]any{
