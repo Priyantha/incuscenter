@@ -26,6 +26,9 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
   const [sshKey, setSshKey] = useState('');
   const [cloudInit, setCloudInit] = useState('');
   const [secureBoot, setSecureBoot] = useState(true);
+  const [securitySEV, setSecuritySEV] = useState(false);
+  const [securitySEVES, setSecuritySEVES] = useState(false);
+  const [securitySEVSNP, setSecuritySEVSNP] = useState(false);
   const [statefulMig, setStatefulMig] = useState(true);
   const [isoVolume, setIsoVolume] = useState('');
   const [isoUploading, setIsoUploading] = useState(false);
@@ -74,6 +77,9 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
         ssh_authorized_key: sshKey.trim() || undefined,
         cloud_init_user_data: cloudInit.trim() || undefined,
         secure_boot: workloadType === 'virtual-machine' ? secureBoot : undefined,
+        security_sev: workloadType === 'virtual-machine' && (securitySEV || securitySEVES || securitySEVSNP) ? true : undefined,
+        security_sev_es: workloadType === 'virtual-machine' && securitySEVES ? true : undefined,
+        security_sev_snp: workloadType === 'virtual-machine' && securitySEVSNP ? true : undefined,
         stateful_migration: workloadType === 'virtual-machine' ? statefulMig : undefined,
         iso_pool: workloadType === 'virtual-machine' && sourceType === 'none' && isoVolume ? pool : undefined,
         iso_volume: workloadType === 'virtual-machine' && sourceType === 'none' && isoVolume ? isoVolume : undefined,
@@ -407,6 +413,23 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
                   <input type="checkbox" checked={secureBoot} onChange={(e) => setSecureBoot(e.target.checked)} />
                   UEFI Secure Boot
                 </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-slate-800">
+                  <input type="checkbox" checked={securitySEV} onChange={(e) => setSecuritySEV(e.target.checked)} />
+                  AMD SEV
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-slate-800">
+                  <input type="checkbox" checked={securitySEVES} onChange={(e) => { setSecuritySEVES(e.target.checked); if (e.target.checked) setSecuritySEV(true); }} />
+                  SEV-ES
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-slate-800" title="Incus 7.8 AMD SEV-SNP memory encryption + integrity (disables memory hotplug)">
+                  <input type="checkbox" checked={securitySEVSNP} onChange={(e) => { setSecuritySEVSNP(e.target.checked); if (e.target.checked) setSecuritySEV(true); }} />
+                  AMD SEV-SNP (Incus 7.8)
+                </label>
+                {securitySEVSNP && (
+                  <div className="w-full text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded">
+                    AMD SEV-SNP enables memory integrity protection on Incus 7.8+. Memory hotplug is unavailable and all vCPUs are fixed at startup.
+                  </div>
+                )}
               </>
             )}
           </div>

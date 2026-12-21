@@ -224,6 +224,7 @@ export interface HostSnapshot {
   error?: string;
   is_incus_os?: boolean;
   incus_os_version?: string;
+  incus_os_metrics?: Record<string, number>;
 }
 
 export interface MetricPoint {
@@ -472,6 +473,9 @@ export interface InstanceCreateSpec {
   cloud_init_user_data?: string;
   ssh_authorized_key?: string;
   secure_boot?: boolean;
+  security_sev?: boolean;
+  security_sev_es?: boolean;
+  security_sev_snp?: boolean;
   stateful_migration?: boolean;
   iso_pool?: string;
   iso_volume?: string;
