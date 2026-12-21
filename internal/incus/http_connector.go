@@ -629,6 +629,12 @@ func (c *HTTPConnector) CreateInstance(ctx context.Context, spec InstanceCreateS
 	}
 
 	devices := map[string]map[string]string{}
+	if spec.Type == "virtual-machine" && userData != "" {
+		devices["cloud-init"] = map[string]string{
+			"type":   "disk",
+			"source": "cloud-init:config",
+		}
+	}
 	if spec.Pool != "" || spec.RootSize != "" || (spec.Type == "virtual-machine" && spec.RootDiskBus != "") {
 		rootDev := map[string]string{"type": "disk", "path": "/"}
 		if spec.Pool != "" {

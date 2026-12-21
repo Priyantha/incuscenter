@@ -200,7 +200,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		}
 		talosEndpoint = ep
 		if req.InstallDisk == "" {
-			req.InstallDisk = "/dev/vda"
+			req.InstallDisk = "/dev/sda"
 		}
 		if !reTalosDisk.MatchString(req.InstallDisk) {
 			writeError(w, http.StatusBadRequest, "invalid install_disk path (e.g. /dev/vda or /dev/sda)")
@@ -868,6 +868,12 @@ func (s *Server) provisionK8sNodeVM(
 		CloudInitUserData: userData,
 		StartNow:          true,
 	}
+	if distro == "talos" {
+		// Standard Talos nocloud images are not signed with Microsoft UEFI Secure Boot keys;
+		// disabling Secure Boot allows OVMF/QEMU to boot the Talos kernel directly.
+		sb := false
+		spec.SecureBoot = &sb
+	}
 	if imageFingerprint != "" {
 		spec.SourceType = "local"
 		spec.ImageFingerprint = imageFingerprint
@@ -1132,7 +1138,7 @@ func generateTalosClusterSecrets(clusterName, installDisk string) (*talosCluster
 	}
 	saPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: saDER})
 	if installDisk == "" {
-		installDisk = "/dev/vda"
+		installDisk = "/dev/sda"
 	}
 	return &talosClusterSecrets{
 		ClusterID:         cid,
@@ -1160,7 +1166,7 @@ func generateTalosClusterSecrets(clusterName, installDisk string) (*talosCluster
 func buildTalosMachineConfig(clusterName, machineType, k8sVersion string, sec *talosClusterSecrets, fixedEndpoint string) string {
 	disk := sec.InstallDisk
 	if disk == "" {
-		disk = "/dev/vda"
+		disk = "/dev/sda"
 	}
 	if machineType == "worker" {
 		return fmt.Sprintf(`version: v1alpha1

@@ -579,7 +579,7 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		if strings.Contains(tCfgCP, "k3s-") || strings.Contains(tCfgW, "k3s-") {
 			t.Fatalf("Talos machine config must not contain k3s- tokens: cp=%q w=%q", tCfgCP, tCfgW)
 		}
-		for _, reqField := range []string{"id:", "secret:", "aescbcEncryptionSecret:", "aggregatorCA:", "serviceAccount:", "etcd:", "crt:", "key:", "disk: /dev/vda"} {
+		for _, reqField := range []string{"id:", "secret:", "aescbcEncryptionSecret:", "aggregatorCA:", "serviceAccount:", "etcd:", "crt:", "key:", "disk: /dev/sda"} {
 			if !strings.Contains(tCfgCP, reqField) {
 				t.Fatalf("Talos controlplane config missing required PKI/cluster field %q", reqField)
 			}
