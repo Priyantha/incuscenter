@@ -531,15 +531,27 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 	t.Run("Managed_Kubernetes_RealExecUpgrade_RealKubeconfig_and_FailClosedScaleDown", func(t *testing.T) {
 		// Reject talos distro without explicit Talos VM image (Ubuntu fallback is forbidden!).
 		if rrTalos := c.call(t, "POST", "k8s/clusters", map[string]any{
-			"name": "talos-bad", "host_id": hostID, "distro": "talos",
+			"name": "talos-bad", "host_id": hostID, "distro": "talos", "control_plane_endpoint": "10.50.0.10",
 		}); rrTalos.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for talos without image_fingerprint/image_alias, got %d", rrTalos.Code)
 		}
+		// Reject talos distro without fixed control_plane_endpoint or with loopback 127.0.0.1 / localhost.
+		if rrTalosNoEP := c.call(t, "POST", "k8s/clusters", map[string]any{
+			"name": "talos-no-ep", "host_id": hostID, "distro": "talos", "image_alias": "talos-v1.8.3",
+		}); rrTalosNoEP.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for talos without control_plane_endpoint, got %d", rrTalosNoEP.Code)
+		}
+		if rrTalosLoop := c.call(t, "POST", "k8s/clusters", map[string]any{
+			"name": "talos-loop", "host_id": hostID, "distro": "talos", "image_alias": "talos-v1.8.3", "control_plane_endpoint": "127.0.0.1",
+		}); rrTalosLoop.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for talos with loopback control_plane_endpoint, got %d", rrTalosLoop.Code)
+		}
 
-		// Provision real Talos cluster with explicit Talos image_alias -> verifies real image source + v1alpha1 machine config!
+		// Provision real Talos cluster with explicit Talos nocloud image_alias + fixed control_plane_endpoint!
 		rrTalosOK := c.call(t, "POST", "k8s/clusters", map[string]any{
 			"name": "talos-prod", "host_id": hostID, "distro": "talos", "k8s_version": "v1.31.4",
-			"image_alias": "talos-v1.8.3", "control_plane_count": 1, "worker_count": 1,
+			"image_alias": "talos-v1.8.3", "control_plane_endpoint": "10.50.0.10",
+			"control_plane_count": 1, "worker_count": 1,
 		})
 		if rrTalosOK.Code != http.StatusCreated {
 			t.Fatalf("create Talos cluster failed (%d): %s", rrTalosOK.Code, rrTalosOK.Body.String())
@@ -557,16 +569,26 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		if !strings.Contains(tCfgCP, "version: v1alpha1") || !strings.Contains(tCfgCP, "type: controlplane") || !strings.Contains(tCfgW, "type: worker") {
 			t.Fatalf("expected Talos v1alpha1 machine configs, got cp=%q w=%q", tCfgCP, tCfgW)
 		}
+		// Primary CP AND Worker MUST share the exact same fixed non-loopback endpoint, never 127.0.0.1!
+		if !strings.Contains(tCfgCP, "endpoint: https://10.50.0.10:6443") || !strings.Contains(tCfgW, "endpoint: https://10.50.0.10:6443") {
+			t.Fatalf("Talos CP and worker must share fixed endpoint https://10.50.0.10:6443, got cp=%q w=%q", tCfgCP, tCfgW)
+		}
+		if strings.Contains(tCfgCP, "127.0.0.1") || strings.Contains(tCfgW, "127.0.0.1") {
+			t.Fatalf("Talos config must never contain 127.0.0.1 endpoint")
+		}
 		if strings.Contains(tCfgCP, "k3s-") || strings.Contains(tCfgW, "k3s-") {
 			t.Fatalf("Talos machine config must not contain k3s- tokens: cp=%q w=%q", tCfgCP, tCfgW)
 		}
-		for _, reqField := range []string{"id:", "secret:", "aescbcEncryptionSecret:", "aggregatorCA:", "serviceAccount:", "etcd:", "crt:", "key:"} {
+		for _, reqField := range []string{"id:", "secret:", "aescbcEncryptionSecret:", "aggregatorCA:", "serviceAccount:", "etcd:", "crt:", "key:", "disk: /dev/vda"} {
 			if !strings.Contains(tCfgCP, reqField) {
 				t.Fatalf("Talos controlplane config missing required PKI/cluster field %q", reqField)
 			}
 		}
-		if !strings.Contains(tCfgW, "key: \"\"") {
-			t.Fatalf("Talos worker config must not include CA private keys: %q", tCfgW)
+		if strings.Contains(tCfgW, "key:") {
+			t.Fatalf("Talos worker config must omit CA key field completely: %q", tCfgW)
+		}
+		if talosCluster.APIEndpoint != "https://10.50.0.10:6443" {
+			t.Fatalf("expected Talos api_endpoint=https://10.50.0.10:6443, got %q", talosCluster.APIEndpoint)
 		}
 		if strings.Contains(talosCluster.StatusMessage, "k3s") || !strings.Contains(talosCluster.StatusMessage, "Talos nocloud") {
 			t.Fatalf("Talos cluster status_message must reference Talos nocloud (not k3s), got: %q", talosCluster.StatusMessage)

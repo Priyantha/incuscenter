@@ -14,7 +14,9 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -28,6 +30,7 @@ import (
 var (
 	reK8sClusterName  = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
 	reK8sVersion      = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(\+[a-zA-Z0-9._-]+)?$`)
+	reTalosDisk       = regexp.MustCompile(`^/dev/[a-zA-Z0-9/_-]+$`)
 	k8sIPPollAttempts = 25
 	k8sIPPollInterval = 2 * time.Second
 )
@@ -149,9 +152,11 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		VMDiskGB          int    `json:"vm_disk_gb"`
 		NetworkName       string `json:"network_name"`
 		StoragePool       string `json:"storage_pool"`
-		ClusterGroup      string `json:"cluster_group"`
-		ImageFingerprint  string `json:"image_fingerprint,omitempty"`
-		ImageAlias        string `json:"image_alias,omitempty"`
+		ClusterGroup         string `json:"cluster_group"`
+		ImageFingerprint     string `json:"image_fingerprint,omitempty"`
+		ImageAlias           string `json:"image_alias,omitempty"`
+		ControlPlaneEndpoint string `json:"control_plane_endpoint,omitempty"`
+		InstallDisk          string `json:"install_disk,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -180,9 +185,27 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	}
 	req.ImageFingerprint = strings.TrimSpace(req.ImageFingerprint)
 	req.ImageAlias = strings.TrimSpace(req.ImageAlias)
-	if req.Distro == "talos" && req.ImageFingerprint == "" && req.ImageAlias == "" {
-		writeError(w, http.StatusBadRequest, "distro 'talos' requires an explicit Talos nocloud VM image_fingerprint or image_alias on the Incus host (metal images ignore cloud-init.user-data; Ubuntu fallback is forbidden)")
-		return
+	req.ControlPlaneEndpoint = strings.TrimSpace(req.ControlPlaneEndpoint)
+	req.InstallDisk = strings.TrimSpace(req.InstallDisk)
+	var talosEndpoint string
+	if req.Distro == "talos" {
+		if req.ImageFingerprint == "" && req.ImageAlias == "" {
+			writeError(w, http.StatusBadRequest, "distro 'talos' requires an explicit Talos nocloud VM image_fingerprint or image_alias on the Incus host (metal images ignore cloud-init.user-data; Ubuntu fallback is forbidden)")
+			return
+		}
+		ep, epErr := normalizeTalosControlPlaneEndpoint(req.ControlPlaneEndpoint)
+		if epErr != nil {
+			writeError(w, http.StatusBadRequest, "distro 'talos' requires a fixed non-loopback control_plane_endpoint (IP or DNS name): "+epErr.Error())
+			return
+		}
+		talosEndpoint = ep
+		if req.InstallDisk == "" {
+			req.InstallDisk = "/dev/vda"
+		}
+		if !reTalosDisk.MatchString(req.InstallDisk) {
+			writeError(w, http.StatusBadRequest, "invalid install_disk path (e.g. /dev/vda or /dev/sda)")
+			return
+		}
 	}
 	if req.K8sVersion == "" {
 		if req.Distro == "talos" {
@@ -244,7 +267,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	var talosSecrets *talosClusterSecrets
 	var secretPayload []byte
 	if req.Distro == "talos" {
-		ts, tsErr := generateTalosClusterSecrets(req.Name)
+		ts, tsErr := generateTalosClusterSecrets(req.Name, req.InstallDisk)
 		if tsErr != nil {
 			writeError(w, http.StatusInternalServerError, "failed to generate Talos cluster PKI secrets: "+tsErr.Error())
 			return
@@ -301,7 +324,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		}
 		var userData string
 		if req.Distro == "talos" {
-			userData = buildTalosMachineConfig(req.Name, "controlplane", req.K8sVersion, talosSecrets, firstCPIP)
+			userData = buildTalosMachineConfig(req.Name, "controlplane", req.K8sVersion, talosSecrets, talosEndpoint)
 		} else {
 			userData = buildK3sCloudInit("control-plane", req.K8sVersion, joinToken, firstCPIP, i == 1)
 		}
@@ -315,14 +338,14 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		} else if i == 1 {
 			firstCPName = instName
 			firstCPIP = node.IPAddress
-			if firstCPIP == "" && (req.ControlPlaneCount > 1 || req.WorkerCount > 0) {
+			if req.Distro != "talos" && firstCPIP == "" && (req.ControlPlaneCount > 1 || req.WorkerCount > 0) {
 				failures = append(failures, fmt.Sprintf("primary control-plane %s did not obtain a global IPv4 address within timeout; skipping dependent nodes", instName))
 				break
 			}
 		}
 	}
 
-	if firstCPIP != "" {
+	if (req.Distro == "talos" && len(failures) == 0) || (req.Distro != "talos" && firstCPIP != "") {
 		for i := 1; i <= req.WorkerCount; i++ {
 			instName := fmt.Sprintf("%s-w-%d", req.Name, i)
 			member := ""
@@ -331,7 +354,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 			}
 			var userData string
 			if req.Distro == "talos" {
-				userData = buildTalosMachineConfig(req.Name, "worker", req.K8sVersion, talosSecrets, firstCPIP)
+				userData = buildTalosMachineConfig(req.Name, "worker", req.K8sVersion, talosSecrets, talosEndpoint)
 			} else {
 				userData = buildK3sCloudInit("worker", req.K8sVersion, joinToken, firstCPIP, false)
 			}
@@ -346,7 +369,9 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	}
 
 	apiEndpoint := ""
-	if firstCPIP != "" {
+	if req.Distro == "talos" {
+		apiEndpoint = talosEndpoint
+	} else if firstCPIP != "" {
 		apiEndpoint = fmt.Sprintf("https://%s:6443", firstCPIP)
 	}
 
@@ -497,7 +522,7 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 			}
 			var userData string
 			if distro == "talos" {
-				userData = buildTalosMachineConfig(name, "worker", k8sVer, talosSecrets, cpHost)
+				userData = buildTalosMachineConfig(name, "worker", k8sVer, talosSecrets, apiEndpoint)
 			} else {
 				userData = buildK3sCloudInit("worker", k8sVer, joinToken, cpHost, false)
 			}
@@ -928,6 +953,7 @@ type talosClusterSecrets struct {
 	AESCBCKey         string `json:"aescbc_key"`
 	BootstrapToken    string `json:"bootstrap_token"`
 	TrustdToken       string `json:"trustd_token"`
+	InstallDisk       string `json:"install_disk,omitempty"`
 	OSCACrt           string `json:"os_ca_crt"`
 	OSCAKey           string `json:"os_ca_key"`
 	K8sCACrt          string `json:"k8s_ca_crt"`
@@ -937,6 +963,37 @@ type talosClusterSecrets struct {
 	EtcdCACrt         string `json:"etcd_ca_crt"`
 	EtcdCAKey         string `json:"etcd_ca_key"`
 	ServiceAccountKey string `json:"service_account_key"`
+}
+
+func normalizeTalosControlPlaneEndpoint(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("control_plane_endpoint is required")
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("control_plane_endpoint must not contain whitespace")
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return "", fmt.Errorf("must be a valid https:// host, IP, or DNS name")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "", fmt.Errorf("loopback hostname %q is not allowed", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return "", fmt.Errorf("loopback or unspecified IP %q is not allowed", host)
+		}
+	}
+	port := u.Port()
+	if port == "" {
+		port = "6443"
+	}
+	return "https://" + net.JoinHostPort(u.Hostname(), port), nil
 }
 
 func randomTalosToken() (string, error) {
@@ -1028,7 +1085,7 @@ func generateSelfSignedECDSACA(cn string) (crtB64, keyB64 string, err error) {
 	return base64.StdEncoding.EncodeToString(crtPEM), base64.StdEncoding.EncodeToString(keyPEM), nil
 }
 
-func generateTalosClusterSecrets(clusterName string) (*talosClusterSecrets, error) {
+func generateTalosClusterSecrets(clusterName, installDisk string) (*talosClusterSecrets, error) {
 	cid, err := randomBase64Bytes(32)
 	if err != nil {
 		return nil, err
@@ -1074,12 +1131,16 @@ func generateTalosClusterSecrets(clusterName string) (*talosClusterSecrets, erro
 		return nil, err
 	}
 	saPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: saDER})
+	if installDisk == "" {
+		installDisk = "/dev/vda"
+	}
 	return &talosClusterSecrets{
 		ClusterID:         cid,
 		ClusterSecret:     csec,
 		AESCBCKey:         aesKey,
 		BootstrapToken:    btok,
 		TrustdToken:       ttok,
+		InstallDisk:       installDisk,
 		OSCACrt:           osCrt,
 		OSCAKey:           osKey,
 		K8sCACrt:          k8sCrt,
@@ -1093,12 +1154,13 @@ func generateTalosClusterSecrets(clusterName string) (*talosClusterSecrets, erro
 }
 
 // buildTalosMachineConfig generates a complete Talos v1alpha1 machine configuration
-// with real cryptographic PKI CAs, cluster.id, cluster.secret, and bootstrap tokens.
+// with real cryptographic PKI CAs, cluster.id, cluster.secret, bootstrap tokens,
+// and a fixed cluster-wide controlPlane.endpoint (never 127.0.0.1).
 // Requires a Talos nocloud VM image so cloud-init.user-data is consumed at boot.
-func buildTalosMachineConfig(clusterName, machineType, k8sVersion string, sec *talosClusterSecrets, primaryCPHost string) string {
-	endpoint := "https://127.0.0.1:6443"
-	if primaryCPHost != "" {
-		endpoint = fmt.Sprintf("https://%s:6443", primaryCPHost)
+func buildTalosMachineConfig(clusterName, machineType, k8sVersion string, sec *talosClusterSecrets, fixedEndpoint string) string {
+	disk := sec.InstallDisk
+	if disk == "" {
+		disk = "/dev/vda"
 	}
 	if machineType == "worker" {
 		return fmt.Sprintf(`version: v1alpha1
@@ -1109,11 +1171,10 @@ machine:
   token: %s
   ca:
     crt: %s
-    key: ""
   kubelet:
     image: ghcr.io/siderolabs/kubelet:%s
   install:
-    disk: /dev/sda
+    disk: %s
     wipe: false
 cluster:
   id: %s
@@ -1130,8 +1191,7 @@ cluster:
   token: %s
   ca:
     crt: %s
-    key: ""
-`, sec.TrustdToken, sec.OSCACrt, k8sVersion, sec.ClusterID, sec.ClusterSecret, endpoint, clusterName, sec.BootstrapToken, sec.K8sCACrt)
+`, sec.TrustdToken, sec.OSCACrt, k8sVersion, disk, sec.ClusterID, sec.ClusterSecret, fixedEndpoint, clusterName, sec.BootstrapToken, sec.K8sCACrt)
 	}
 	return fmt.Sprintf(`version: v1alpha1
 debug: false
@@ -1145,7 +1205,7 @@ machine:
   kubelet:
     image: ghcr.io/siderolabs/kubelet:%s
   install:
-    disk: /dev/sda
+    disk: %s
     wipe: false
 cluster:
   id: %s
@@ -1173,8 +1233,8 @@ cluster:
     ca:
       crt: %s
       key: %s
-`, sec.TrustdToken, sec.OSCACrt, sec.OSCAKey, k8sVersion,
-		sec.ClusterID, sec.ClusterSecret, endpoint, clusterName,
+`, sec.TrustdToken, sec.OSCACrt, sec.OSCAKey, k8sVersion, disk,
+		sec.ClusterID, sec.ClusterSecret, fixedEndpoint, clusterName,
 		sec.BootstrapToken, sec.AESCBCKey,
 		sec.K8sCACrt, sec.K8sCAKey,
 		sec.AggCACrt, sec.AggCAKey,

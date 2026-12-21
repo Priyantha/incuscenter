@@ -183,7 +183,7 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
 
   // Managed Kubernetes state
   const [k8sClusters, setK8sClusters] = useState<K8sCluster[]>([]);
-  const [k8sForm, setK8sForm] = useState({ name: '', host_id: defaultHost, project: 'default', distro: 'k3s', k8s_version: 'v1.31.4+k3s1', image_alias: '', control_plane_count: 1, worker_count: 2, vm_cpu: 2, vm_memory_mb: 2048, vm_disk_gb: 20 });
+  const [k8sForm, setK8sForm] = useState({ name: '', host_id: defaultHost, project: 'default', distro: 'k3s', k8s_version: 'v1.31.4+k3s1', image_alias: '', control_plane_endpoint: '', control_plane_count: 1, worker_count: 2, vm_cpu: 2, vm_memory_mb: 2048, vm_disk_gb: 20 });
   const [kubeconfigPreview, setKubeconfigPreview] = useState('');
   const [addonCatalog, setAddonCatalog] = useState<K8sAddonCatalogEntry[]>([]);
   const [clusterAddons, setClusterAddons] = useState<Record<string, K8sAddon[]>>({});
@@ -612,7 +612,10 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
               </select>
               <input value={k8sForm.k8s_version} onChange={(e) => setK8sForm({ ...k8sForm, k8s_version: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
               {k8sForm.distro === 'talos' ? (
-                <input placeholder="Talos nocloud image alias" value={k8sForm.image_alias} onChange={(e) => setK8sForm({ ...k8sForm, image_alias: e.target.value })} className="px-2 py-1.5 rounded border border-amber-400 dark:border-amber-600 bg-transparent" />
+                <>
+                  <input placeholder="Talos nocloud image alias" value={k8sForm.image_alias} onChange={(e) => setK8sForm({ ...k8sForm, image_alias: e.target.value })} className="px-2 py-1.5 rounded border border-amber-400 dark:border-amber-600 bg-transparent" />
+                  <input placeholder="Fixed CP endpoint (IP/DNS)" value={k8sForm.control_plane_endpoint} onChange={(e) => setK8sForm({ ...k8sForm, control_plane_endpoint: e.target.value })} className="px-2 py-1.5 rounded border border-amber-400 dark:border-amber-600 bg-transparent" />
+                </>
               ) : (
                 <input type="number" min={0} max={20} value={k8sForm.worker_count} onChange={(e) => setK8sForm({ ...k8sForm, worker_count: Number(e.target.value) })} placeholder="Workers" className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
               )}
