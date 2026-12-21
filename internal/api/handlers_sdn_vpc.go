@@ -22,6 +22,77 @@ type ovnPeerConnector interface {
 	DeleteNetworkPeer(ctx context.Context, network, peerName string) error
 }
 
+type ovnNetworkPatchConnector interface {
+	PatchNetworkConfig(ctx context.Context, network string, config map[string]string) error
+}
+
+func attachACLToOVNNetwork(ctx context.Context, conn incus.Connector, networkName, aclName string) (string, error) {
+	patchConn, ok := conn.(ovnNetworkPatchConnector)
+	if !ok {
+		return "", fmt.Errorf("host connector does not support PATCH /1.0/networks/{name} for security.acls")
+	}
+	existing := []string{}
+	if nets, err := conn.ListNetworks(ctx); err == nil {
+		for _, n := range nets {
+			if n.Name == networkName {
+				for _, part := range strings.Split(n.Config["security.acls"], ",") {
+					part = strings.TrimSpace(part)
+					if part != "" {
+						existing = append(existing, part)
+					}
+				}
+				break
+			}
+		}
+	}
+	found := false
+	for _, a := range existing {
+		if a == aclName {
+			found = true
+			break
+		}
+	}
+	if !found {
+		existing = append(existing, aclName)
+	}
+	merged := strings.Join(existing, ",")
+	if err := patchConn.PatchNetworkConfig(ctx, networkName, map[string]string{"security.acls": merged}); err != nil {
+		return "", err
+	}
+	return merged, nil
+}
+
+func detachACLFromOVNNetwork(ctx context.Context, conn incus.Connector, networkName, aclName string) error {
+	patchConn, ok := conn.(ovnNetworkPatchConnector)
+	if !ok {
+		return nil
+	}
+	kept := []string{}
+	changed := false
+	if nets, err := conn.ListNetworks(ctx); err == nil {
+		for _, n := range nets {
+			if n.Name == networkName {
+				for _, part := range strings.Split(n.Config["security.acls"], ",") {
+					part = strings.TrimSpace(part)
+					if part == "" {
+						continue
+					}
+					if part == aclName {
+						changed = true
+						continue
+					}
+					kept = append(kept, part)
+				}
+				break
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return patchConn.PatchNetworkConfig(ctx, networkName, map[string]string{"security.acls": strings.Join(kept, ",")})
+}
+
 func v07RandomHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
@@ -498,6 +569,57 @@ func (s *Server) handleCreateSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		}
+		// Enforce allowed_cidrs in OVN via a dedicated scoping NetworkACL attached to srcOVN security.acls.
+		if len(cleanCIDRs) > 0 {
+			peerACLName := "ic-" + id
+			egressRules := make([]map[string]any, 0, len(cleanCIDRs)+1)
+			for _, cidr := range cleanCIDRs {
+				rule := map[string]any{
+					"action":      "allow",
+					"state":       "enabled",
+					"destination": cidr,
+					"description": fmt.Sprintf("peering %s allowed CIDR %s", id, cidr),
+				}
+				if srcV4 != "" {
+					rule["source"] = srcV4
+				}
+				egressRules = append(egressRules, rule)
+			}
+			if dstV4 != "" {
+				dropRest := map[string]any{
+					"action":      "drop",
+					"state":       "enabled",
+					"destination": dstV4,
+					"description": fmt.Sprintf("peering %s deny non-allowed CIDRs in %s", id, dstName),
+				}
+				if srcV4 != "" {
+					dropRest["source"] = srcV4
+				}
+				egressRules = append(egressRules, dropRest)
+			}
+			_ = conn.DeleteNetworkACL(r.Context(), peerACLName)
+			if err := conn.CreateNetworkACL(r.Context(), incus.NetworkACL{
+				Name:        peerACLName,
+				Description: fmt.Sprintf("IncusCenter peering CIDR scope for %s -> %s", srcName, dstName),
+				Egress:      egressRules,
+			}); err != nil {
+				_ = pConn.DeleteNetworkPeer(r.Context(), srcOVN, fwdName)
+				if req.Direction == "bidirectional" {
+					_ = pConn.DeleteNetworkPeer(r.Context(), dstOVN, id+"-rev")
+				}
+				writeError(w, http.StatusBadGateway, "failed to create peering CIDR scoping ACL in OVN (rolled back peers): "+err.Error())
+				return
+			}
+			if _, err := attachACLToOVNNetwork(r.Context(), conn, srcOVN, peerACLName); err != nil {
+				_ = conn.DeleteNetworkACL(r.Context(), peerACLName)
+				_ = pConn.DeleteNetworkPeer(r.Context(), srcOVN, fwdName)
+				if req.Direction == "bidirectional" {
+					_ = pConn.DeleteNetworkPeer(r.Context(), dstOVN, id+"-rev")
+				}
+				writeError(w, http.StatusBadGateway, "failed to attach peering CIDR ACL to OVN network security.acls (rolled back): "+err.Error())
+				return
+			}
+		}
 		peerStatus = "ovn_synced"
 	}
 
@@ -555,6 +677,8 @@ func (s *Server) handleDeleteSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			if pConn, ok := conn.(ovnPeerConnector); ok {
+				_ = detachACLFromOVNNetwork(r.Context(), conn, srcOVN, "ic-"+id)
+				_ = conn.DeleteNetworkACL(r.Context(), "ic-"+id)
 				if err := pConn.DeleteNetworkPeer(r.Context(), srcOVN, id+"-fwd"); err != nil {
 					writeError(w, http.StatusBadGateway, "failed to delete forward OVN peer: "+err.Error())
 					return
@@ -747,16 +871,21 @@ func (s *Server) handleDeleteSDNACL(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSyncSDNACLToOVN translates enabled VPC ACL rules into a real Incus NetworkACL
-// (ic-<vpcID>) and pushes it to the host's Incus daemon.
+// (ic-<vpcID>), pushes it to the host's Incus daemon, and attaches it to the VPC's OVN
+// network via PATCH /1.0/networks/{ovn_network} (config["security.acls"]).
 func (s *Server) handleSyncSDNACLToOVN(w http.ResponseWriter, r *http.Request) {
 	vpcID := r.PathValue("id")
-	var vpcName, hostID string
-	if err := s.db.QueryRow(`SELECT name, host_id FROM sdn_vpcs WHERE id = ?`, vpcID).Scan(&vpcName, &hostID); err != nil {
+	var vpcName, hostID, ovnNet string
+	if err := s.db.QueryRow(`SELECT name, host_id, ovn_network FROM sdn_vpcs WHERE id = ?`, vpcID).Scan(&vpcName, &hostID, &ovnNet); err != nil {
 		if err == sql.ErrNoRows {
 			writeError(w, http.StatusNotFound, "VPC not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if strings.TrimSpace(ovnNet) == "" {
+		writeError(w, http.StatusBadRequest, "VPC has no ovn_network configured to attach security.acls")
 		return
 	}
 
@@ -814,6 +943,7 @@ func (s *Server) handleSyncSDNACLToOVN(w http.ResponseWriter, r *http.Request) {
 
 	aclName := "ic-" + vpcID
 	// Replace existing ACL definition in Incus.
+	_ = detachACLFromOVNNetwork(r.Context(), conn, ovnNet, aclName)
 	_ = conn.DeleteNetworkACL(r.Context(), aclName)
 	acl := incus.NetworkACL{
 		Name:        aclName,
@@ -825,17 +955,25 @@ func (s *Server) handleSyncSDNACLToOVN(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "failed to sync NetworkACL to Incus OVN: "+err.Error())
 		return
 	}
+	mergedACLs, err := attachACLToOVNNetwork(r.Context(), conn, ovnNet, aclName)
+	if err != nil {
+		_ = conn.DeleteNetworkACL(r.Context(), aclName)
+		writeError(w, http.StatusBadGateway, "failed to attach NetworkACL to OVN network security.acls: "+err.Error())
+		return
+	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, _ = s.db.Exec(`UPDATE sdn_vpcs SET status = 'ovn_synced', updated_at = ? WHERE id = ?`, now, vpcID)
 
 	u := auth.UserFromContext(r.Context())
-	s.authSvc.RecordAudit(r.Context(), u, "sdn.acl.sync_ovn", "sdn_vpc", vpcID, "success", map[string]any{"acl_name": aclName, "ingress": len(ingress), "egress": len(egress)})
+	s.authSvc.RecordAudit(r.Context(), u, "sdn.acl.sync_ovn", "sdn_vpc", vpcID, "success", map[string]any{"acl_name": aclName, "network": ovnNet, "security_acls": mergedACLs, "ingress": len(ingress), "egress": len(egress)})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":        "ovn_synced",
-		"acl_name":      aclName,
-		"ingress_count": len(ingress),
-		"egress_count":  len(egress),
+		"status":           "ovn_synced",
+		"acl_name":         aclName,
+		"attached_network": ovnNet,
+		"security_acls":    mergedACLs,
+		"ingress_count":    len(ingress),
+		"egress_count":     len(egress),
 	})
 }
 

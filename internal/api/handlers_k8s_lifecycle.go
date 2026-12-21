@@ -17,8 +17,10 @@ import (
 // Managed Kubernetes (k3s) Cluster Lifecycle on Incus VMs (KU01-KU04, KU09, J2, J3).
 
 var (
-	reK8sClusterName = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
-	reK8sVersion     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(\+[a-zA-Z0-9._-]+)?$`)
+	reK8sClusterName  = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
+	reK8sVersion      = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(\+[a-zA-Z0-9._-]+)?$`)
+	k8sIPPollAttempts = 25
+	k8sIPPollInterval = 2 * time.Second
 )
 
 type K8sManagedNode struct {
@@ -249,6 +251,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	nodes := make([]K8sManagedNode, 0, req.ControlPlaneCount+req.WorkerCount)
 	var firstCPName, firstCPIP string
 	var failures []string
+	var provisionedWorkers int
 
 	for i := 1; i <= req.ControlPlaneCount; i++ {
 		instName := fmt.Sprintf("%s-cp-%d", req.Name, i)
@@ -261,26 +264,34 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		nodes = append(nodes, node)
 		if nErr != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
+			if i == 1 && (req.ControlPlaneCount > 1 || req.WorkerCount > 0) {
+				break
+			}
 		} else if i == 1 {
 			firstCPName = instName
 			firstCPIP = node.IPAddress
-			if firstCPIP == "" {
-				firstCPIP = instName + ".incus"
+			if firstCPIP == "" && (req.ControlPlaneCount > 1 || req.WorkerCount > 0) {
+				failures = append(failures, fmt.Sprintf("primary control-plane %s did not obtain a global IPv4 address within timeout; skipping dependent nodes", instName))
+				break
 			}
 		}
 	}
 
-	for i := 1; i <= req.WorkerCount; i++ {
-		instName := fmt.Sprintf("%s-w-%d", req.Name, i)
-		member := ""
-		if len(members) > 0 {
-			member = members[(req.ControlPlaneCount+i-1)%len(members)]
-		}
-		userData := buildK3sCloudInit("worker", req.K8sVersion, joinToken, firstCPIP, false)
-		node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, instName, "worker", "default", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
-		nodes = append(nodes, node)
-		if nErr != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
+	if firstCPIP != "" {
+		for i := 1; i <= req.WorkerCount; i++ {
+			instName := fmt.Sprintf("%s-w-%d", req.Name, i)
+			member := ""
+			if len(members) > 0 {
+				member = members[(req.ControlPlaneCount+i-1)%len(members)]
+			}
+			userData := buildK3sCloudInit("worker", req.K8sVersion, joinToken, firstCPIP, false)
+			node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, instName, "worker", "default", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
+			nodes = append(nodes, node)
+			if nErr != nil {
+				failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
+			} else {
+				provisionedWorkers++
+			}
 		}
 	}
 
@@ -292,7 +303,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	// KU01: After CreateInstance succeeds, cloud-init/k3s is still bootstrapping inside the VMs.
 	// Do NOT mark the cluster 'ready' or fabricate a kubeconfig with the join token.
 	finalStatus := "bootstrapping"
-	statusMsg := fmt.Sprintf("created %d control-plane and %d worker VM(s) (primary %s); waiting for k3s cloud-init bootstrap", req.ControlPlaneCount, req.WorkerCount, firstCPName)
+	statusMsg := fmt.Sprintf("created %d control-plane and %d worker VM(s) (primary %s); waiting for k3s cloud-init bootstrap", req.ControlPlaneCount, provisionedWorkers, firstCPName)
 	if len(failures) > 0 {
 		finalStatus = "degraded"
 		if len(failures) == req.ControlPlaneCount+req.WorkerCount {
@@ -304,9 +315,9 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	updatedAt := time.Now().UTC().Format(time.RFC3339)
 	_, _ = s.db.Exec(`
 		UPDATE k8s_managed_clusters
-		SET api_endpoint = ?, status = ?, status_message = ?, updated_at = ?
+		SET worker_count = ?, api_endpoint = ?, status = ?, status_message = ?, updated_at = ?
 		WHERE id = ?
-	`, apiEndpoint, finalStatus, statusMsg, updatedAt, clusterID)
+	`, provisionedWorkers, apiEndpoint, finalStatus, statusMsg, updatedAt, clusterID)
 
 	u := auth.UserFromContext(r.Context())
 	s.authSvc.RecordAudit(r.Context(), u, "k8s.cluster.create", "k8s_cluster", clusterID, finalStatus, map[string]any{"name": req.Name, "host_id": req.HostID, "message": statusMsg})
@@ -324,7 +335,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		Distro:            req.Distro,
 		K8sVersion:        req.K8sVersion,
 		ControlPlaneCount: req.ControlPlaneCount,
-		WorkerCount:       req.WorkerCount,
+		WorkerCount:       provisionedWorkers,
 		VMCPU:             req.VMCPU,
 		VMMemoryMB:        req.VMMemoryMB,
 		VMDiskGB:          req.VMDiskGB,
@@ -378,15 +389,16 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 	joinTokenBytes, _ := s.vault.Decrypt(joinTokenEnc)
 	joinToken := string(joinTokenBytes)
 	cpHost := strings.TrimPrefix(strings.TrimSuffix(apiEndpoint, ":6443"), "https://")
-	if cpHost == "" {
-		cpHost = name + "-cp-1.incus"
-	}
 
 	currentWorkers := make([]K8sManagedNode, 0)
 	for _, n := range s.loadK8sNodes(id) {
 		if n.Role == "worker" {
 			currentWorkers = append(currentWorkers, n)
 		}
+	}
+	if req.WorkerCount > len(currentWorkers) && cpHost == "" {
+		writeError(w, http.StatusConflict, "primary control-plane IPv4 endpoint is unknown; cannot join new worker nodes")
+		return
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -509,8 +521,10 @@ func (s *Server) handleUpgradeK8sCluster(w http.ResponseWriter, r *http.Request)
 	}
 	joinToken := string(joinTokenBytes)
 	cpHost := strings.TrimPrefix(strings.TrimSuffix(apiEndpoint, ":6443"), "https://")
-	if cpHost == "" {
-		cpHost = name + "-cp-1.incus"
+	nodes := s.loadK8sNodes(id)
+	if len(nodes) > 1 && cpHost == "" {
+		writeError(w, http.StatusConflict, "primary control-plane IPv4 endpoint is unknown; cannot upgrade joined nodes")
+		return
 	}
 
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
@@ -530,7 +544,6 @@ func (s *Server) handleUpgradeK8sCluster(w http.ResponseWriter, r *http.Request)
 	_, _ = s.db.Exec(`UPDATE k8s_managed_clusters SET status = 'upgrading', status_message = ?, updated_at = ? WHERE id = ?`,
 		fmt.Sprintf("rolling upgrade %s -> %s", currentVer, req.TargetVersion), now, id)
 
-	nodes := s.loadK8sNodes(id)
 	upgraded := make([]string, 0, len(nodes))
 	// Rolling order: control-plane nodes first, then worker nodes. Fail-closed on first node error.
 	// Use the exact same k3s install flags as initial cloud-init bootstrap so systemd units stay intact.
@@ -763,11 +776,15 @@ func (s *Server) provisionK8sNodeVM(
 	}
 
 	// Poll briefly for the VM's global IPv4 address (especially important for primary control-plane
-	// so worker cloud-init receives the real routable IP rather than an unresolvable .incus fallback).
+	// so dependent nodes receive the real routable IP and never fall back to an unresolvable hostname).
 	maxAttempts := 1
 	if role == "control-plane" {
-		maxAttempts = 25 // up to ~50s for nested KVM DHCP
+		maxAttempts = k8sIPPollAttempts
+		if maxAttempts <= 0 {
+			maxAttempts = 1
+		}
 	}
+ipPoll:
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if inst, err := conn.GetInstance(ctx, project, instName); err == nil && inst != nil && inst.State != nil {
 			for nicName, nic := range inst.State.Network {
@@ -786,12 +803,12 @@ func (s *Server) provisionK8sNodeVM(
 			}
 		}
 		if node.IPAddress != "" || attempt+1 >= maxAttempts {
-			break
+			break ipPoll
 		}
 		select {
 		case <-ctx.Done():
-			break
-		case <-time.After(2 * time.Second):
+			break ipPoll
+		case <-time.After(k8sIPPollInterval):
 		}
 	}
 

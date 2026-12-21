@@ -17,12 +17,14 @@ import (
 func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 	var mu sync.Mutex
 	createdVMs := map[string]bool{}
-	createdNetworks := map[string]string{} // name -> type
+	createdNetworks := map[string]string{}     // name -> type
+	networkSecurityACLs := map[string]string{} // network -> security.acls
 	deletedNetworks := []string{}
 	createdPeers := []string{}
 	deletedPeers := []string{}
-	createdACLs := map[string]int{} // aclName -> ingress count
+	createdACLs := map[string]int{} // aclName -> ingress+egress rule count
 	k3sYamlReady := false
+	omitIPForInstance := ""
 	failDeleteName := ""
 	failExecName := ""
 	execCalls := []string{}
@@ -74,11 +76,30 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 			var body struct {
 				Name    string           `json:"name"`
 				Ingress []map[string]any `json:"ingress"`
+				Egress  []map[string]any `json:"egress"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			createdACLs[body.Name] = len(body.Ingress)
+			createdACLs[body.Name] = len(body.Ingress) + len(body.Egress)
 			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
 		case r.Method == "DELETE" && strings.HasPrefix(p, "/1.0/network-acls/"):
+			aclName := strings.TrimPrefix(p, "/1.0/network-acls/")
+			delete(createdACLs, aclName)
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
+		case r.Method == "GET" && p == "/1.0/networks":
+			list := make([]map[string]any, 0, len(networkSecurityACLs)+1)
+			for nName, acls := range networkSecurityACLs {
+				list = append(list, map[string]any{"name": nName, "type": "ovn", "config": map[string]string{"security.acls": acls}})
+			}
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": list})
+		case r.Method == "PATCH" && strings.HasPrefix(p, "/1.0/networks/"):
+			netName := strings.TrimPrefix(p, "/1.0/networks/")
+			var body struct {
+				Config map[string]string `json:"config"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if v, ok := body.Config["security.acls"]; ok {
+				networkSecurityACLs[netName] = v
+			}
 			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{}})
 		case r.Method == "POST" && p == "/1.0/networks":
 			var body struct {
@@ -116,10 +137,14 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 			_, _ = w.Write([]byte("apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: default\n"))
 		case r.Method == "GET" && strings.HasPrefix(p, "/1.0/instances/"):
 			name := strings.TrimPrefix(p, "/1.0/instances/")
+			addrs := []map[string]any{{"family": "inet", "address": "10.99.0.10", "scope": "global"}}
+			if omitIPForInstance != "" && name == omitIPForInstance {
+				addrs = []map[string]any{}
+			}
 			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{
 				"name": name, "type": "virtual-machine", "status": "Running",
 				"state": map[string]any{"status": "Running", "network": map[string]any{
-					"eth0": map[string]any{"addresses": []map[string]any{{"family": "inet", "address": "10.99.0.10", "scope": "global"}}},
+					"eth0": map[string]any{"addresses": addrs},
 				}},
 			}})
 		case r.Method == "PUT" && strings.HasSuffix(p, "/state"):
@@ -275,19 +300,26 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 			t.Fatalf("expected DeleteNetwork(ovn-tenant-1), got %v", deletedNetworks)
 		}
 
-		// Sync VPC B microsegmentation ACLs to real Incus NetworkACL (/1.0/network-acls).
+		// Sync VPC B microsegmentation ACLs to real Incus NetworkACL AND verify PATCH security.acls attachment!
+		mu.Lock()
+		networkSecurityACLs[vpcB.OVNNetwork] = "existing-base-acl"
+		mu.Unlock()
 		rrSyncACL := c.call(t, "POST", "sdn/vpcs/"+vpcB.ID+"/acls/sync-ovn", nil)
 		if rrSyncACL.Code != http.StatusOK {
 			t.Fatalf("sync ACL to OVN failed (%d): %s", rrSyncACL.Code, rrSyncACL.Body.String())
 		}
 		mu.Lock()
 		gotIngress := createdACLs["ic-"+vpcB.ID]
+		attachedACLs := networkSecurityACLs[vpcB.OVNNetwork]
 		mu.Unlock()
 		if gotIngress != 2 {
 			t.Fatalf("expected 2 ingress rules synced to Incus NetworkACL ic-%s, got %d (%v)", vpcB.ID, gotIngress, createdACLs)
 		}
+		if !strings.Contains(attachedACLs, "existing-base-acl") || !strings.Contains(attachedACLs, "ic-"+vpcB.ID) {
+			t.Fatalf("expected security.acls on %s to preserve existing-base-acl and attach ic-%s, got %q", vpcB.OVNNetwork, vpcB.ID, attachedACLs)
+		}
 
-		// Verify OVN peering sync (bidirectional creates forward + reverse peers, delete removes both).
+		// Verify OVN peering sync with allowed_cidrs creates peers + scoping ACL attached to security.acls, and delete cleans up both!
 		rrV3 := c.call(t, "POST", "sdn/vpcs", map[string]any{
 			"name": "ovn-peer-a", "host_id": hostID, "ovn_network": "ovn-a", "ipv4_cidr": "10.31.0.0/24",
 		})
@@ -298,7 +330,8 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		_ = json.Unmarshal(rrV3.Body.Bytes(), &v3)
 		_ = json.Unmarshal(rrV4.Body.Bytes(), &v4)
 		rrSyncPeer := c.call(t, "POST", "sdn/vpcs/peerings", map[string]any{
-			"source_vpc_id": v3.ID, "target_vpc_id": v4.ID, "direction": "bidirectional", "action": "allow", "sync_ovn": true,
+			"source_vpc_id": v3.ID, "target_vpc_id": v4.ID, "direction": "bidirectional", "action": "allow",
+			"allowed_cidrs": []string{"10.32.0.0/25"}, "sync_ovn": true,
 		})
 		if rrSyncPeer.Code != http.StatusCreated {
 			t.Fatalf("sync OVN peering failed (%d): %s", rrSyncPeer.Code, rrSyncPeer.Body.String())
@@ -307,18 +340,21 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		_ = json.Unmarshal(rrSyncPeer.Body.Bytes(), &syncedPeer)
 		mu.Lock()
 		pCount := len(createdPeers)
+		peerACLRuleCount := createdACLs["ic-"+syncedPeer.ID]
+		ovnAACLs := networkSecurityACLs["ovn-a"]
 		mu.Unlock()
-		if syncedPeer.Status != "ovn_synced" || pCount != 2 {
-			t.Fatalf("expected 2 OVN peers (fwd+rev) and status=ovn_synced, got status=%s peers=%v", syncedPeer.Status, createdPeers)
+		if syncedPeer.Status != "ovn_synced" || pCount != 2 || peerACLRuleCount != 2 || !strings.Contains(ovnAACLs, "ic-"+syncedPeer.ID) {
+			t.Fatalf("expected 2 OVN peers + 2-rule CIDR scoping ACL attached to ovn-a security.acls, got status=%s peers=%v aclRules=%d ovnAACLs=%q", syncedPeer.Status, createdPeers, peerACLRuleCount, ovnAACLs)
 		}
 		if rrDelPeer := c.call(t, "DELETE", "sdn/vpcs/peerings/"+syncedPeer.ID+"?sync_ovn=true", nil); rrDelPeer.Code != http.StatusOK {
 			t.Fatalf("delete synced OVN peering failed (%d): %s", rrDelPeer.Code, rrDelPeer.Body.String())
 		}
 		mu.Lock()
 		dpCount := len(deletedPeers)
+		ovnAACLsAfter := networkSecurityACLs["ovn-a"]
 		mu.Unlock()
-		if dpCount != 2 {
-			t.Fatalf("expected both fwd+rev OVN peers deleted, got %v", deletedPeers)
+		if dpCount != 2 || strings.Contains(ovnAACLsAfter, "ic-"+syncedPeer.ID) {
+			t.Fatalf("expected both OVN peers deleted and peering ACL detached from ovn-a, got deleted=%v ovnAACLs=%q", deletedPeers, ovnAACLsAfter)
 		}
 	})
 
@@ -512,6 +548,33 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		// Delete cluster -> removes all managed VMs.
 		if rrDel := c.call(t, "DELETE", "k8s/clusters/"+cluster.ID, nil); rrDel.Code != http.StatusOK {
 			t.Fatalf("delete cluster failed (%d): %s", rrDel.Code, rrDel.Body.String())
+		}
+
+		// Grok regression: if primary CP never gets a global IPv4, DO NOT fall back to .incus and DO NOT create workers!
+		origAttempts, origInterval := k8sIPPollAttempts, k8sIPPollInterval
+		k8sIPPollAttempts = 2
+		k8sIPPollInterval = 5 * time.Millisecond
+		defer func() {
+			k8sIPPollAttempts = origAttempts
+			k8sIPPollInterval = origInterval
+		}()
+		mu.Lock()
+		omitIPForInstance = "no-dhcp-cp-1"
+		mu.Unlock()
+		rrNoDHCP := c.call(t, "POST", "k8s/clusters", map[string]any{
+			"name": "no-dhcp", "host_id": hostID, "distro": "k3s", "control_plane_count": 1, "worker_count": 2,
+		})
+		if rrNoDHCP.Code != http.StatusCreated {
+			t.Fatalf("expected 201 degraded on DHCP timeout, got %d: %s", rrNoDHCP.Code, rrNoDHCP.Body.String())
+		}
+		var noDHCPCluster K8sManagedCluster
+		_ = json.Unmarshal(rrNoDHCP.Body.Bytes(), &noDHCPCluster)
+		if noDHCPCluster.Status != "degraded" || noDHCPCluster.APIEndpoint != "" || noDHCPCluster.WorkerCount != 0 || len(noDHCPCluster.Nodes) != 1 {
+			t.Fatalf("expected degraded cluster with empty endpoint and 0 workers (no .incus fallback), got %+v", noDHCPCluster)
+		}
+		// Scaling up workers when api_endpoint is unknown must be rejected with 409 Conflict.
+		if rrScaleNoIP := c.call(t, "POST", "k8s/clusters/"+noDHCPCluster.ID+"/scale", map[string]any{"worker_count": 1}); rrScaleNoIP.Code != http.StatusConflict {
+			t.Fatalf("expected 409 when scaling up without CP IP, got %d: %s", rrScaleNoIP.Code, rrScaleNoIP.Body.String())
 		}
 	})
 }
