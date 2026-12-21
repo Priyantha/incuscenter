@@ -68,6 +68,7 @@ func (s *Server) registerK8sLifecycleRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/k8s/clusters/{id}/upgrade", s.authSvc.RequireRole(auth.RoleOperator, s.handleUpgradeK8sCluster))
 	mux.HandleFunc("GET /api/v1/k8s/clusters/{id}/kubeconfig", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetK8sKubeconfig))
 	mux.HandleFunc("DELETE /api/v1/k8s/clusters/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteK8sCluster))
+	s.registerK8sAddonRoutes(mux)
 }
 
 func (s *Server) handleListK8sClusters(w http.ResponseWriter, r *http.Request) {
@@ -140,6 +141,8 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		NetworkName       string `json:"network_name"`
 		StoragePool       string `json:"storage_pool"`
 		ClusterGroup      string `json:"cluster_group"`
+		ImageFingerprint  string `json:"image_fingerprint,omitempty"`
+		ImageAlias        string `json:"image_alias,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -162,12 +165,22 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	if req.Distro == "" {
 		req.Distro = "k3s"
 	}
-	if req.Distro != "k3s" {
-		writeError(w, http.StatusBadRequest, "only distro 'k3s' is currently supported for Incus VM provisioning")
+	if req.Distro != "k3s" && req.Distro != "talos" {
+		writeError(w, http.StatusBadRequest, "distro must be 'k3s' or 'talos'")
+		return
+	}
+	req.ImageFingerprint = strings.TrimSpace(req.ImageFingerprint)
+	req.ImageAlias = strings.TrimSpace(req.ImageAlias)
+	if req.Distro == "talos" && req.ImageFingerprint == "" && req.ImageAlias == "" {
+		writeError(w, http.StatusBadRequest, "distro 'talos' requires an explicit Talos VM image_fingerprint or image_alias on the Incus host (Ubuntu fallback is forbidden)")
 		return
 	}
 	if req.K8sVersion == "" {
-		req.K8sVersion = "v1.31.4+k3s1"
+		if req.Distro == "talos" {
+			req.K8sVersion = "v1.31.4"
+		} else {
+			req.K8sVersion = "v1.31.4+k3s1"
+		}
 	}
 	if !reK8sVersion.MatchString(req.K8sVersion) {
 		writeError(w, http.StatusBadRequest, "invalid k8s_version format (e.g. v1.31.4+k3s1)")
@@ -259,8 +272,13 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 		if len(members) > 0 {
 			member = members[(i-1)%len(members)]
 		}
-		userData := buildK3sCloudInit("control-plane", req.K8sVersion, joinToken, firstCPIP, i == 1)
-		node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, instName, "control-plane", "control-plane", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
+		var userData string
+		if req.Distro == "talos" {
+			userData = buildTalosMachineConfig(req.Name, "controlplane", req.K8sVersion, joinToken, firstCPIP)
+		} else {
+			userData = buildK3sCloudInit("control-plane", req.K8sVersion, joinToken, firstCPIP, i == 1)
+		}
+		node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, req.Distro, req.ImageFingerprint, req.ImageAlias, instName, "control-plane", "control-plane", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
 		nodes = append(nodes, node)
 		if nErr != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
@@ -284,8 +302,13 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 			if len(members) > 0 {
 				member = members[(req.ControlPlaneCount+i-1)%len(members)]
 			}
-			userData := buildK3sCloudInit("worker", req.K8sVersion, joinToken, firstCPIP, false)
-			node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, instName, "worker", "default", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
+			var userData string
+			if req.Distro == "talos" {
+				userData = buildTalosMachineConfig(req.Name, "worker", req.K8sVersion, joinToken, firstCPIP)
+			} else {
+				userData = buildK3sCloudInit("worker", req.K8sVersion, joinToken, firstCPIP, false)
+			}
+			node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, req.Distro, req.ImageFingerprint, req.ImageAlias, instName, "worker", "default", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
 			nodes = append(nodes, node)
 			if nErr != nil {
 				failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
@@ -354,7 +377,9 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		WorkerCount int `json:"worker_count"`
+		WorkerCount      int    `json:"worker_count"`
+		ImageFingerprint string `json:"image_fingerprint,omitempty"`
+		ImageAlias       string `json:"image_alias,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -364,14 +389,16 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "worker_count must be between 0 and 50")
 		return
 	}
+	req.ImageFingerprint = strings.TrimSpace(req.ImageFingerprint)
+	req.ImageAlias = strings.TrimSpace(req.ImageAlias)
 
-	var name, hostID, project, k8sVer, netName, poolName, apiEndpoint, joinTokenEnc string
+	var name, hostID, project, distro, k8sVer, netName, poolName, apiEndpoint, joinTokenEnc string
 	var vmCPU, vmMem, vmDisk int
 	err := s.db.QueryRow(`
-		SELECT name, host_id, project, k8s_version, vm_cpu, vm_memory_mb, vm_disk_gb,
+		SELECT name, host_id, project, distro, k8s_version, vm_cpu, vm_memory_mb, vm_disk_gb,
 		       network_name, storage_pool, api_endpoint, join_token_enc
 		FROM k8s_managed_clusters WHERE id = ?
-	`, id).Scan(&name, &hostID, &project, &k8sVer, &vmCPU, &vmMem, &vmDisk, &netName, &poolName, &apiEndpoint, &joinTokenEnc)
+	`, id).Scan(&name, &hostID, &project, &distro, &k8sVer, &vmCPU, &vmMem, &vmDisk, &netName, &poolName, &apiEndpoint, &joinTokenEnc)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
@@ -400,6 +427,10 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "primary control-plane IPv4 endpoint is unknown; cannot join new worker nodes")
 		return
 	}
+	if req.WorkerCount > len(currentWorkers) && distro == "talos" && req.ImageFingerprint == "" && req.ImageAlias == "" {
+		writeError(w, http.StatusBadRequest, "scaling up a Talos cluster requires explicit image_fingerprint or image_alias")
+		return
+	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, _ = s.db.Exec(`UPDATE k8s_managed_clusters SET status = 'scaling', updated_at = ? WHERE id = ?`, now, id)
@@ -423,8 +454,13 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 			if len(members) > 0 {
 				member = members[i%len(members)]
 			}
-			userData := buildK3sCloudInit("worker", k8sVer, joinToken, cpHost, false)
-			if _, err := s.provisionK8sNodeVM(r.Context(), conn, id, project, instName, "worker", "default", member, k8sVer, vmCPU, vmMem, vmDisk, netName, poolName, userData); err != nil {
+			var userData string
+			if distro == "talos" {
+				userData = buildTalosMachineConfig(name, "worker", k8sVer, joinToken, cpHost)
+			} else {
+				userData = buildK3sCloudInit("worker", k8sVer, joinToken, cpHost, false)
+			}
+			if _, err := s.provisionK8sNodeVM(r.Context(), conn, id, project, distro, req.ImageFingerprint, req.ImageAlias, instName, "worker", "default", member, k8sVer, vmCPU, vmMem, vmDisk, netName, poolName, userData); err != nil {
 				scaleErrors = append(scaleErrors, fmt.Sprintf("%s: %v", instName, err))
 			}
 		}
@@ -501,13 +537,17 @@ func (s *Server) handleUpgradeK8sCluster(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var name, hostID, project, currentVer, apiEndpoint, joinTokenEnc string
-	if err := s.db.QueryRow(`SELECT name, host_id, project, k8s_version, api_endpoint, join_token_enc FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &hostID, &project, &currentVer, &apiEndpoint, &joinTokenEnc); err != nil {
+	var name, hostID, project, distro, currentVer, apiEndpoint, joinTokenEnc string
+	if err := s.db.QueryRow(`SELECT name, host_id, project, distro, k8s_version, api_endpoint, join_token_enc FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &hostID, &project, &distro, &currentVer, &apiEndpoint, &joinTokenEnc); err != nil {
 		if err == sql.ErrNoRows {
 			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if distro == "talos" {
+		writeError(w, http.StatusNotImplemented, "immutable Talos Linux clusters have no shell; use talosctl upgrade-k8s against the Talos API")
 		return
 	}
 	if req.TargetVersion == currentVer {
@@ -627,8 +667,8 @@ func (s *Server) handleUpgradeK8sCluster(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleGetK8sKubeconfig(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var name, hostID, project, apiEndpoint, kcEnc string
-	if err := s.db.QueryRow(`SELECT name, host_id, project, api_endpoint, kubeconfig_enc FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &hostID, &project, &apiEndpoint, &kcEnc); err != nil {
+	var name, hostID, project, distro, apiEndpoint, kcEnc string
+	if err := s.db.QueryRow(`SELECT name, host_id, project, distro, api_endpoint, kubeconfig_enc FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &hostID, &project, &distro, &apiEndpoint, &kcEnc); err != nil {
 		if err == sql.ErrNoRows {
 			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
 			return
@@ -650,6 +690,10 @@ func (s *Server) handleGetK8sKubeconfig(w http.ResponseWriter, r *http.Request) 
 			"source":     "cached_k3s_yaml",
 			"kubeconfig": string(kcBytes),
 		})
+		return
+	}
+	if distro == "talos" {
+		writeError(w, http.StatusConflict, "Talos Linux does not expose /etc/rancher/k3s/k3s.yaml; run talosctl bootstrap and talosctl kubeconfig against "+apiEndpoint)
 		return
 	}
 
@@ -719,7 +763,7 @@ func (s *Server) handleDeleteK8sCluster(w http.ResponseWriter, r *http.Request) 
 func (s *Server) provisionK8sNodeVM(
 	ctx context.Context,
 	conn incus.Connector,
-	clusterID, project, instName, role, nodePool, member, k8sVersion string,
+	clusterID, project, distro, imageFingerprint, imageAlias, instName, role, nodePool, member, k8sVersion string,
 	vmCPU, vmMemMB, vmDiskGB int,
 	networkName, storagePool, userData string,
 ) (K8sManagedNode, error) {
@@ -748,11 +792,8 @@ func (s *Server) provisionK8sNodeVM(
 	spec := incus.InstanceCreateSpec{
 		Project:           project,
 		Name:              instName,
-		Description:       fmt.Sprintf("IncusCenter Managed k3s (%s) %s node", k8sVersion, role),
+		Description:       fmt.Sprintf("IncusCenter Managed %s (%s) %s node", distro, k8sVersion, role),
 		Type:              "virtual-machine",
-		SourceType:        "remote",
-		RemoteServer:      "https://images.linuxcontainers.org",
-		RemoteAlias:       "ubuntu/24.04/cloud",
 		Pool:              storagePool,
 		RootSize:          fmt.Sprintf("%dGiB", vmDiskGB),
 		Network:           networkName,
@@ -760,6 +801,17 @@ func (s *Server) provisionK8sNodeVM(
 		MemoryLimit:       fmt.Sprintf("%dMiB", vmMemMB),
 		CloudInitUserData: userData,
 		StartNow:          true,
+	}
+	if imageFingerprint != "" {
+		spec.SourceType = "local"
+		spec.ImageFingerprint = imageFingerprint
+	} else if imageAlias != "" {
+		spec.SourceType = "local"
+		spec.RemoteAlias = imageAlias
+	} else {
+		spec.SourceType = "remote"
+		spec.RemoteServer = "https://images.linuxcontainers.org"
+		spec.RemoteAlias = "ubuntu/24.04/cloud"
 	}
 	op, err := conn.CreateInstance(ctx, spec)
 	if err != nil {
@@ -827,4 +879,33 @@ func buildK3sCloudInit(role, k8sVersion, token, primaryCPHost string, isPrimaryC
 		return fmt.Sprintf("#cloud-config\npackage_update: false\nruncmd:\n  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='%s' K3S_TOKEN='%s' sh -s - server --server https://%s:6443\"]\n", k8sVersion, token, primaryCPHost)
 	}
 	return fmt.Sprintf("#cloud-config\npackage_update: false\nruncmd:\n  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='%s' K3S_URL='https://%s:6443' K3S_TOKEN='%s' sh -s - agent\"]\n", k8sVersion, primaryCPHost, token)
+}
+
+func buildTalosMachineConfig(clusterName, machineType, k8sVersion, token, primaryCPHost string) string {
+	endpoint := "https://127.0.0.1:6443"
+	if primaryCPHost != "" {
+		endpoint = fmt.Sprintf("https://%s:6443", primaryCPHost)
+	}
+	return fmt.Sprintf(`version: v1alpha1
+debug: false
+persist: true
+machine:
+  type: %s
+  token: %s
+  kubelet:
+    image: ghcr.io/siderolabs/kubelet:%s
+  install:
+    disk: /dev/sda
+    wipe: false
+cluster:
+  clusterName: %s
+  controlPlane:
+    endpoint: %s
+  network:
+    dnsDomain: cluster.local
+    podSubnets:
+      - 10.244.0.0/16
+    serviceSubnets:
+      - 10.96.0.0/12
+`, machineType, token, k8sVersion, clusterName, endpoint)
 }

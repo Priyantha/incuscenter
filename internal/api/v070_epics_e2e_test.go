@@ -17,6 +17,8 @@ import (
 func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 	var mu sync.Mutex
 	createdVMs := map[string]bool{}
+	createdVMSources := map[string]map[string]any{}
+	createdVMUserData := map[string]string{}
 	createdNetworks := map[string]string{}     // name -> type
 	networkSecurityACLs := map[string]string{} // network -> security.acls
 	deletedNetworks := []string{}
@@ -40,12 +42,25 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 				{"server_name": "node-1", "status": "Online"},
 				{"server_name": "node-2", "status": "Online"},
 			}})
+		case r.Method == "GET" && p == "/1.0/resources":
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": map[string]any{
+				"cpu":    map[string]any{"total": 4},
+				"memory": map[string]any{"total": int64(64) * 1024 * 1024 * 1024, "used": int64(16) * 1024 * 1024 * 1024},
+			}})
+		case r.Method == "GET" && p == "/1.0/instances":
+			writeJSON(w, 200, map[string]any{"type": "sync", "status_code": 200, "metadata": []map[string]any{
+				{"name": "existing-vm", "type": "virtual-machine", "status": "Running", "config": map[string]string{"limits.cpu": "2"}},
+			}})
 		case r.Method == "POST" && p == "/1.0/instances":
 			var body struct {
-				Name string `json:"name"`
+				Name   string            `json:"name"`
+				Source map[string]any    `json:"source"`
+				Config map[string]string `json:"config"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			createdVMs[body.Name] = true
+			createdVMSources[body.Name] = body.Source
+			createdVMUserData[body.Name] = body.Config["cloud-init.user-data"]
 			writeJSON(w, 202, map[string]any{"type": "async", "status_code": 100, "operation": "/1.0/operations/op-k8s", "metadata": map[string]any{"id": "op-k8s", "status": "Running"}})
 		case r.Method == "GET" && strings.HasPrefix(p, "/1.0/operations/"):
 			opID := strings.TrimPrefix(p, "/1.0/operations/")
@@ -341,10 +356,14 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		mu.Lock()
 		pCount := len(createdPeers)
 		peerACLRuleCount := createdACLs["ic-"+syncedPeer.ID]
+		revPeerACLRuleCount := createdACLs["ic-"+syncedPeer.ID+"-rev"]
 		ovnAACLs := networkSecurityACLs["ovn-a"]
+		ovnBACLs := networkSecurityACLs["ovn-b"]
 		mu.Unlock()
-		if syncedPeer.Status != "ovn_synced" || pCount != 2 || peerACLRuleCount != 2 || !strings.Contains(ovnAACLs, "ic-"+syncedPeer.ID) {
-			t.Fatalf("expected 2 OVN peers + 2-rule CIDR scoping ACL attached to ovn-a security.acls, got status=%s peers=%v aclRules=%d ovnAACLs=%q", syncedPeer.Status, createdPeers, peerACLRuleCount, ovnAACLs)
+		if syncedPeer.Status != "ovn_synced" || pCount != 2 || peerACLRuleCount != 2 || revPeerACLRuleCount != 2 ||
+			!strings.Contains(ovnAACLs, "ic-"+syncedPeer.ID) || !strings.Contains(ovnBACLs, "ic-"+syncedPeer.ID+"-rev") {
+			t.Fatalf("expected 2 OVN peers + forward & reverse CIDR scoping ACLs attached to ovn-a and ovn-b, got status=%s peers=%v fwdACL=%d revACL=%d ovnA=%q ovnB=%q",
+				syncedPeer.Status, createdPeers, peerACLRuleCount, revPeerACLRuleCount, ovnAACLs, ovnBACLs)
 		}
 		if rrDelPeer := c.call(t, "DELETE", "sdn/vpcs/peerings/"+syncedPeer.ID+"?sync_ovn=true", nil); rrDelPeer.Code != http.StatusOK {
 			t.Fatalf("delete synced OVN peering failed (%d): %s", rrDelPeer.Code, rrDelPeer.Body.String())
@@ -352,9 +371,63 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		mu.Lock()
 		dpCount := len(deletedPeers)
 		ovnAACLsAfter := networkSecurityACLs["ovn-a"]
+		ovnBACLsAfter := networkSecurityACLs["ovn-b"]
 		mu.Unlock()
-		if dpCount != 2 || strings.Contains(ovnAACLsAfter, "ic-"+syncedPeer.ID) {
-			t.Fatalf("expected both OVN peers deleted and peering ACL detached from ovn-a, got deleted=%v ovnAACLs=%q", deletedPeers, ovnAACLsAfter)
+		if dpCount != 2 || strings.Contains(ovnAACLsAfter, "ic-"+syncedPeer.ID) || strings.Contains(ovnBACLsAfter, "ic-"+syncedPeer.ID+"-rev") {
+			t.Fatalf("expected both OVN peers deleted and both fwd+rev peering ACLs detached, got deleted=%v ovnA=%q ovnB=%q", deletedPeers, ovnAACLsAfter, ovnBACLsAfter)
+		}
+
+		// L7 Load Balancer: SSRF block, real HTTP health probe, and healthy-only Caddy/nginx rendering.
+		if rrSSRF := c.call(t, "POST", "sdn/l7-lb", map[string]any{
+			"name": "ssrf-lb", "hostname": "app.example.com", "backends": []string{"http://169.254.169.254"},
+		}); rrSSRF.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 SSRF block on metadata backend, got %d", rrSSRF.Code)
+		}
+		healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer healthySrv.Close()
+		unhealthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer unhealthySrv.Close()
+
+		rrL7 := c.call(t, "POST", "sdn/l7-lb", map[string]any{
+			"name": "web-l7", "hostname": "app.example.com", "path_prefix": "/api", "health_path": "/healthz",
+			"backends": []string{healthySrv.URL, unhealthySrv.URL},
+		})
+		if rrL7.Code != http.StatusCreated {
+			t.Fatalf("create L7 LB failed (%d): %s", rrL7.Code, rrL7.Body.String())
+		}
+		var l7 SDNL7LoadBalancer
+		_ = json.Unmarshal(rrL7.Body.Bytes(), &l7)
+		// Before probe -> 0 healthy backends -> render MUST return 409 Conflict.
+		if rrRenderPre := c.call(t, "GET", "sdn/l7-lb/"+l7.ID+"/render?format=caddy", nil); rrRenderPre.Code != http.StatusConflict {
+			t.Fatalf("expected 409 render before health probe, got %d", rrRenderPre.Code)
+		}
+		// Run real HTTP probe -> 1 healthy, 1 unhealthy -> status degraded.
+		rrProbe := c.call(t, "POST", "sdn/l7-lb/"+l7.ID+"/probe", nil)
+		if rrProbe.Code != http.StatusOK {
+			t.Fatalf("L7 probe failed (%d): %s", rrProbe.Code, rrProbe.Body.String())
+		}
+		var probeResp struct {
+			Status       string `json:"status"`
+			HealthyCount int    `json:"healthy_count"`
+		}
+		_ = json.Unmarshal(rrProbe.Body.Bytes(), &probeResp)
+		if probeResp.Status != "degraded" || probeResp.HealthyCount != 1 {
+			t.Fatalf("expected degraded with 1 healthy backend, got %+v", probeResp)
+		}
+		// Render Caddy & nginx -> MUST include ONLY healthySrv.URL and exclude unhealthySrv.URL!
+		for _, fm := range []string{"caddy", "nginx"} {
+			rrRend := c.call(t, "GET", "sdn/l7-lb/"+l7.ID+"/render?format="+fm, nil)
+			if rrRend.Code != http.StatusOK {
+				t.Fatalf("render %s failed (%d): %s", fm, rrRend.Code, rrRend.Body.String())
+			}
+			body := rrRend.Body.String()
+			if !strings.Contains(body, strings.TrimPrefix(healthySrv.URL, "http://")) || strings.Contains(body, strings.TrimPrefix(unhealthySrv.URL, "http://")) {
+				t.Fatalf("render %s must include only healthy backend: %s", fm, body)
+			}
 		}
 	})
 
@@ -411,13 +484,27 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		_, _ = c.s.db.Exec(`INSERT INTO metric_samples_host (host_id, ts, cpu_pct, mem_used_bytes, mem_total_bytes, storage_used_bytes, storage_total_bytes) VALUES (?, ?, 40, ?, ?, ?, ?)`,
 			hostID, nowTS, 20*gib, 64*gib, 220*gib, 1000*gib)
 
+		// Poll collector once so host snapshot has 4 physical CPU cores + 2 allocated vCPUs.
+		c.s.collector.PollAll(context.Background())
+
+		// Fits within 4 effective vCPUs (2 used + 2 added = 4/4).
 		rrWI := callAs("POST", "ops/whatif", WhatIfRequest{
-			HostID: hostID, AddWorkloadsCount: 4, WorkloadVCPU: 2, WorkloadMemoryMB: 2048, WorkloadDiskGB: 50, ForecastDays: 7, WindowHours: 168,
+			HostID: hostID, AddWorkloadsCount: 2, WorkloadVCPU: 1, WorkloadMemoryMB: 2048, WorkloadDiskGB: 50, ForecastDays: 7, WindowHours: 168,
 		}, viewerCookie)
 		var wiResp WhatIfResponse
 		_ = json.Unmarshal(rrWI.Body.Bytes(), &wiResp)
-		if !wiResp.Feasible || wiResp.DailyMemGrowthMB <= 0 || wiResp.DaysUntil90PctMemory == nil {
-			t.Fatalf("unexpected what-if response: %+v", wiResp)
+		if !wiResp.Feasible || wiResp.DailyMemGrowthMB <= 0 || wiResp.DaysUntil90PctMemory == nil || len(wiResp.Hosts) != 1 || !wiResp.Hosts[0].VCPUEnforced || wiResp.Hosts[0].VCPUAfter != 4 {
+			t.Fatalf("unexpected feasible what-if response: %+v", wiResp)
+		}
+
+		// Exceeds 4 effective vCPUs (2 used + 8 added = 10/4) -> MUST fail feasibility on vCPU!
+		rrWIOver := callAs("POST", "ops/whatif", WhatIfRequest{
+			HostID: hostID, AddWorkloadsCount: 4, WorkloadVCPU: 2, WorkloadMemoryMB: 1024, WorkloadDiskGB: 10, ForecastDays: 7, WindowHours: 168,
+		}, viewerCookie)
+		var wiOver WhatIfResponse
+		_ = json.Unmarshal(rrWIOver.Body.Bytes(), &wiOver)
+		if wiOver.Feasible || wiOver.Hosts[0].Fits {
+			t.Fatalf("expected what-if infeasible when exceeding effective vCPU capacity (10/4), got %+v", wiOver)
 		}
 
 		rrLog := callAs("GET", "ops/logs/correlate?limit=20", nil, viewerCookie)
@@ -431,12 +518,48 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 	})
 
 	t.Run("Managed_Kubernetes_RealExecUpgrade_RealKubeconfig_and_FailClosedScaleDown", func(t *testing.T) {
-		// Reject fake talos distro.
+		// Reject talos distro without explicit Talos VM image (Ubuntu fallback is forbidden!).
 		if rrTalos := c.call(t, "POST", "k8s/clusters", map[string]any{
 			"name": "talos-bad", "host_id": hostID, "distro": "talos",
 		}); rrTalos.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400 for unsupported talos distro, got %d", rrTalos.Code)
+			t.Fatalf("expected 400 for talos without image_fingerprint/image_alias, got %d", rrTalos.Code)
 		}
+
+		// Provision real Talos cluster with explicit Talos image_alias -> verifies real image source + v1alpha1 machine config!
+		rrTalosOK := c.call(t, "POST", "k8s/clusters", map[string]any{
+			"name": "talos-prod", "host_id": hostID, "distro": "talos", "k8s_version": "v1.31.4",
+			"image_alias": "talos-v1.8.3", "control_plane_count": 1, "worker_count": 1,
+		})
+		if rrTalosOK.Code != http.StatusCreated {
+			t.Fatalf("create Talos cluster failed (%d): %s", rrTalosOK.Code, rrTalosOK.Body.String())
+		}
+		var talosCluster K8sManagedCluster
+		_ = json.Unmarshal(rrTalosOK.Body.Bytes(), &talosCluster)
+		mu.Lock()
+		tSrc := createdVMSources["talos-prod-cp-1"]
+		tCfgCP := createdVMUserData["talos-prod-cp-1"]
+		tCfgW := createdVMUserData["talos-prod-w-1"]
+		mu.Unlock()
+		if tSrc["type"] != "image" || tSrc["alias"] != "talos-v1.8.3" {
+			t.Fatalf("expected Talos VM to use local image alias talos-v1.8.3 (not Ubuntu), got source=%v", tSrc)
+		}
+		if !strings.Contains(tCfgCP, "version: v1alpha1") || !strings.Contains(tCfgCP, "type: controlplane") || !strings.Contains(tCfgW, "type: worker") {
+			t.Fatalf("expected Talos v1alpha1 machine configs, got cp=%q w=%q", tCfgCP, tCfgW)
+		}
+		// Talos must honestly refuse shell-based upgrade (501), k3s.yaml fetch (409), and k3s addon exec (501).
+		if rr := c.call(t, "POST", "k8s/clusters/"+talosCluster.ID+"/upgrade", map[string]any{"target_version": "v1.31.5"}); rr.Code != http.StatusNotImplemented {
+			t.Fatalf("expected 501 for Talos shell upgrade, got %d", rr.Code)
+		}
+		if rr := c.call(t, "GET", "k8s/clusters/"+talosCluster.ID+"/kubeconfig", nil); rr.Code != http.StatusConflict {
+			t.Fatalf("expected 409 for Talos k3s.yaml fetch, got %d", rr.Code)
+		}
+		if rr := c.call(t, "POST", "k8s/clusters/"+talosCluster.ID+"/addons", map[string]any{"addon_name": "local-path-csi"}); rr.Code != http.StatusNotImplemented {
+			t.Fatalf("expected 501 for Talos k3s addon install, got %d", rr.Code)
+		}
+		if rr := c.call(t, "POST", "k8s/clusters/"+talosCluster.ID+"/scale", map[string]any{"worker_count": 2}); rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for Talos scale-up without image_alias/fingerprint, got %d", rr.Code)
+		}
+		c.call(t, "DELETE", "k8s/clusters/"+talosCluster.ID, nil)
 
 		// Reject even control_plane_count and shell injection in k8s_version.
 		if rrBad := c.call(t, "POST", "k8s/clusters", map[string]any{
@@ -544,6 +667,40 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 			t.Fatalf("expected worker upgrade to preserve K3S_URL, K3S_TOKEN and agent, got: %s", wCmd)
 		}
 		mu.Unlock()
+
+		// K8s CSI & Platform Add-ons: catalog, RBAC, real k3s kubectl apply/delete, and fail-closed on exec error!
+		if rrCat := callAs("GET", "k8s/addons/catalog", nil, viewerCookie); rrCat.Code != http.StatusOK || !strings.Contains(rrCat.Body.String(), "local-path-csi") {
+			t.Fatalf("addon catalog failed: %d %s", rrCat.Code, rrCat.Body.String())
+		}
+		if rrViewerAdd := callAs("POST", "k8s/clusters/"+cluster.ID+"/addons", map[string]any{"addon_name": "local-path-csi"}, viewerCookie); rrViewerAdd.Code != http.StatusForbidden {
+			t.Fatalf("expected viewer 403 on addon install, got %d", rrViewerAdd.Code)
+		}
+		mu.Lock()
+		execCalls = nil
+		mu.Unlock()
+		rrCSI := c.call(t, "POST", "k8s/clusters/"+cluster.ID+"/addons", map[string]any{"addon_name": "local-path-csi"})
+		if rrCSI.Code != http.StatusCreated {
+			t.Fatalf("install local-path-csi failed (%d): %s", rrCSI.Code, rrCSI.Body.String())
+		}
+		mu.Lock()
+		csiCmd := strings.Join(execCommands["prod-k8s-cp-1"], " ")
+		mu.Unlock()
+		if !strings.Contains(csiCmd, "k3s kubectl apply -f") || !strings.Contains(csiCmd, "local-path-storage.yaml") {
+			t.Fatalf("expected real k3s kubectl apply for local-path-csi, got: %s", csiCmd)
+		}
+		// Fail-closed when kubectl apply exits non-zero.
+		mu.Lock()
+		failExecName = "prod-k8s-cp-1"
+		mu.Unlock()
+		if rrFailAdd := c.call(t, "POST", "k8s/clusters/"+cluster.ID+"/addons", map[string]any{"addon_name": "metallb"}); rrFailAdd.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 on failing addon exec, got %d", rrFailAdd.Code)
+		}
+		mu.Lock()
+		failExecName = ""
+		mu.Unlock()
+		if rrDelAdd := c.call(t, "DELETE", "k8s/clusters/"+cluster.ID+"/addons/local-path-csi", nil); rrDelAdd.Code != http.StatusOK {
+			t.Fatalf("uninstall local-path-csi failed (%d): %s", rrDelAdd.Code, rrDelAdd.Body.String())
+		}
 
 		// Delete cluster -> removes all managed VMs.
 		if rrDel := c.call(t, "DELETE", "k8s/clusters/"+cluster.ID, nil); rrDel.Code != http.StatusOK {

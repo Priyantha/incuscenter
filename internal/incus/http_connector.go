@@ -673,9 +673,11 @@ func (c *HTTPConnector) CreateInstance(ctx context.Context, spec InstanceCreateS
 	case "none":
 		source = map[string]any{"type": "none"}
 	case "local":
-		source = map[string]any{
-			"type":        "image",
-			"fingerprint": spec.ImageFingerprint,
+		source = map[string]any{"type": "image"}
+		if strings.TrimSpace(spec.ImageFingerprint) != "" {
+			source["fingerprint"] = strings.TrimSpace(spec.ImageFingerprint)
+		} else if strings.TrimSpace(spec.RemoteAlias) != "" {
+			source["alias"] = strings.TrimSpace(spec.RemoteAlias)
 		}
 	default: // "remote" simplestreams
 		srv := strings.TrimSpace(spec.RemoteServer)

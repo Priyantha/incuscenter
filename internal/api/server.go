@@ -521,8 +521,9 @@ func (s *Server) Handler() http.Handler {
 	s.registerResourcePoolRoutes(mux)
 	s.registerStorageDRSRoutes(mux)
 
-	// v0.7.0 Epics: NSX/OVN Tenant VPCs & Microsegmentation, VCF Operations (Rightsizing/What-If/Log Correlation) & Managed Kubernetes Lifecycle
+	// v0.7.0 Epics: NSX/OVN Tenant VPCs & Microsegmentation, L7 Load Balancing, VCF Operations (Rightsizing/What-If/Log Correlation) & Managed Kubernetes Lifecycle
 	s.registerSDNVPCRoutes(mux)
+	s.registerSDNL7Routes(mux)
 	s.registerVCFOpsRoutes(mux)
 	s.registerK8sLifecycleRoutes(mux)
 

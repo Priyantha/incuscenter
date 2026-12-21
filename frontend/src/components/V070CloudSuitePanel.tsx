@@ -110,6 +110,36 @@ interface K8sCluster {
   nodes: { id: string; instance_name: string; role: string; k8s_version: string; ip_address: string; status: string }[];
 }
 
+interface SDNL7LB {
+  id: string;
+  name: string;
+  vpc_id: string;
+  hostname: string;
+  listen_port: number;
+  tls_enabled: boolean;
+  path_prefix: string;
+  health_path: string;
+  status: string;
+  healthy_count: number;
+  total_backends: number;
+  backends: { id: string; target_url: string; weight: number; healthy: boolean; last_status_code: number; last_error?: string }[];
+}
+
+interface K8sAddon {
+  id: string;
+  cluster_id: string;
+  addon_name: string;
+  category: string;
+  status: string;
+  status_message: string;
+}
+
+interface K8sAddonCatalogEntry {
+  name: string;
+  category: string;
+  description: string;
+}
+
 async function reqJSON<T>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'include',
@@ -139,6 +169,9 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
   const [aclForm, setAclForm] = useState({ name: '', direction: 'ingress', priority: 100, action: 'drop', protocol: 'tcp', source_cidr: '0.0.0.0/0', destination_cidr: '0.0.0.0/0', port_range: '5432' });
   const [pathForm, setPathForm] = useState({ source_vpc_id: '', destination_vpc_id: '', source_ip: '10.50.0.5', destination_ip: '10.60.0.10', protocol: 'tcp', port: 443 });
   const [pathResult, setPathResult] = useState<SDNPathResult | null>(null);
+  const [l7LBs, setL7LBs] = useState<SDNL7LB[]>([]);
+  const [l7Form, setL7Form] = useState({ name: '', hostname: 'app.example.com', listen_port: 443, tls_enabled: true, path_prefix: '/', health_path: '/healthz', backend_address: 'http://10.50.0.10:8080' });
+  const [l7Rendered, setL7Rendered] = useState('');
 
   // VCF Operations state
   const [rightsizing, setRightsizing] = useState<RightsizingRec[]>([]);
@@ -150,17 +183,21 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
 
   // Managed Kubernetes state
   const [k8sClusters, setK8sClusters] = useState<K8sCluster[]>([]);
-  const [k8sForm, setK8sForm] = useState({ name: '', host_id: defaultHost, project: 'default', distro: 'k3s', k8s_version: 'v1.31.4+k3s1', control_plane_count: 1, worker_count: 2, vm_cpu: 2, vm_memory_mb: 2048, vm_disk_gb: 20 });
+  const [k8sForm, setK8sForm] = useState({ name: '', host_id: defaultHost, project: 'default', distro: 'k3s', k8s_version: 'v1.31.4+k3s1', image_alias: '', control_plane_count: 1, worker_count: 2, vm_cpu: 2, vm_memory_mb: 2048, vm_disk_gb: 20 });
   const [kubeconfigPreview, setKubeconfigPreview] = useState('');
+  const [addonCatalog, setAddonCatalog] = useState<K8sAddonCatalogEntry[]>([]);
+  const [clusterAddons, setClusterAddons] = useState<Record<string, K8sAddon[]>>({});
 
   const loadSDN = async () => {
     try {
-      const [v, p] = await Promise.all([
+      const [v, p, lb] = await Promise.all([
         reqJSON<{ vpcs: SDNVPC[] }>('/api/v1/sdn/vpcs'),
         reqJSON<{ peerings: SDNPeering[] }>('/api/v1/sdn/vpcs/peerings'),
+        reqJSON<{ load_balancers: SDNL7LB[] }>('/api/v1/sdn/l7-lb'),
       ]);
       setVpcs(v.vpcs || []);
       setPeerings(p.peerings || []);
+      setL7LBs(lb.load_balancers || []);
       if (!selectedVpc && v.vpcs?.length) setSelectedVpc(v.vpcs[0].id);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed to load SDN');
@@ -193,8 +230,23 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
 
   const loadK8s = async () => {
     try {
-      const r = await reqJSON<{ clusters: K8sCluster[] }>('/api/v1/k8s/clusters');
-      setK8sClusters(r.clusters || []);
+      const [r, cat] = await Promise.all([
+        reqJSON<{ clusters: K8sCluster[] }>('/api/v1/k8s/clusters'),
+        reqJSON<{ addons: K8sAddonCatalogEntry[] }>('/api/v1/k8s/addons/catalog'),
+      ]);
+      const list = r.clusters || [];
+      setK8sClusters(list);
+      setAddonCatalog(cat.addons || []);
+      const addonMap: Record<string, K8sAddon[]> = {};
+      await Promise.all(list.map(async (cl) => {
+        try {
+          const ar = await reqJSON<{ addons: K8sAddon[] }>(`/api/v1/k8s/clusters/${cl.id}/addons`);
+          addonMap[cl.id] = ar.addons || [];
+        } catch {
+          addonMap[cl.id] = [];
+        }
+      }));
+      setClusterAddons(addonMap);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed to load Kubernetes clusters');
     }
@@ -401,6 +453,70 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
               )}
             </div>
           </div>
+
+          <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">L7 HTTP/HTTPS Load Balancers (Host/Path Routing, Active Health Probes & Caddy/Nginx Render)</h3>
+            {canOperate && (
+              <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs">
+                <input placeholder="LB name" value={l7Form.name} onChange={(e) => setL7Form({ ...l7Form, name: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="Host (app.example.com)" value={l7Form.hostname} onChange={(e) => setL7Form({ ...l7Form, hostname: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="Path (/api)" value={l7Form.path_prefix} onChange={(e) => setL7Form({ ...l7Form, path_prefix: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="Health (/healthz)" value={l7Form.health_path} onChange={(e) => setL7Form({ ...l7Form, health_path: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="Backend URL" value={l7Form.backend_address} onChange={(e) => setL7Form({ ...l7Form, backend_address: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <button
+                  onClick={async () => {
+                    setErr(''); setMsg('');
+                    try {
+                      await reqJSON('/api/v1/sdn/l7-lb', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          name: l7Form.name,
+                          vpc_id: selectedVpc,
+                          hostname: l7Form.hostname,
+                          listen_port: l7Form.listen_port,
+                          tls_enabled: l7Form.tls_enabled,
+                          path_prefix: l7Form.path_prefix,
+                          health_path: l7Form.health_path,
+                          backends: l7Form.backend_address ? [l7Form.backend_address] : [],
+                        }),
+                      });
+                      setL7Form({ ...l7Form, name: '' });
+                      setMsg('L7 Load Balancer created.');
+                      loadSDN();
+                    } catch (e) { setErr(e instanceof Error ? e.message : 'Failed to create L7 LB'); }
+                  }}
+                  className="flex items-center justify-center gap-1 px-3 py-1.5 rounded bg-[#087363] text-white font-semibold cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Create L7 LB
+                </button>
+              </div>
+            )}
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+              {l7LBs.map((lb) => (
+                <div key={lb.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-slate-900 dark:text-slate-100">{lb.name}</span>
+                    <span className="ml-2 text-slate-500">{lb.tls_enabled ? 'https' : 'http'}://{lb.hostname}:{lb.listen_port}{lb.path_prefix}</span>
+                    <span className={`ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold ${lb.healthy_count > 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                      {lb.healthy_count}/{lb.total_backends} healthy
+                    </span>
+                  </div>
+                  <div className="flex gap-1.5">
+                    {canOperate && (
+                      <button onClick={async () => { setErr(''); try { await reqJSON(`/api/v1/sdn/l7-lb/${lb.id}/probe`, { method: 'POST' }); setMsg(`Health probe completed for ${lb.name}.`); loadSDN(); } catch (e) { setErr(e instanceof Error ? e.message : 'Probe failed'); } }} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer">Probe</button>
+                    )}
+                    <button onClick={async () => { setErr(''); try { const r = await reqJSON<{ config: string }>(`/api/v1/sdn/l7-lb/${lb.id}/render?format=caddy`); setL7Rendered(r.config); } catch (e) { setErr(e instanceof Error ? e.message : 'Render failed'); } }} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer">Caddy</button>
+                    <button onClick={async () => { setErr(''); try { const r = await reqJSON<{ config: string }>(`/api/v1/sdn/l7-lb/${lb.id}/render?format=nginx`); setL7Rendered(r.config); } catch (e) { setErr(e instanceof Error ? e.message : 'Render failed'); } }} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer">Nginx</button>
+                    {canOperate && (
+                      <button onClick={async () => { await reqJSON(`/api/v1/sdn/l7-lb/${lb.id}`, { method: 'DELETE' }); loadSDN(); }} className="p-1 text-red-600 cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {l7LBs.length === 0 && <div className="text-slate-400 py-2">No L7 Load Balancers configured yet.</div>}
+            </div>
+            {l7Rendered && <pre className="p-3 rounded bg-slate-950 text-emerald-300 text-[11px] overflow-x-auto">{l7Rendered}</pre>}
+          </div>
         </div>
       )}
 
@@ -429,9 +545,10 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
             </div>
 
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">What-If Capacity & Failure Simulator</h3>
-              <div className="grid grid-cols-3 gap-2 text-xs">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">What-If Capacity & Failure Simulator (vCPU + RAM + Disk)</h3>
+              <div className="grid grid-cols-4 gap-2 text-xs">
                 <label className="block">Add VMs<input type="number" value={whatIfForm.add_workloads_count} onChange={(e) => setWhatIfForm({ ...whatIfForm, add_workloads_count: Number(e.target.value) })} className="w-full mt-0.5 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" /></label>
+                <label className="block">vCPU/VM<input type="number" value={whatIfForm.workload_vcpu} onChange={(e) => setWhatIfForm({ ...whatIfForm, workload_vcpu: Number(e.target.value) })} className="w-full mt-0.5 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" /></label>
                 <label className="block">RAM/VM (MiB)<input type="number" value={whatIfForm.workload_memory_mb} onChange={(e) => setWhatIfForm({ ...whatIfForm, workload_memory_mb: Number(e.target.value) })} className="w-full mt-0.5 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" /></label>
                 <label className="block">Forecast Days<input type="number" value={whatIfForm.forecast_days} onChange={(e) => setWhatIfForm({ ...whatIfForm, forecast_days: Number(e.target.value) })} className="w-full mt-0.5 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" /></label>
               </div>
@@ -482,18 +599,23 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
 
       {sub === 'k8s' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-4">
-          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Managed Kubernetes Clusters (k3s on Incus VMs)</h3>
+          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Managed Kubernetes Clusters (k3s & Talos Linux on Incus VMs)</h3>
           {canOperate && (
             <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs">
               <input placeholder="Cluster name" value={k8sForm.name} onChange={(e) => setK8sForm({ ...k8sForm, name: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
               <select value={k8sForm.host_id} onChange={(e) => setK8sForm({ ...k8sForm, host_id: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
                 {snapshots.map((s) => <option key={s.host.id} value={s.host.id}>{s.host.name}</option>)}
               </select>
-              <select value={k8sForm.distro} onChange={(e) => setK8sForm({ ...k8sForm, distro: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
+              <select value={k8sForm.distro} onChange={(e) => setK8sForm({ ...k8sForm, distro: e.target.value, k8s_version: e.target.value === 'talos' ? 'v1.8.3' : 'v1.31.4+k3s1' })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
                 <option value="k3s">k3s</option>
+                <option value="talos">talos (immutable)</option>
               </select>
               <input value={k8sForm.k8s_version} onChange={(e) => setK8sForm({ ...k8sForm, k8s_version: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
-              <input type="number" min={0} max={20} value={k8sForm.worker_count} onChange={(e) => setK8sForm({ ...k8sForm, worker_count: Number(e.target.value) })} placeholder="Workers" className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+              {k8sForm.distro === 'talos' ? (
+                <input placeholder="Local Talos image alias" value={k8sForm.image_alias} onChange={(e) => setK8sForm({ ...k8sForm, image_alias: e.target.value })} className="px-2 py-1.5 rounded border border-amber-400 dark:border-amber-600 bg-transparent" />
+              ) : (
+                <input type="number" min={0} max={20} value={k8sForm.worker_count} onChange={(e) => setK8sForm({ ...k8sForm, worker_count: Number(e.target.value) })} placeholder="Workers" className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+              )}
               <button
                 onClick={async () => {
                   setErr(''); setMsg('');
@@ -512,26 +634,63 @@ export const V070CloudSuitePanel: React.FC<Props> = ({ snapshots, userRole, onRe
           )}
 
           <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-            {k8sClusters.map((c) => (
-              <div key={c.id} className="py-3 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <span className="font-bold text-slate-900 dark:text-slate-100">{c.name}</span>
-                    <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold">{c.distro} {c.k8s_version}</span>
-                    <span className={`ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${c.status === 'ready' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>{c.status}</span>
-                    <div className="text-slate-500 mt-0.5">{c.api_endpoint || 'pending endpoint'} · {c.control_plane_count} CP / {c.worker_count} workers · {c.status_message}</div>
+            {k8sClusters.map((c) => {
+              const installed = clusterAddons[c.id] || [];
+              return (
+                <div key={c.id} className="py-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-bold text-slate-900 dark:text-slate-100">{c.name}</span>
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold">{c.distro} {c.k8s_version}</span>
+                      <span className={`ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${c.status === 'ready' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>{c.status}</span>
+                      <div className="text-slate-500 mt-0.5">{c.api_endpoint || 'pending endpoint'} · {c.control_plane_count} CP / {c.worker_count} workers · {c.status_message}</div>
+                    </div>
+                    {canOperate && (
+                      <div className="flex gap-1.5">
+                        <button onClick={async () => { setErr(''); try { await reqJSON(`/api/v1/k8s/clusters/${c.id}/scale`, { method: 'POST', body: JSON.stringify({ worker_count: c.worker_count + 1 }) }); loadK8s(); } catch (e) { setErr(e instanceof Error ? e.message : 'Scale failed'); } }} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer">+1 Worker</button>
+                        {c.distro === 'k3s' && (
+                          <button onClick={async () => { const nv = prompt('Target Kubernetes version:', 'v1.32.1+k3s1'); if (!nv) return; setErr(''); try { await reqJSON(`/api/v1/k8s/clusters/${c.id}/upgrade`, { method: 'POST', body: JSON.stringify({ target_version: nv }) }); loadK8s(); } catch (e) { setErr(e instanceof Error ? e.message : 'Upgrade failed'); } }} className="flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"><ArrowUpCircle className="w-3.5 h-3.5" /> Upgrade</button>
+                        )}
+                        <button onClick={async () => { setErr(''); try { const r = await reqJSON<{ kubeconfig: string }>(`/api/v1/k8s/clusters/${c.id}/kubeconfig`); setKubeconfigPreview(r.kubeconfig); } catch (e) { setErr(e instanceof Error ? e.message : 'Kubeconfig failed'); } }} className="flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"><Download className="w-3.5 h-3.5" /> Kubeconfig</button>
+                        <button onClick={async () => { if (!confirm(`Delete Kubernetes cluster ${c.name}?`)) return; await reqJSON(`/api/v1/k8s/clusters/${c.id}`, { method: 'DELETE' }); loadK8s(); }} className="p-1 text-red-600 cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
+                      </div>
+                    )}
                   </div>
-                  {canOperate && (
-                    <div className="flex gap-1.5">
-                      <button onClick={async () => { await reqJSON(`/api/v1/k8s/clusters/${c.id}/scale`, { method: 'POST', body: JSON.stringify({ worker_count: c.worker_count + 1 }) }); loadK8s(); }} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer">+1 Worker</button>
-                      <button onClick={async () => { const nv = prompt('Target Kubernetes version:', 'v1.32.1+k3s1'); if (!nv) return; await reqJSON(`/api/v1/k8s/clusters/${c.id}/upgrade`, { method: 'POST', body: JSON.stringify({ target_version: nv }) }); loadK8s(); }} className="flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"><ArrowUpCircle className="w-3.5 h-3.5" /> Upgrade</button>
-                      <button onClick={async () => { const r = await reqJSON<{ kubeconfig: string }>(`/api/v1/k8s/clusters/${c.id}/kubeconfig`); setKubeconfigPreview(r.kubeconfig); }} className="flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"><Download className="w-3.5 h-3.5" /> Kubeconfig</button>
-                      <button onClick={async () => { if (!confirm(`Delete Kubernetes cluster ${c.name}?`)) return; await reqJSON(`/api/v1/k8s/clusters/${c.id}`, { method: 'DELETE' }); loadK8s(); }} className="p-1 text-red-600 cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
+                  {c.distro === 'k3s' && addonCatalog.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <span className="text-[11px] font-semibold text-slate-500">CSI & Add-ons:</span>
+                      {addonCatalog.map((a) => {
+                        const state = installed.find((x) => x.addon_name === a.name);
+                        const active = state?.status === 'installed';
+                        return (
+                          <button
+                            key={a.name}
+                            disabled={!canOperate}
+                            onClick={async () => {
+                              setErr(''); setMsg('');
+                              try {
+                                if (active) {
+                                  await reqJSON(`/api/v1/k8s/clusters/${c.id}/addons/${a.name}`, { method: 'DELETE' });
+                                  setMsg(`Uninstalled ${a.name} from ${c.name}.`);
+                                } else {
+                                  await reqJSON(`/api/v1/k8s/clusters/${c.id}/addons`, { method: 'POST', body: JSON.stringify({ addon_name: a.name }) });
+                                  setMsg(`Installed ${a.name} on ${c.name} via kubectl apply.`);
+                                }
+                                loadK8s();
+                              } catch (e) { setErr(e instanceof Error ? e.message : 'Add-on action failed'); }
+                            }}
+                            className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${active ? 'bg-teal-50 dark:bg-teal-950/40 border-teal-400 text-teal-800 dark:text-teal-200 font-semibold' : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'}`}
+                            title={a.description}
+                          >
+                            {active ? '✓ ' : '+ '}{a.name}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
             {k8sClusters.length === 0 && <div className="text-slate-400 py-2">No managed Kubernetes clusters provisioned yet.</div>}
           </div>
 

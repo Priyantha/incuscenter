@@ -223,6 +223,21 @@ func migratePostgres(conn *sql.DB) error {
 			return fmt.Errorf("record postgres migration 7: %w", err)
 		}
 	}
+	if !applied[8] {
+		pgDDL := TranslateSchemaToPostgres(migration0008SQL)
+		for _, stmt := range splitSQLStatements(pgDDL) {
+			if _, err := conn.Exec(stmt); err != nil {
+				preview := stmt
+				if len(preview) > 120 {
+					preview = preview[:120] + "..."
+				}
+				return fmt.Errorf("exec postgres migration 8 (%s): %w", preview, err)
+			}
+		}
+		if _, err := conn.Exec("INSERT INTO schema_migrations (version,name) VALUES (?,?)", 8, "0008_v0_7_l7_lb_and_k8s_addons"); err != nil {
+			return fmt.Errorf("record postgres migration 8: %w", err)
+		}
+	}
 	return nil
 }
 

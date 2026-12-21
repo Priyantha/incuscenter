@@ -619,6 +619,52 @@ func (s *Server) handleCreateSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 				writeError(w, http.StatusBadGateway, "failed to attach peering CIDR ACL to OVN network security.acls (rolled back): "+err.Error())
 				return
 			}
+			// For bidirectional peering, also attach a mirror scoping ACL on dstOVN so reverse-initiated traffic is equally scoped.
+			if req.Direction == "bidirectional" && srcV4 != "" {
+				revACLName := "ic-" + id + "-rev"
+				revEgress := make([]map[string]any, 0, len(cleanCIDRs)+1)
+				for _, cidr := range cleanCIDRs {
+					revEgress = append(revEgress, map[string]any{
+						"action":      "allow",
+						"state":       "enabled",
+						"source":      cidr,
+						"destination": srcV4,
+						"description": fmt.Sprintf("peering %s reverse allowed CIDR %s -> %s", id, cidr, srcName),
+					})
+				}
+				revDrop := map[string]any{
+					"action":      "drop",
+					"state":       "enabled",
+					"destination": srcV4,
+					"description": fmt.Sprintf("peering %s deny reverse traffic from non-allowed CIDRs", id),
+				}
+				if dstV4 != "" {
+					revDrop["source"] = dstV4
+				}
+				revEgress = append(revEgress, revDrop)
+				_ = conn.DeleteNetworkACL(r.Context(), revACLName)
+				if err := conn.CreateNetworkACL(r.Context(), incus.NetworkACL{
+					Name:        revACLName,
+					Description: fmt.Sprintf("IncusCenter reverse peering CIDR scope for %s -> %s", dstName, srcName),
+					Egress:      revEgress,
+				}); err != nil {
+					_ = detachACLFromOVNNetwork(r.Context(), conn, srcOVN, peerACLName)
+					_ = conn.DeleteNetworkACL(r.Context(), peerACLName)
+					_ = pConn.DeleteNetworkPeer(r.Context(), srcOVN, fwdName)
+					_ = pConn.DeleteNetworkPeer(r.Context(), dstOVN, id+"-rev")
+					writeError(w, http.StatusBadGateway, "failed to create reverse peering CIDR ACL (rolled back): "+err.Error())
+					return
+				}
+				if _, err := attachACLToOVNNetwork(r.Context(), conn, dstOVN, revACLName); err != nil {
+					_ = conn.DeleteNetworkACL(r.Context(), revACLName)
+					_ = detachACLFromOVNNetwork(r.Context(), conn, srcOVN, peerACLName)
+					_ = conn.DeleteNetworkACL(r.Context(), peerACLName)
+					_ = pConn.DeleteNetworkPeer(r.Context(), srcOVN, fwdName)
+					_ = pConn.DeleteNetworkPeer(r.Context(), dstOVN, id+"-rev")
+					writeError(w, http.StatusBadGateway, "failed to attach reverse peering CIDR ACL to dstOVN (rolled back): "+err.Error())
+					return
+				}
+			}
 		}
 		peerStatus = "ovn_synced"
 	}
@@ -684,6 +730,8 @@ func (s *Server) handleDeleteSDNVPCPeering(w http.ResponseWriter, r *http.Reques
 					return
 				}
 				if dir == "bidirectional" && dstOVN != "" {
+					_ = detachACLFromOVNNetwork(r.Context(), conn, dstOVN, "ic-"+id+"-rev")
+					_ = conn.DeleteNetworkACL(r.Context(), "ic-"+id+"-rev")
 					if err := pConn.DeleteNetworkPeer(r.Context(), dstOVN, id+"-rev"); err != nil {
 						writeError(w, http.StatusBadGateway, "failed to delete reverse OVN peer: "+err.Error())
 						return

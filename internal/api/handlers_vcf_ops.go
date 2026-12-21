@@ -53,17 +53,23 @@ type WhatIfRequest struct {
 }
 
 type WhatIfHostProjection struct {
-	HostID          string  `json:"host_id"`
-	HostName        string  `json:"host_name"`
-	SimulatedFailed bool    `json:"simulated_failed"`
-	MemTotalMB      int64   `json:"mem_total_mb"`
-	MemUsedMB       int64   `json:"mem_used_mb"`
-	MemAfterMB      int64   `json:"mem_after_mb"`
-	MemPctAfter     float64 `json:"mem_pct_after"`
-	StorageTotalGB  float64 `json:"storage_total_gb"`
-	StorageUsedGB   float64 `json:"storage_used_gb"`
-	StoragePctAfter float64 `json:"storage_pct_after"`
-	Fits            bool    `json:"fits"`
+	HostID              string  `json:"host_id"`
+	HostName            string  `json:"host_name"`
+	SimulatedFailed     bool    `json:"simulated_failed"`
+	MemTotalMB          int64   `json:"mem_total_mb"`
+	MemUsedMB           int64   `json:"mem_used_mb"`
+	MemAfterMB          int64   `json:"mem_after_mb"`
+	MemPctAfter         float64 `json:"mem_pct_after"`
+	VCPUTotal           int     `json:"vcpu_total"`
+	VCPUOvercommitRatio float64 `json:"vcpu_overcommit_ratio"`
+	VCPUUsed            int     `json:"vcpu_used"`
+	VCPUAfter           int     `json:"vcpu_after"`
+	VCPUPctAfter        float64 `json:"vcpu_pct_after"`
+	VCPUEnforced        bool    `json:"vcpu_enforced"`
+	StorageTotalGB      float64 `json:"storage_total_gb"`
+	StorageUsedGB       float64 `json:"storage_used_gb"`
+	StoragePctAfter     float64 `json:"storage_pct_after"`
+	Fits                bool    `json:"fits"`
 }
 
 type WhatIfResponse struct {
@@ -322,6 +328,7 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 	var survivingMemTotal, survivingMemUsed int64
 	var failedMemToRecover int64
 	var failedStorageToRecoverGB float64
+	var failedVCPUToRecover int
 	var survivingCount, failedCount, totalSamples int
 	var totalDailyGrowthMB float64
 
@@ -338,6 +345,34 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 		memUsedMB := memUsedB.Int64 / (1024 * 1024)
 		storTotalGB := round2(float64(storTotalB.Int64) / (1024 * 1024 * 1024))
 		storUsedGB := round2(float64(storUsedB.Int64) / (1024 * 1024 * 1024))
+
+		// Resolve physical CPU cores, allocated vCPUs, and host overcommit policy for vCPU feasibility enforcement.
+		cpuRatio := 1.0
+		_ = s.db.QueryRow(`SELECT cpu_ratio FROM host_overcommit_policies WHERE host_id = ?`, hm.id).Scan(&cpuRatio)
+		if cpuRatio <= 0 {
+			cpuRatio = 1.0
+		}
+		physCores := 0
+		allocVCPU := 0
+		if snap, sErr := s.collector.GetHostSnapshot(r.Context(), hm.id); sErr == nil && snap != nil {
+			if snap.Resources != nil && snap.Resources.CPU.Total > 0 {
+				physCores = int(snap.Resources.CPU.Total)
+			}
+			for _, inst := range snap.Instances {
+				if !strings.EqualFold(inst.Status, "Running") {
+					continue
+				}
+				v := parseInstanceVCPU(inst.ExpandedConfig["limits.cpu"])
+				if v <= 0 {
+					v = parseInstanceVCPU(inst.Config["limits.cpu"])
+				}
+				if v <= 0 {
+					v = 1
+				}
+				allocVCPU += v
+			}
+		}
+		effectiveVCPUTotal := int(math.Floor(float64(physCores) * cpuRatio))
 
 		// Estimate daily memory growth trend via first vs last sample in window.
 		var firstTS, lastTS, sampleCnt int64
@@ -361,6 +396,7 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 			failedCount++
 			failedMemToRecover += memUsedMB
 			failedStorageToRecoverGB += storUsedGB
+			failedVCPUToRecover += allocVCPU
 		} else {
 			survivingCount++
 			survivingMemTotal += memTotalMB
@@ -368,15 +404,20 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 		}
 
 		projections = append(projections, WhatIfHostProjection{
-			HostID:          hm.id,
-			HostName:        hm.name,
-			SimulatedFailed: isFailed,
-			MemTotalMB:      memTotalMB,
-			MemUsedMB:       memUsedMB,
-			MemAfterMB:      memUsedMB,
-			StorageTotalGB:  storTotalGB,
-			StorageUsedGB:   storUsedGB,
-			Fits:            !isFailed,
+			HostID:              hm.id,
+			HostName:            hm.name,
+			SimulatedFailed:     isFailed,
+			MemTotalMB:          memTotalMB,
+			MemUsedMB:           memUsedMB,
+			MemAfterMB:          memUsedMB,
+			VCPUTotal:           effectiveVCPUTotal,
+			VCPUOvercommitRatio: round2(cpuRatio),
+			VCPUUsed:            allocVCPU,
+			VCPUAfter:           allocVCPU,
+			VCPUEnforced:        effectiveVCPUTotal > 0,
+			StorageTotalGB:      storTotalGB,
+			StorageUsedGB:       storUsedGB,
+			Fits:                !isFailed,
 		})
 	}
 
@@ -388,32 +429,31 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 		extraDemandMemMB += int64(math.Round(totalDailyGrowthMB * float64(req.ForecastDays)))
 	}
 	extraDemandStorageGB := float64(addedDiskGB) + failedStorageToRecoverGB
+	extraDemandVCPU := addedVCPU + failedVCPUToRecover
 
 	warnings := make([]string, 0)
-	if addedVCPU > 0 {
-		warnings = append(warnings, fmt.Sprintf("vCPU demand (+%d vCPU) is reported for planning; feasibility enforces RAM and storage limits", addedVCPU))
-	}
 	feasible := true
 
 	if survivingCount == 0 {
 		feasible = false
 		warnings = append(warnings, "no surviving hosts remain after simulated failures")
 	} else {
-		// Distribute added + failed-host demand greedily onto surviving hosts proportional to available free RAM/storage.
+		// Distribute added + failed-host demand greedily onto surviving hosts proportional to available free RAM/vCPU/storage.
 		var survivingIdx []int
 		for i := range projections {
 			if projections[i].SimulatedFailed {
 				projections[i].MemAfterMB = 0
 				projections[i].MemPctAfter = 0
+				projections[i].VCPUAfter = 0
+				projections[i].VCPUPctAfter = 0
 				projections[i].StoragePctAfter = 0
 				projections[i].Fits = false
 			} else {
 				survivingIdx = append(survivingIdx, i)
 			}
 		}
-		// Place each new workload + recovered failed-host demand onto the surviving host with the most free RAM.
+		// 1. Greedy RAM placement.
 		remMem := extraDemandMemMB
-		remStorage := extraDemandStorageGB
 		sort.Slice(survivingIdx, func(a, b int) bool {
 			freeA := projections[survivingIdx[a]].MemTotalMB - projections[survivingIdx[a]].MemAfterMB
 			freeB := projections[survivingIdx[b]].MemTotalMB - projections[survivingIdx[b]].MemAfterMB
@@ -434,11 +474,50 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if remMem > 0 {
-			// Overflow onto the largest surviving host so the violation is visible per host.
 			projections[survivingIdx[0]].MemAfterMB += remMem
 		}
 
-		// Greedily allocate extra + failed-host storage onto surviving hosts with most free storage.
+		// 2. Greedy vCPU placement against effective vCPU capacity (physical cores * cpu_overcommit_ratio).
+		remVCPU := extraDemandVCPU
+		sort.Slice(survivingIdx, func(a, b int) bool {
+			freeA := projections[survivingIdx[a]].VCPUTotal - projections[survivingIdx[a]].VCPUAfter
+			freeB := projections[survivingIdx[b]].VCPUTotal - projections[survivingIdx[b]].VCPUAfter
+			return freeA > freeB
+		})
+		for _, idx := range survivingIdx {
+			if remVCPU <= 0 {
+				break
+			}
+			if !projections[idx].VCPUEnforced {
+				continue
+			}
+			free := projections[idx].VCPUTotal - projections[idx].VCPUAfter
+			if free > 0 {
+				take := remVCPU
+				if take > free {
+					take = free
+				}
+				projections[idx].VCPUAfter += take
+				remVCPU -= take
+			}
+		}
+		if remVCPU > 0 {
+			overflowIdx := -1
+			for _, idx := range survivingIdx {
+				if projections[idx].VCPUEnforced {
+					overflowIdx = idx
+					break
+				}
+			}
+			if overflowIdx >= 0 {
+				projections[overflowIdx].VCPUAfter += remVCPU
+			} else {
+				projections[survivingIdx[0]].VCPUAfter += remVCPU
+			}
+		}
+
+		// 3. Greedy storage placement.
+		remStorage := extraDemandStorageGB
 		sort.Slice(survivingIdx, func(a, b int) bool {
 			freeA := projections[survivingIdx[a]].StorageTotalGB - projections[survivingIdx[a]].StorageUsedGB
 			freeB := projections[survivingIdx[b]].StorageTotalGB - projections[survivingIdx[b]].StorageUsedGB
@@ -473,6 +552,18 @@ func (s *Server) handleWhatIfCapacity(w http.ResponseWriter, r *http.Request) {
 				} else if projections[idx].MemPctAfter >= 90.0 {
 					warnings = append(warnings, fmt.Sprintf("host %s exceeds 90%% RAM threshold (%.1f%%)", projections[idx].HostName, projections[idx].MemPctAfter))
 				}
+			}
+			if projections[idx].VCPUEnforced {
+				projections[idx].VCPUPctAfter = round2((float64(projections[idx].VCPUAfter) / float64(projections[idx].VCPUTotal)) * 100.0)
+				if projections[idx].VCPUAfter > projections[idx].VCPUTotal {
+					projections[idx].Fits = false
+					feasible = false
+					warnings = append(warnings, fmt.Sprintf("host %s exceeds 100%% effective vCPU capacity (%d/%d vCPU, %.1f%%)", projections[idx].HostName, projections[idx].VCPUAfter, projections[idx].VCPUTotal, projections[idx].VCPUPctAfter))
+				} else if projections[idx].VCPUPctAfter >= 90.0 {
+					warnings = append(warnings, fmt.Sprintf("host %s exceeds 90%% effective vCPU threshold (%.1f%%)", projections[idx].HostName, projections[idx].VCPUPctAfter))
+				}
+			} else if extraDemandVCPU > 0 {
+				warnings = append(warnings, fmt.Sprintf("host %s has unknown physical CPU core count; vCPU limit not enforced on this host", projections[idx].HostName))
 			}
 			if projections[idx].StorageTotalGB > 0 {
 				projections[idx].StoragePctAfter = round2(((projections[idx].StorageUsedGB + addedPerHostStor[idx]) / projections[idx].StorageTotalGB) * 100.0)
@@ -667,4 +758,30 @@ func (s *Server) handleCorrelateLogs(w http.ResponseWriter, r *http.Request) {
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+func parseInstanceVCPU(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return n
+	}
+	// Handle pinned CPU list syntax like "0,1" or "0-3".
+	count := 0
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if strings.Contains(part, "-") {
+			bounds := strings.SplitN(part, "-", 2)
+			lo, err1 := strconv.Atoi(strings.TrimSpace(bounds[0]))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(bounds[1]))
+			if err1 == nil && err2 == nil && hi >= lo {
+				count += hi - lo + 1
+			}
+		} else if _, err := strconv.Atoi(part); err == nil {
+			count++
+		}
+	}
+	return count
 }

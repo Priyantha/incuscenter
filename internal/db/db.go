@@ -1236,7 +1236,65 @@ var schemaMigrations = []SchemaMigration{
 			return nil
 		},
 	},
+	{
+		Version: 8,
+		Name:    "0008_v0_7_l7_lb_and_k8s_addons",
+		Apply: func(conn *sql.DB) error {
+			if _, err := conn.Exec(migration0008SQL); err != nil {
+				return fmt.Errorf("migration 0008: %w", err)
+			}
+			return nil
+		},
+	},
 }
+
+const migration0008SQL = `
+CREATE TABLE IF NOT EXISTS sdn_l7_load_balancers (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	vpc_id TEXT NOT NULL DEFAULT '',
+	hostname TEXT NOT NULL,
+	path_prefix TEXT NOT NULL DEFAULT '/',
+	listen_port INTEGER NOT NULL DEFAULT 443,
+	tls_enabled INTEGER NOT NULL DEFAULT 1,
+	health_path TEXT NOT NULL DEFAULT '/health',
+	health_interval_sec INTEGER NOT NULL DEFAULT 30,
+	status TEXT NOT NULL DEFAULT 'unknown',
+	description TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS sdn_l7_backends (
+	id TEXT PRIMARY KEY,
+	lb_id TEXT NOT NULL REFERENCES sdn_l7_load_balancers(id) ON DELETE CASCADE,
+	target_url TEXT NOT NULL,
+	weight INTEGER NOT NULL DEFAULT 100,
+	healthy INTEGER NOT NULL DEFAULT 0,
+	last_status_code INTEGER NOT NULL DEFAULT 0,
+	last_latency_ms INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	last_checked_at DATETIME,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(lb_id, target_url)
+);
+CREATE INDEX IF NOT EXISTS idx_sdn_l7_backends_lb ON sdn_l7_backends(lb_id);
+
+CREATE TABLE IF NOT EXISTS k8s_cluster_addons (
+	id TEXT PRIMARY KEY,
+	cluster_id TEXT NOT NULL REFERENCES k8s_managed_clusters(id) ON DELETE CASCADE,
+	addon_name TEXT NOT NULL,
+	category TEXT NOT NULL DEFAULT 'platform',
+	version TEXT NOT NULL DEFAULT '',
+	manifest_url TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'installing',
+	status_message TEXT NOT NULL DEFAULT '',
+	installed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(cluster_id, addon_name)
+);
+CREATE INDEX IF NOT EXISTS idx_k8s_cluster_addons_cluster ON k8s_cluster_addons(cluster_id);
+`
 
 const migration0007SQL = `
 CREATE TABLE IF NOT EXISTS sdn_vpcs (
