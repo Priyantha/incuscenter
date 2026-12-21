@@ -79,6 +79,7 @@ func (s *Server) registerK8sLifecycleRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/k8s/clusters/{id}/scale", s.authSvc.RequireRole(auth.RoleOperator, s.handleScaleK8sCluster))
 	mux.HandleFunc("POST /api/v1/k8s/clusters/{id}/upgrade", s.authSvc.RequireRole(auth.RoleOperator, s.handleUpgradeK8sCluster))
 	mux.HandleFunc("GET /api/v1/k8s/clusters/{id}/kubeconfig", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetK8sKubeconfig))
+	mux.HandleFunc("GET /api/v1/k8s/clusters/{id}/talosconfig", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetK8sTalosconfig))
 	mux.HandleFunc("DELETE /api/v1/k8s/clusters/{id}", s.authSvc.RequireRole(auth.RoleOperator, s.handleDeleteK8sCluster))
 	s.registerK8sAddonRoutes(mux)
 }
@@ -316,6 +317,17 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 	var failures []string
 	var provisionedWorkers int
 
+	// If a single-control-plane Talos cluster uses an IPv4 control_plane_endpoint, pin that exact
+	// IPv4 address onto the primary CP NIC so the VM's NIC, TLS certificate, and workers match.
+	talosPrimaryStaticIPv4 := ""
+	if req.Distro == "talos" && req.ControlPlaneCount == 1 && talosEndpoint != "" {
+		if u, err := url.Parse(talosEndpoint); err == nil {
+			if ip := net.ParseIP(u.Hostname()); ip != nil && ip.To4() != nil {
+				talosPrimaryStaticIPv4 = ip.To4().String()
+			}
+		}
+	}
+
 	for i := 1; i <= req.ControlPlaneCount; i++ {
 		instName := fmt.Sprintf("%s-cp-%d", req.Name, i)
 		member := ""
@@ -323,12 +335,16 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 			member = members[(i-1)%len(members)]
 		}
 		var userData string
+		staticIP := ""
 		if req.Distro == "talos" {
 			userData = buildTalosMachineConfig(req.Name, "controlplane", req.K8sVersion, talosSecrets, talosEndpoint)
+			if i == 1 {
+				staticIP = talosPrimaryStaticIPv4
+			}
 		} else {
 			userData = buildK3sCloudInit("control-plane", req.K8sVersion, joinToken, firstCPIP, i == 1)
 		}
-		node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, req.Distro, req.ImageFingerprint, req.ImageAlias, instName, "control-plane", "control-plane", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
+		node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, req.Distro, req.ImageFingerprint, req.ImageAlias, instName, "control-plane", "control-plane", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, staticIP, req.StoragePool, userData)
 		nodes = append(nodes, node)
 		if nErr != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
@@ -358,7 +374,7 @@ func (s *Server) handleCreateK8sCluster(w http.ResponseWriter, r *http.Request) 
 			} else {
 				userData = buildK3sCloudInit("worker", req.K8sVersion, joinToken, firstCPIP, false)
 			}
-			node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, req.Distro, req.ImageFingerprint, req.ImageAlias, instName, "worker", "default", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, req.StoragePool, userData)
+			node, nErr := s.provisionK8sNodeVM(r.Context(), conn, clusterID, req.Project, req.Distro, req.ImageFingerprint, req.ImageAlias, instName, "worker", "default", member, req.K8sVersion, req.VMCPU, req.VMMemoryMB, req.VMDiskGB, req.NetworkName, "", req.StoragePool, userData)
 			nodes = append(nodes, node)
 			if nErr != nil {
 				failures = append(failures, fmt.Sprintf("%s: %v", instName, nErr))
@@ -526,7 +542,7 @@ func (s *Server) handleScaleK8sCluster(w http.ResponseWriter, r *http.Request) {
 			} else {
 				userData = buildK3sCloudInit("worker", k8sVer, joinToken, cpHost, false)
 			}
-			if _, err := s.provisionK8sNodeVM(r.Context(), conn, id, project, distro, req.ImageFingerprint, req.ImageAlias, instName, "worker", "default", member, k8sVer, vmCPU, vmMem, vmDisk, netName, poolName, userData); err != nil {
+			if _, err := s.provisionK8sNodeVM(r.Context(), conn, id, project, distro, req.ImageFingerprint, req.ImageAlias, instName, "worker", "default", member, k8sVer, vmCPU, vmMem, vmDisk, netName, "", poolName, userData); err != nil {
 				scaleErrors = append(scaleErrors, fmt.Sprintf("%s: %v", instName, err))
 			}
 		}
@@ -797,6 +813,52 @@ func (s *Server) handleGetK8sKubeconfig(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (s *Server) handleGetK8sTalosconfig(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var name, distro, apiEndpoint, joinTokenEnc string
+	if err := s.db.QueryRow(`SELECT name, distro, api_endpoint, join_token_enc FROM k8s_managed_clusters WHERE id = ?`, id).Scan(&name, &distro, &apiEndpoint, &joinTokenEnc); err != nil {
+		if err == sql.ErrNoRows {
+			writeError(w, http.StatusNotFound, "Kubernetes cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if distro != "talos" {
+		writeError(w, http.StatusBadRequest, "talosconfig is only available for Talos Linux clusters")
+		return
+	}
+	raw, err := s.vault.Decrypt(joinTokenEnc)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to decrypt Talos cluster PKI")
+		return
+	}
+	var sec talosClusterSecrets
+	if err := json.Unmarshal(raw, &sec); err != nil || sec.OSCACrt == "" || sec.OSCAKey == "" {
+		writeError(w, http.StatusInternalServerError, "invalid Talos cluster PKI state")
+		return
+	}
+	endpointHost := ""
+	if u, err := url.Parse(apiEndpoint); err == nil {
+		endpointHost = u.Hostname()
+	}
+	if endpointHost == "" {
+		writeError(w, http.StatusConflict, "Talos cluster api_endpoint is not set")
+		return
+	}
+	tcYAML, err := buildTalosAdminConfig(name, endpointHost, &sec)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to sign Talos admin client certificate: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"cluster_id":  id,
+		"name":        name,
+		"endpoint":    endpointHost,
+		"talosconfig": tcYAML,
+	})
+}
+
 func (s *Server) handleDeleteK8sCluster(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var name, hostID, project string
@@ -831,7 +893,7 @@ func (s *Server) provisionK8sNodeVM(
 	conn incus.Connector,
 	clusterID, project, distro, imageFingerprint, imageAlias, instName, role, nodePool, member, k8sVersion string,
 	vmCPU, vmMemMB, vmDiskGB int,
-	networkName, storagePool, userData string,
+	networkName, staticIPv4, storagePool, userData string,
 ) (K8sManagedNode, error) {
 	nodeID := "k8n-" + v07RandomHex(6)
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -863,6 +925,7 @@ func (s *Server) provisionK8sNodeVM(
 		Pool:              storagePool,
 		RootSize:          fmt.Sprintf("%dGiB", vmDiskGB),
 		Network:           networkName,
+		StaticIPv4:        staticIPv4,
 		CPULimit:          fmt.Sprintf("%d", vmCPU),
 		MemoryLimit:       fmt.Sprintf("%dMiB", vmMemMB),
 		CloudInitUserData: userData,
@@ -1059,6 +1122,72 @@ func generateSelfSignedEd25519CA(cn string) (crtB64, keyB64 string, err error) {
 	return base64.StdEncoding.EncodeToString(crtPEM), base64.StdEncoding.EncodeToString(keyPEM), nil
 }
 
+func buildTalosAdminConfig(clusterName, endpointHost string, sec *talosClusterSecrets) (string, error) {
+	caCrtPEM, err := base64.StdEncoding.DecodeString(sec.OSCACrt)
+	if err != nil {
+		return "", err
+	}
+	caKeyPEM, err := base64.StdEncoding.DecodeString(sec.OSCAKey)
+	if err != nil {
+		return "", err
+	}
+	crtBlk, _ := pem.Decode(caCrtPEM)
+	keyBlk, _ := pem.Decode(caKeyPEM)
+	if crtBlk == nil || keyBlk == nil {
+		return "", fmt.Errorf("invalid OS CA PEM")
+	}
+	caCert, err := x509.ParseCertificate(crtBlk.Bytes)
+	if err != nil {
+		return "", err
+	}
+	caSigner, err := x509.ParsePKCS8PrivateKey(keyBlk.Bytes)
+	if err != nil {
+		return "", err
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   "incuscenter-admin",
+			Organization: []string{"os:admin"},
+		},
+		NotBefore:   now.Add(-5 * time.Minute),
+		NotAfter:    now.Add(365 * 24 * time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caSigner)
+	if err != nil {
+		return "", err
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return "", err
+	}
+	clientCrtB64 := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	clientKeyB64 := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "ED25519 PRIVATE KEY", Bytes: privDER}))
+
+	return fmt.Sprintf(`context: %s
+contexts:
+  %s:
+    endpoints:
+      - %s
+    nodes:
+      - %s
+    ca: %s
+    crt: %s
+    key: %s
+`, clusterName, clusterName, endpointHost, endpointHost, sec.OSCACrt, clientCrtB64, clientKeyB64), nil
+}
+
 func generateSelfSignedECDSACA(cn string) (crtB64, keyB64 string, err error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -1227,6 +1356,15 @@ cluster:
       - 10.96.0.0/12
   token: %s
   aescbcEncryptionSecret: %s
+  apiServer:
+    image: registry.k8s.io/kube-apiserver:%s
+    disablePodSecurityPolicy: true
+  controllerManager:
+    image: registry.k8s.io/kube-controller-manager:%s
+  scheduler:
+    image: registry.k8s.io/kube-scheduler:%s
+  proxy:
+    image: registry.k8s.io/kube-proxy:%s
   ca:
     crt: %s
     key: %s
@@ -1242,6 +1380,7 @@ cluster:
 `, sec.TrustdToken, sec.OSCACrt, sec.OSCAKey, k8sVersion, disk,
 		sec.ClusterID, sec.ClusterSecret, fixedEndpoint, clusterName,
 		sec.BootstrapToken, sec.AESCBCKey,
+		k8sVersion, k8sVersion, k8sVersion, k8sVersion,
 		sec.K8sCACrt, sec.K8sCAKey,
 		sec.AggCACrt, sec.AggCAKey,
 		sec.ServiceAccountKey,

@@ -600,6 +600,12 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 		if rr := c.call(t, "GET", "k8s/clusters/"+talosCluster.ID+"/kubeconfig", nil); rr.Code != http.StatusConflict {
 			t.Fatalf("expected 409 for Talos k3s.yaml fetch, got %d", rr.Code)
 		}
+		if rrTC := c.call(t, "GET", "k8s/clusters/"+talosCluster.ID+"/talosconfig", nil); rrTC.Code != http.StatusOK || !strings.Contains(rrTC.Body.String(), "10.50.0.10") || !strings.Contains(rrTC.Body.String(), "talosconfig") {
+			t.Fatalf("expected 200 signed talosconfig for Talos cluster, got %d: %s", rrTC.Code, rrTC.Body.String())
+		}
+		if rrTCViewer := callAs("GET", "k8s/clusters/"+talosCluster.ID+"/talosconfig", nil, viewerCookie); rrTCViewer.Code != http.StatusForbidden {
+			t.Fatalf("expected viewer 403 on talosconfig, got %d", rrTCViewer.Code)
+		}
 		if rr := c.call(t, "POST", "k8s/clusters/"+talosCluster.ID+"/addons", map[string]any{"addon_name": "local-path-csi"}); rr.Code != http.StatusNotImplemented {
 			t.Fatalf("expected 501 for Talos k3s addon install, got %d", rr.Code)
 		}
