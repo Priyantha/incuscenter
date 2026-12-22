@@ -15,7 +15,7 @@ IncusCenter tracks and integrates the new API extensions, features, and operatio
 | 7 | **File information (instances & volumes)** | ✅ Built | `GET /api/v1/hosts/{id}/instances/{name}/files/info` & `GET /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/files/info` via `HEAD` |
 | 8 | **Storage volume snapshot state** (`storage_volume_snapshot_state`) | ✅ Built | `GET /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/snapshots/{snap}/state` |
 | 9 | **Loki tenant ID** (`logging_loki_tenant`) | ✅ Built | `POST /api/v1/hosts/{id}/logging/loki` (`logging.<name>.target.tenant`) |
-| 10 | **ML-DSA certificates** | ⏳ Go 1.27+ | Post-quantum ML-DSA PKCS#8 keys become active automatically once built with Go 1.27+ |
+| 10 | **ML-DSA certificates** | ✅ Enabled in CI (`Go 1.27`) | `.gitlab-ci.yml` builds all release binaries with `golang:1.27-alpine`; `HTTPConnector` loads PKCS#8 `"PRIVATE KEY"` ML-DSA client certs natively via `tls.X509KeyPair` |
 | 11 | **Snapshots of running VMs without a pause** | ✅ Native in Incus 7.8 | Automatically active for all IncusCenter VM snapshots on Incus 7.8 hosts |
 | 12 | **Discarding dirty bitmaps** (`instances_debug_repair_discard_bitmaps`) | ✅ Built | `POST /api/v1/hosts/{id}/instances/{name}/repair` (`discard-bitmaps`, `rebuild-config-volume`, `rebuild-nvram`) |
 | 13 | **IncusOS metrics (`incusos_*`)** | ✅ Built | Parsed from `/1.0/metrics` into `HostSnapshot.IncusOSMetrics` |

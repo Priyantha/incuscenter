@@ -5,7 +5,7 @@ stages:
   - deploy
 
 variables:
-  GO_VERSION: "1.26"
+  GO_VERSION: "1.27"
   NODE_VERSION: "22"
   CGO_ENABLED: "0"
 
