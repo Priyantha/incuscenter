@@ -30,6 +30,7 @@ import { ConsoleTab } from './ConsoleTab';
 import { MigrateModal } from './MigrateModal';
 import { GuestFilesTab } from './GuestFilesTab';
 import { InstanceHardwareModal } from './InstanceHardwareModal';
+import { InstanceFileTransferSection, InstanceRepairSection } from './HostPlatformSections';
 
 interface InstanceDetailProps {
   snapshot: HostSnapshot;
@@ -832,7 +833,10 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
       )}
 
       {tab === 'files' && (
-        <GuestFilesTab hostId={snapshot.host.id} project={inst.project} instanceName={inst.name} userRole={userRole} />
+        <>
+          <GuestFilesTab hostId={snapshot.host.id} project={inst.project} instanceName={inst.name} userRole={userRole} />
+          <InstanceFileTransferSection hostId={snapshot.host.id} project={inst.project} instanceName={inst.name} canOperate={canOperate} />
+        </>
       )}
 
       {tab === 'configure' && (
@@ -1573,6 +1577,9 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                 </button>
               </div>
             )}
+          </div>
+          <div className="lg:col-span-2">
+            <InstanceRepairSection hostId={snapshot.host.id} project={inst.project} instanceName={inst.name} canOperate={canOperate} />
           </div>
         </div>
       )}

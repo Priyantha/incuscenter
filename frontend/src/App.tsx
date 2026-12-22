@@ -895,6 +895,8 @@ export function App() {
           {route.kind === 'host' && activeHostSnap && (
             <HostDetail
               snapshot={activeHostSnap}
+              allSnapshots={snapshots}
+              userRole={user.role}
               canSync={user.role === 'admin' || user.role === 'operator'}
               onSync={async () => {
                 await api.syncHost(activeHostSnap.host.id);

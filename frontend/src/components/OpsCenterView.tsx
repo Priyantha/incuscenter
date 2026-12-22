@@ -11,7 +11,6 @@ import { VSphereEnterprisePanel } from './VSphereEnterprisePanel';
 import { V060EnterprisePanel } from './V060EnterprisePanel';
 import { V070CloudSuitePanel } from './V070CloudSuitePanel';
 import { V080ParityPanel } from './V080ParityPanel';
-import { Incus78Panel } from './Incus78Panel';
 import type { HostSnapshot, Role } from '../types';
 
 interface OpsCenterViewProps {
@@ -23,7 +22,7 @@ interface OpsCenterViewProps {
 export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRole, onRefreshTasks }) => {
   const isAdmin = userRole === 'admin';
   const canOperate = isAdmin || userRole === 'operator';
-  const [tab, setTab] = useState<'capacity' | 'governance' | 'vmware' | 'proxmox_tools' | 'ipam_overcommit' | 'vsphere_parity' | 'vsphere_enterprise' | 'v060_enterprise' | 'v070_cloud' | 'v080_parity' | 'incus_78' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
+  const [tab, setTab] = useState<'capacity' | 'governance' | 'vmware' | 'proxmox_tools' | 'ipam_overcommit' | 'vsphere_parity' | 'vsphere_enterprise' | 'v060_enterprise' | 'v070_cloud' | 'v080_parity' | 'drift' | 'catalog' | 'vapps' | 'health' | 'api' | 'smtp'>('capacity');
   const [drift, setDrift] = useState<Awaited<ReturnType<typeof api.complianceDrift>> | null>(null);
   const [blueprints, setBlueprints] = useState<Awaited<ReturnType<typeof api.selfServiceCatalog>>['blueprints']>([]);
   const [bpHostId, setBpHostId] = useState(snapshots[0]?.host.id || '');
@@ -100,15 +99,14 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
           {[
             { id: 'capacity', label: 'DRS & Capacity' },
             { id: 'vsphere_parity', label: 'Live DRS, Affinity & N+1 HA' },
-            { id: 'vsphere_enterprise', label: 'vLCM, Profiles, SPBM & vMotion' },
-            { id: 'v060_enterprise', label: 'Storage vMotion, HA, Resource Pools & SDRS' },
-            { id: 'v070_cloud', label: 'SDN VPCs, VCF Ops & Managed K8s' },
-            { id: 'v080_parity', label: 'Folders, HA plan & chargeback' },
-            { id: 'incus_78', label: 'Incus 7.8 Features' },
+            { id: 'vsphere_enterprise', label: 'Cluster Lifecycle & Policies' },
+            { id: 'v060_enterprise', label: 'Storage Mobility & Resource Pools' },
+            { id: 'v070_cloud', label: 'SDN VPCs, Capacity & Kubernetes' },
+            { id: 'v080_parity', label: 'Autonomous Ops & Schedulers' },
             { id: 'governance', label: 'Governance & Automation' },
             { id: 'proxmox_tools', label: 'Proxmox, ISO, Verify & NAT' },
             { id: 'ipam_overcommit', label: 'IPAM & Overcommit' },
-            { id: 'vmware', label: 'VMware ESXi Migrator' },
+            { id: 'vmware', label: 'ESXi Migrator' },
             { id: 'drift', label: 'Fleet Drift' },
             { id: 'catalog', label: 'Self-Service Catalog' },
             { id: 'vapps', label: `vApps (${vapps.length})` },
@@ -610,7 +608,6 @@ export const OpsCenterView: React.FC<OpsCenterViewProps> = ({ snapshots, userRol
       {tab === 'v060_enterprise' && <V060EnterprisePanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'v070_cloud' && <V070CloudSuitePanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'v080_parity' && <V080ParityPanel snapshots={snapshots} userRole={userRole} />}
-      {tab === 'incus_78' && <Incus78Panel snapshots={snapshots} userRole={userRole} />}
       {tab === 'proxmox_tools' && <ProxmoxAutomationPanel snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}
       {tab === 'ipam_overcommit' && <IPAMAndOvercommitPanel snapshots={snapshots} userRole={userRole} />}
       {tab === 'vmware' && <VMwareMigrateView snapshots={snapshots} userRole={userRole} onRefreshTasks={onRefreshTasks} />}

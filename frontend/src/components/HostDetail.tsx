@@ -17,7 +17,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime } from '../api';
-import type { HostSnapshot, IncusImage, Instance } from '../types';
+import type { HostSnapshot, IncusImage, Instance, Role } from '../types';
 import { MetricsCharts } from './MetricsCharts';
 import { CreateWorkloadModal } from './CreateWorkloadModal';
 import { ImportVMModal } from './ImportVMModal';
@@ -27,15 +27,24 @@ import { HostTrafficAndLACPPanel } from './HostTrafficAndLACPPanel';
 import { HostOSPanel } from './HostOSPanel';
 import { IncusOSPanel } from './IncusOSPanel';
 import { HardwareProfilesPanel } from './HardwareProfilesPanel';
+import {
+  HostCapabilitiesAndAdminSection,
+  HostRoutedNetworkSection,
+  HostVolumeFileToolsSection,
+  HostImageLibrarySyncSection,
+  HostProjectRestrictionsSection,
+} from './HostPlatformSections';
 
 interface HostDetailProps {
   snapshot: HostSnapshot;
+  allSnapshots?: HostSnapshot[];
+  userRole?: Role;
   canSync: boolean;
   onSync: () => void;
   onSelectInstance: (inst: Instance) => void;
 }
 
-export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSync, onSelectInstance }) => {
+export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots = [], userRole = 'viewer', canSync, onSync, onSelectInstance }) => {
   const [tab, setTab] = useState<'summary' | 'monitor' | 'workloads' | 'storage' | 'networks' | 'images' | 'projects' | 'host_os'>('summary');
   const [showCreateWorkload, setShowCreateWorkload] = useState(false);
   const [showImportVM, setShowImportVM] = useState(false);
@@ -557,6 +566,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
               </div>
             </div>
           )}
+          <HostCapabilitiesAndAdminSection hostId={host.id} userRole={userRole} />
         </div>
       )}
 
@@ -1105,6 +1115,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
               </table>
             </div>
             <StorageBucketsPanel hostId={host.id} pools={snapshot.storage_pools} canManage={canSync} />
+            <HostVolumeFileToolsSection hostId={host.id} defaultPool={snapshot.storage_pools[0]?.name || 'default'} canOperate={canSync} />
           </div>
         );
       })()}
@@ -1319,6 +1330,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             )}
           </div>
           <OVNAdvancedPanel hostId={host.id} networks={snapshot.networks} canManage={canSync} onSync={onSync} />
+          <HostRoutedNetworkSection hostId={host.id} canOperate={canSync} onCreated={onSync} />
           <HostTrafficAndLACPPanel snapshot={snapshot} canManage={canSync} onSync={onSync} />
         </div>
       )}
@@ -1423,6 +1435,12 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {tab === 'images' && (
+        <div className="mt-4">
+          <HostImageLibrarySyncSection hostId={host.id} allSnapshots={allSnapshots} canOperate={canSync} onUploaded={loadImages} />
         </div>
       )}
 
@@ -1548,7 +1566,8 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             )}
           </div>
         </div>
-        <div className="mt-4">
+        <div className="mt-4 space-y-4">
+          <HostProjectRestrictionsSection hostId={host.id} userRole={userRole} />
           <HardwareProfilesPanel hostId={host.id} isAdmin={canSync} onSync={onSync} />
         </div>
         </>
