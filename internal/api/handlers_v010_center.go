@@ -470,9 +470,16 @@ func (s *Server) executeAutonomousScheduler(ctx context.Context, actor *auth.Use
 		}
 		ok, reason, from, to := planComputeRebalance(loads)
 		if !ok {
-			return recordOutcome(nil, "no move needed: "+reason)
+			return recordOutcome(nil, "evaluated only (no move needed): "+reason)
 		}
-		return recordOutcome(nil, fmt.Sprintf("evaluated cluster rebalance: %s (%s -> %s)", reason, from, to))
+		evalMsg := fmt.Sprintf("evaluated only (no automatic migration executed): %s (%s -> %s)", reason, from, to)
+		_, _ = s.db.ExecContext(ctx, `
+			UPDATE autonomous_scheduler_policies
+			SET last_run_at = CURRENT_TIMESTAMP, last_status = 'evaluated_only', last_message = ?, consecutive_failures = 0
+			WHERE id = ?
+		`, evalMsg, p.ID)
+		s.authSvc.RecordAudit(ctx, actor, "scheduler.run", "scheduler", p.ID, "success", map[string]any{"kind": p.Kind, "status": "evaluated_only", "message": evalMsg})
+		return http.StatusOK, map[string]any{"id": p.ID, "kind": p.Kind, "status": "evaluated_only", "executed": false, "message": evalMsg}, nil
 
 	case "ha_restart":
 		if !p.FencingConfirmed {
@@ -481,6 +488,21 @@ func (s *Server) executeAutonomousScheduler(ctx context.Context, actor *auth.Use
 		conn, _, err := s.collector.GetConnector(ctx, p.HostID)
 		if err != nil {
 			return recordOutcome(fmt.Errorf("host connector: %w", err), "")
+		}
+		// Only restart stopped shared-storage workloads that belong to an actually OFFLINE cluster member.
+		// Never start intentionally stopped workloads sitting on Online members!
+		cms, err := conn.ListClusterMembers(ctx)
+		if err != nil {
+			return recordOutcome(fmt.Errorf("list cluster members: %w", err), "")
+		}
+		offlineMembers := map[string]bool{}
+		for _, m := range cms {
+			if !strings.EqualFold(m.Status, "Online") {
+				offlineMembers[m.ServerName] = true
+			}
+		}
+		if len(offlineMembers) == 0 {
+			return recordOutcome(nil, "no offline cluster members detected; 0 workloads restarted")
 		}
 		pools, err := conn.ListStoragePools(ctx)
 		if err != nil {
@@ -499,6 +521,10 @@ func (s *Server) executeAutonomousScheduler(ctx context.Context, actor *auth.Use
 			if !strings.EqualFold(inst.Status, "Stopped") {
 				continue
 			}
+			// Strictly require the instance's recorded member location to be an offline cluster member.
+			if inst.Location == "" || !offlineMembers[inst.Location] {
+				continue
+			}
 			if _, shared, _ := verifyInstanceSharedStorage(ctx, conn, poolDrivers, "default", inst.Name); !shared {
 				continue
 			}
@@ -513,7 +539,7 @@ func (s *Server) executeAutonomousScheduler(ctx context.Context, actor *auth.Use
 			}
 			restarted++
 		}
-		return recordOutcome(nil, fmt.Sprintf("verified shared-storage HA: restarted %d stopped shared-storage workload(s)", restarted))
+		return recordOutcome(nil, fmt.Sprintf("restarted %d stopped shared-storage workload(s) from %d offline member(s)", restarted, len(offlineMembers)))
 	}
 	return recordOutcome(fmt.Errorf("unsupported scheduler kind %q", p.Kind), "")
 }
@@ -688,6 +714,14 @@ func (s *Server) handleCreateOffHostBackupPolicy(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusBadRequest, "name, host_id, and instance_name are required")
 		return
 	}
+	if req.Encrypt {
+		writeError(w, http.StatusBadRequest, "off-host archive encryption is not yet supported on backup center policies; use /backup/export-encrypted for encrypted exports")
+		return
+	}
+	if req.VerifyRestore {
+		writeError(w, http.StatusBadRequest, "automated test-restore is managed via Backup Verification Policies (/api/v1/backups/verify/policies)")
+		return
+	}
 	switch req.TargetType {
 	case "local_dir", "nfs_path":
 		if err := validateOffHostDirPath(req.TargetPath); err != nil {
@@ -791,6 +825,15 @@ func (s *Server) executeOffHostBackupPolicy(ctx context.Context, actor *auth.Use
 	if err := os.MkdirAll(p.TargetPath, 0o750); err != nil {
 		return http.StatusInternalServerError, nil, fmt.Errorf("prepare target directory: %w", err)
 	}
+	// Resolve symlinks after MkdirAll and re-validate so a symlink inside an allowed directory
+	// cannot escape into /etc, /proc, /sys, /dev, /usr, /root, etc.
+	resolvedDir, err := filepath.EvalSymlinks(p.TargetPath)
+	if err != nil {
+		return http.StatusBadRequest, nil, fmt.Errorf("resolve target directory symlinks: %w", err)
+	}
+	if err := validateOffHostDirPath(resolvedDir); err != nil {
+		return http.StatusBadRequest, nil, fmt.Errorf("resolved symlink target rejected: %w", err)
+	}
 	conn, _, err := s.collector.GetConnector(ctx, p.HostID)
 	if err != nil {
 		return http.StatusBadGateway, nil, fmt.Errorf("host connector: %w", err)
@@ -821,7 +864,7 @@ func (s *Server) executeOffHostBackupPolicy(ctx context.Context, actor *auth.Use
 		}
 		return '_'
 	}, p.InstanceName)
-	artifactPath := filepath.Join(p.TargetPath, fmt.Sprintf("%s-%s.tar.gz", safeInst, time.Now().UTC().Format("20060102T150405.000000000")))
+	artifactPath := filepath.Join(resolvedDir, fmt.Sprintf("%s-%s.tar.gz", safeInst, time.Now().UTC().Format("20060102T150405.000000000")))
 	f, err := os.OpenFile(artifactPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
 	if err != nil {
 		_ = rc.Close()
@@ -837,10 +880,11 @@ func (s *Server) executeOffHostBackupPolicy(ctx context.Context, actor *auth.Use
 	}
 	sumHex := hex.EncodeToString(h.Sum(nil))
 	runID := fmt.Sprintf("brun-%d", time.Now().UTC().UnixNano())
+	// verified stays 0 because only the SHA-256 checksum was recorded, not a full test-restore.
 	_, _ = s.db.ExecContext(ctx, `
 		INSERT INTO offhost_backup_runs
 		(id, policy_id, host_id, project, instance_name, workload_kind, artifact_path, sha256, size_bytes, encrypted, verified, status, message)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 'success', 'archived with SHA-256 checksum')
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'success', 'archived with SHA-256 checksum (no test-restore run)')
 	`, runID, p.ID, p.HostID, p.Project, p.InstanceName, p.WorkloadKind, artifactPath, sumHex, sizeBytes)
 	_, _ = s.db.ExecContext(ctx, `UPDATE offhost_backup_policies SET last_run_at = CURRENT_TIMESTAMP, last_status = 'success' WHERE id = ?`, p.ID)
 

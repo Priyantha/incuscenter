@@ -31,16 +31,44 @@ func TestV010SchedulersAndUnifiedBackupCenter(t *testing.T) {
 	}
 
 	var (
-		mu              sync.Mutex
-		restoreCopyHdr  string
-		restoreCalls    int
-		syncedAliasHdr  string
+		mu             sync.Mutex
+		restoreCopyHdr string
+		restoreCalls   int
+		syncedAliasHdr string
+		haNode2Offline bool
+		startedByHA    []string
 	)
 	c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/1.0":
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"environment":{"server":"incus","server_version":"7.8"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/cluster/members":
+			mu.Lock()
+			off := haNode2Offline
+			mu.Unlock()
+			if off {
+				_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"server_name":"node1","status":"Online"},{"server_name":"node2","status":"Offline"}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"server_name":"node1","status":"Online"},{"server_name":"node2","status":"Online"}]}`))
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/storage-pools":
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"name":"ceph-pool","driver":"ceph"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/instances":
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"name":"intentional-stop","status":"Stopped","location":"node1","expanded_devices":{"root":{"type":"disk","path":"/","pool":"ceph-pool"}}},{"name":"failed-node-vm","status":"Stopped","location":"node2","expanded_devices":{"root":{"type":"disk","path":"/","pool":"ceph-pool"}}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/instances/intentional-stop":
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"name":"intentional-stop","status":"Stopped","location":"node1","expanded_devices":{"root":{"type":"disk","path":"/","pool":"ceph-pool"}}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/instances/failed-node-vm":
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"name":"failed-node-vm","status":"Stopped","location":"node2","expanded_devices":{"root":{"type":"disk","path":"/","pool":"ceph-pool"}}}}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/state"):
+			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if len(parts) >= 3 {
+				mu.Lock()
+				startedByHA = append(startedByHA, parts[2])
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"type":"async","status_code":100,"operation":"/1.0/operations/op-ha","metadata":{"id":"op-ha","status":"Running","status_code":103}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/1.0/instances/web-oci/backups":
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = w.Write([]byte(`{"type":"async","status_code":100,"operation":"/1.0/operations/op-bk","metadata":{"id":"op-bk","status":"Running","status_code":103}}`))
@@ -129,6 +157,43 @@ func TestV010SchedulersAndUnifiedBackupCenter(t *testing.T) {
 		}
 	})
 
+	// 2b. HA scheduler MUST NOT start intentionally stopped instances on Online members!
+	t.Run("HA_Scheduler_Only_Restarts_Offline_Member_Workloads", func(t *testing.T) {
+		rec := doReq(http.MethodPost, "/api/v1/ops/schedulers", []byte(`{
+			"name":"ha-watch","kind":"ha_restart","host_id":"target","interval_minutes":5,"fencing_confirmed":true
+		}`))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 creating ha_restart scheduler, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var created struct{ ID string `json:"id"` }
+		_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+		// All members Online -> MUST start 0 workloads!
+		rOnline := doReq(http.MethodPost, "/api/v1/ops/schedulers/"+created.ID+"/run", nil)
+		if rOnline.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rOnline.Code, rOnline.Body.String())
+		}
+		mu.Lock()
+		if len(startedByHA) != 0 {
+			t.Fatalf("HA scheduler must NOT start intentionally stopped workloads when all members are Online, started=%v", startedByHA)
+		}
+		haNode2Offline = true
+		mu.Unlock()
+
+		// node2 Offline -> MUST start ONLY failed-node-vm (node2), NEVER intentional-stop (node1)!
+		rOff := doReq(http.MethodPost, "/api/v1/ops/schedulers/"+created.ID+"/run", nil)
+		if rOff.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rOff.Code, rOff.Body.String())
+		}
+		mu.Lock()
+		gotStarted := append([]string(nil), startedByHA...)
+		haNode2Offline = false
+		mu.Unlock()
+		if len(gotStarted) != 1 || gotStarted[0] != "failed-node-vm" {
+			t.Fatalf("expected HA scheduler to restart ONLY failed-node-vm from offline node2, got %v", gotStarted)
+		}
+	})
+
 	// 3. Unified Backup & Restore Center: path guard, SSRF guard, retention pruning, SHA-256 restore-as-copy & tamper detection
 	t.Run("Unified_Backup_Center_Retention_And_Restore_Copy", func(t *testing.T) {
 		// Reject protected system directory
@@ -142,6 +207,18 @@ func TestV010SchedulersAndUnifiedBackupCenter(t *testing.T) {
 			"name":"bad-s3","host_id":"target","instance_name":"web-oci","target_type":"s3_compatible","target_path":"http://169.254.169.254/latest","s3_bucket":"b"
 		}`)); badS3.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 SSRF block for S3 metadata URL, got %d", badS3.Code)
+		}
+
+		// Reject unsupported encrypt / verify_restore flags honestly
+		if badEnc := doReq(http.MethodPost, "/api/v1/backups/center/policies", []byte(`{
+			"name":"bad-enc","host_id":"target","instance_name":"web-oci","target_type":"local_dir","target_path":"`+strings.ReplaceAll(t.TempDir(), `\`, `\\`)+`","encrypt":true
+		}`)); badEnc.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 rejecting unsupported encrypt flag, got %d", badEnc.Code)
+		}
+		if badVer := doReq(http.MethodPost, "/api/v1/backups/center/policies", []byte(`{
+			"name":"bad-ver","host_id":"target","instance_name":"web-oci","target_type":"local_dir","target_path":"`+strings.ReplaceAll(t.TempDir(), `\`, `\\`)+`","verify_restore":true
+		}`)); badVer.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 rejecting unsupported verify_restore flag, got %d", badVer.Code)
 		}
 
 		// Create real local_dir policy with retention_count=1
