@@ -477,6 +477,42 @@ func storageIsShared(driver string) bool {
 	}
 }
 
+// verifyInstanceSharedStorage queries Incus for the instance's actual root disk pool and verifies
+// that the pool's real storage driver is shared (never trusting client-supplied driver strings on execute).
+func verifyInstanceSharedStorage(ctx context.Context, conn incus.Connector, poolDrivers map[string]string, project, name string) (string, bool, string) {
+	inst, err := conn.GetInstance(ctx, project, name)
+	if err != nil || inst == nil {
+		return "", false, "cannot verify root storage pool from Incus (fail-closed)"
+	}
+	rootPool := ""
+	findRoot := func(devs map[string]map[string]string) string {
+		if r, ok := devs["root"]; ok && r["pool"] != "" {
+			return r["pool"]
+		}
+		for _, d := range devs {
+			if d["type"] == "disk" && d["path"] == "/" && d["pool"] != "" {
+				return d["pool"]
+			}
+		}
+		return ""
+	}
+	rootPool = findRoot(inst.ExpandedDevices)
+	if rootPool == "" {
+		rootPool = findRoot(inst.Devices)
+	}
+	if rootPool == "" {
+		return "", false, "root disk pool could not be determined from Incus instance config (fail-closed)"
+	}
+	realDriver, ok := poolDrivers[rootPool]
+	if !ok || strings.TrimSpace(realDriver) == "" {
+		return "", false, fmt.Sprintf("storage pool %q driver unknown on host (fail-closed)", rootPool)
+	}
+	if !storageIsShared(realDriver) {
+		return realDriver, false, fmt.Sprintf("verified Incus root pool %q uses local driver %q; refusing operation", rootPool, realDriver)
+	}
+	return realDriver, true, ""
+}
+
 func (s *Server) handleHARestartPlan(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	var req struct {
@@ -526,12 +562,21 @@ func (s *Server) handleHARestartPlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var conn incus.Connector
+	poolDrivers := map[string]string{}
 	if req.Execute {
 		var err error
 		conn, _, err = s.collector.GetConnector(r.Context(), req.HostID)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "host connector unavailable: "+err.Error())
 			return
+		}
+		pools, pErr := conn.ListStoragePools(r.Context())
+		if pErr != nil {
+			writeError(w, http.StatusBadGateway, "cannot verify storage pools from Incus: "+pErr.Error())
+			return
+		}
+		for _, p := range pools {
+			poolDrivers[p.Name] = p.Driver
 		}
 	}
 
@@ -540,19 +585,26 @@ func (s *Server) handleHARestartPlan(w http.ResponseWriter, r *http.Request) {
 	restarted := 0
 	var execErrors []string
 	for _, inst := range req.Instances {
-		if !storageIsShared(inst.Driver) {
-			out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "refused", Reason: "root pool is local; refusing restart rather than claiming shared-storage HA"})
-			continue
-		}
-		restartable++
-		if !req.Execute {
-			out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "eligible", Reason: "root pool is shared; a restart on another member is possible"})
-			continue
-		}
 		proj := inst.Project
 		if proj == "" {
 			proj = "default"
 		}
+		if !req.Execute {
+			if !storageIsShared(inst.Driver) {
+				out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "refused", Reason: "root pool is local; refusing restart rather than claiming shared-storage HA"})
+				continue
+			}
+			restartable++
+			out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "eligible", Reason: "root pool is shared; a restart on another member is possible"})
+			continue
+		}
+		// Server-side verification: ignore client-supplied driver and verify actual root pool driver via Incus.
+		realDriver, isShared, denyReason := verifyInstanceSharedStorage(r.Context(), conn, poolDrivers, proj, inst.Name)
+		if !isShared {
+			out = append(out, decision{Name: inst.Name, Driver: realDriver, Action: "refused", Reason: denyReason})
+			continue
+		}
+		restartable++
 		if strings.TrimSpace(req.TargetMember) != "" {
 			if hc, ok := conn.(*incus.HTTPConnector); ok {
 				migOp, mErr := hc.MigrateInstanceIntraCluster(r.Context(), proj, inst.Name, strings.TrimSpace(req.TargetMember), inst.Name, "", false, false)
@@ -670,8 +722,21 @@ func (s *Server) handleComputeDRSTick(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	loads := make([]computeHostLoad, 0, len(req.Hosts))
-	for _, h := range req.Hosts {
-		loads = append(loads, computeHostLoad{Name: h.Name, MemKnown: h.MemKnown, MemPct: h.MemPct})
+	if len(req.Hosts) > 0 {
+		for _, h := range req.Hosts {
+			loads = append(loads, computeHostLoad{Name: h.Name, MemKnown: h.MemKnown, MemPct: h.MemPct})
+		}
+	} else {
+		// Read real host memory metrics from collector snapshots instead of requiring client-submitted values.
+		snaps, _ := s.collector.GetAllSnapshots(r.Context())
+		for _, snap := range snaps {
+			if snap.Resources != nil && snap.Resources.Memory.Total > 0 {
+				pct := float64(snap.Resources.Memory.Used) * 100.0 / float64(snap.Resources.Memory.Total)
+				loads = append(loads, computeHostLoad{Name: snap.Host.Name, MemKnown: true, MemPct: pct})
+			} else {
+				loads = append(loads, computeHostLoad{Name: snap.Host.Name, MemKnown: false})
+			}
+		}
 	}
 	ok, reason, from, to := planComputeRebalance(loads)
 	if !req.Execute || !ok {
@@ -767,6 +832,7 @@ func (s *Server) handleMaintenancePlan(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	var hc *incus.HTTPConnector
+	poolDrivers := map[string]string{}
 	if req.Execute {
 		if strings.TrimSpace(req.HostID) == "" || strings.TrimSpace(req.TargetMember) == "" {
 			writeError(w, http.StatusBadRequest, "host_id and target_member are required when execute=true")
@@ -776,22 +842,35 @@ func (s *Server) handleMaintenancePlan(w http.ResponseWriter, r *http.Request) {
 		if hc == nil {
 			return
 		}
+		pools, pErr := hc.ListStoragePools(r.Context())
+		if pErr != nil {
+			writeError(w, http.StatusBadGateway, "cannot verify storage pools from Incus: "+pErr.Error())
+			return
+		}
+		for _, p := range pools {
+			poolDrivers[p.Name] = p.Driver
+		}
 	}
 	out := []row{}
 	migrated := 0
 	var execErrors []string
 	for _, inst := range req.Instances {
-		if !storageIsShared(inst.Driver) {
-			out = append(out, row{inst.Name, inst.Driver, "blocked", "local root disk cannot be moved by a maintenance evacuate"})
-			continue
-		}
-		if !req.Execute {
-			out = append(out, row{inst.Name, inst.Driver, "migrate", "use the storage migration path; do not call cluster evacuate for this disk"})
-			continue
-		}
 		proj := inst.Project
 		if proj == "" {
 			proj = "default"
+		}
+		if !req.Execute {
+			if !storageIsShared(inst.Driver) {
+				out = append(out, row{inst.Name, inst.Driver, "blocked", "local root disk cannot be moved by a maintenance evacuate"})
+				continue
+			}
+			out = append(out, row{inst.Name, inst.Driver, "migrate", "use the storage migration path; do not call cluster evacuate for this disk"})
+			continue
+		}
+		realDriver, isShared, denyReason := verifyInstanceSharedStorage(r.Context(), hc, poolDrivers, proj, inst.Name)
+		if !isShared {
+			out = append(out, row{inst.Name, realDriver, "blocked", denyReason})
+			continue
 		}
 		op, err := hc.MigrateInstanceIntraCluster(r.Context(), proj, inst.Name, strings.TrimSpace(req.TargetMember), inst.Name, "", true, false)
 		if err != nil {

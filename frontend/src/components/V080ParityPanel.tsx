@@ -35,6 +35,12 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
   const [drsExecute, setDrsExecute] = useState(false);
   const [autoOutput, setAutoOutput] = useState('');
 
+  const resolveRootDriver = (snap: HostSnapshot | undefined, inst: NonNullable<HostSnapshot['instances']>[number]): string => {
+    const rootPool = inst.expanded_devices?.root?.pool || inst.devices?.root?.pool || '';
+    const pool = (snap?.storage_pools || []).find((p) => p.name === rootPool);
+    return pool?.driver || 'unknown';
+  };
+
   const load = async () => {
     try {
       const r = await reqJSON<{ folders: Array<{ id: string; name: string; location: string }> }>('/api/v1/inventory/folders');
@@ -77,7 +83,7 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
                   setErr(''); setMsg('');
                   try {
                     const snap = snapshots.find((s) => s.host.id === selectedHost);
-                    const instances = (snap?.instances || []).map((i) => ({ name: i.name, driver: 'ceph', project: i.project || 'default' }));
+                    const instances = (snap?.instances || []).map((i) => ({ name: i.name, driver: resolveRootDriver(snap, i), project: i.project || 'default' }));
                     const r = await reqJSON<Record<string, unknown>>('/api/v1/ops/ha/restart-plan', {
                       method: 'POST',
                       body: JSON.stringify({
@@ -110,7 +116,7 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
                   setErr(''); setMsg('');
                   try {
                     const snap = snapshots.find((s) => s.host.id === selectedHost);
-                    const instances = (snap?.instances || []).filter((i) => i.status === 'Running').map((i) => ({ name: i.name, driver: 'ceph', project: i.project || 'default' }));
+                    const instances = (snap?.instances || []).filter((i) => i.status === 'Running').map((i) => ({ name: i.name, driver: resolveRootDriver(snap, i), project: i.project || 'default' }));
                     const r = await reqJSON<Record<string, unknown>>('/api/v1/ops/maintenance/plan', {
                       method: 'POST',
                       body: JSON.stringify({
@@ -141,8 +147,6 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
                 onClick={async () => {
                   setErr(''); setMsg('');
                   try {
-                    const snap = snapshots.find((s) => s.host.id === selectedHost);
-                    const hosts = (snap?.cluster_members || []).map((m, idx) => ({ name: m.server_name, mem_known: true, mem_pct: idx === 0 ? 80 : 20 }));
                     const r = await reqJSON<Record<string, unknown>>('/api/v1/ops/compute-drs/tick', {
                       method: 'POST',
                       body: JSON.stringify({
@@ -150,7 +154,6 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
                         instance_name: drsInstance.trim(),
                         execute: drsExecute,
                         cooldown_sec: 900,
-                        hosts: hosts.length >= 2 ? hosts : [{ name: 'node1', mem_known: true, mem_pct: 80 }, { name: 'node2', mem_known: true, mem_pct: 20 }],
                       }),
                     });
                     setAutoOutput(JSON.stringify(r, null, 2));

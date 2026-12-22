@@ -25,11 +25,142 @@ const (
 )
 
 func (s *Server) registerV010Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/images/library/status", s.authSvc.RequireRole(auth.RoleViewer, s.handleImageLibrarySyncStatus))
 	mux.HandleFunc("POST /api/v1/images/library/sync", s.authSvc.RequireRole(auth.RoleOperator, s.handleSyncImageLibrary))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/storage-pools/{pool}/volumes/custom/import-backup", s.authSvc.RequireRole(auth.RoleOperator, s.handleImportVolumeBackupArchive))
-	// Instance hardware stays minimum-role viewer on mux and enforces HasObjectRole(RoleOperator)
-	// so scoped per-project/per-host operators can edit hardware on their granted instances.
+	// Instance hardware stays minimum-role viewer on mux and enforces HasObjectRole(RoleOperator) for PUT
+	// so scoped per-project/per-host operators can inspect and edit hardware on their granted instances.
+	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/hardware", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetInstanceHardware))
 	mux.HandleFunc("PUT /api/v1/hosts/{id}/instances/{name}/hardware", s.authSvc.RequireRole(auth.RoleViewer, s.handleUpdateInstanceHardware))
+}
+
+// handleImageLibrarySyncStatus compares registered golden image aliases against images present on each online host.
+func (s *Server) handleImageLibrarySyncStatus(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(`SELECT alias, fingerprint, source_host_id, description FROM image_library_aliases ORDER BY alias`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+	type aliasRow struct {
+		Alias        string
+		Fingerprint  string
+		SourceHostID string
+		Description  string
+	}
+	var aliases []aliasRow
+	for rows.Next() {
+		var a aliasRow
+		if rows.Scan(&a.Alias, &a.Fingerprint, &a.SourceHostID, &a.Description) == nil {
+			aliases = append(aliases, a)
+		}
+	}
+	snaps, _ := s.collector.GetAllSnapshots(r.Context())
+	hostImages := map[string]map[string]bool{}
+	hostNames := map[string]string{}
+	hostUnreachable := map[string]bool{}
+	for _, snap := range snaps {
+		hostNames[snap.Host.ID] = snap.Host.Name
+		set := map[string]bool{}
+		conn, _, cErr := s.collector.GetConnector(r.Context(), snap.Host.ID)
+		if cErr != nil {
+			hostUnreachable[snap.Host.ID] = true
+			hostImages[snap.Host.ID] = set
+			continue
+		}
+		imgs, iErr := conn.ListImages(r.Context(), "default")
+		if iErr != nil {
+			hostUnreachable[snap.Host.ID] = true
+			hostImages[snap.Host.ID] = set
+			continue
+		}
+		for _, img := range imgs {
+			if img.Fingerprint != "" {
+				set[img.Fingerprint] = true
+			}
+			for _, al := range img.Aliases {
+				if al.Name != "" {
+					set["alias:"+al.Name] = true
+				}
+			}
+		}
+		hostImages[snap.Host.ID] = set
+	}
+	type hostPresence struct {
+		HostID   string `json:"host_id"`
+		HostName string `json:"host_name"`
+		Status   string `json:"status"` // "synced", "missing", or "unreachable"
+	}
+	type aliasStatus struct {
+		Alias        string         `json:"alias"`
+		Fingerprint  string         `json:"fingerprint"`
+		SourceHostID string         `json:"source_host_id"`
+		Description  string         `json:"description"`
+		Hosts        []hostPresence `json:"hosts"`
+	}
+	out := make([]aliasStatus, 0, len(aliases))
+	for _, a := range aliases {
+		entry := aliasStatus{
+			Alias: a.Alias, Fingerprint: a.Fingerprint, SourceHostID: a.SourceHostID, Description: a.Description,
+		}
+		for _, snap := range snaps {
+			st := "missing"
+			if hostUnreachable[snap.Host.ID] {
+				st = "unreachable"
+			} else if set := hostImages[snap.Host.ID]; set[a.Fingerprint] || set["alias:"+a.Alias] {
+				st = "synced"
+			}
+			entry.Hosts = append(entry.Hosts, hostPresence{HostID: snap.Host.ID, HostName: hostNames[snap.Host.ID], Status: st})
+		}
+		out = append(out, entry)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"aliases": out})
+}
+
+// handleGetInstanceHardware inspects current virtual hardware devices and CPU/UEFI/boot config from Incus.
+func (s *Server) handleGetInstanceHardware(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	name := r.PathValue("name")
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	if project == "" {
+		project = "default"
+	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleViewer) {
+		writeError(w, http.StatusForbidden, "viewer role required on this host/project")
+		return
+	}
+	hc := s.getHTTPConnector(w, r, hostID)
+	if hc == nil {
+		return
+	}
+	inst, err := hc.GetInstance(r.Context(), project, name)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	hwConfig := map[string]string{}
+	for _, k := range []string{"limits.cpu", "limits.cpu.nodes", "limits.cpu.allowance", "limits.cpu.priority", "security.secureboot", "security.csm", "boot.autostart"} {
+		if v, ok := inst.Config[k]; ok {
+			hwConfig[k] = v
+		} else if v, ok := inst.ExpandedConfig[k]; ok {
+			hwConfig[k] = v
+		}
+	}
+	hwDevices := map[string]map[string]string{}
+	for k, d := range inst.Devices {
+		switch d["type"] {
+		case "gpu", "pci", "usb", "tpm":
+			hwDevices[k] = d
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"instance": name,
+		"project":  project,
+		"type":     inst.Type,
+		"config":   hwConfig,
+		"devices":  hwDevices,
+	})
 }
 
 func copyInstanceDirectoryRecursive(
@@ -396,7 +527,8 @@ func (s *Server) handleUpdateInstanceHardware(w http.ResponseWriter, r *http.Req
 			VendorID  string `json:"vendorid"`
 			ProductID string `json:"productid"`
 		} `json:"usb,omitempty"`
-		EnableTPM *bool `json:"enable_tpm,omitempty"`
+		EnableTPM     *bool    `json:"enable_tpm,omitempty"`
+		RemoveDevices []string `json:"remove_devices,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -497,7 +629,7 @@ func (s *Server) handleUpdateInstanceHardware(w http.ResponseWriter, r *http.Req
 	if req.EnableTPM != nil && *req.EnableTPM {
 		devices["vtpm"] = map[string]string{"type": "tpm", "path": "/dev/tpm0"}
 	}
-	if len(cfg) == 0 && len(devices) == 0 {
+	if len(cfg) == 0 && len(devices) == 0 && len(req.RemoveDevices) == 0 {
 		writeError(w, http.StatusBadRequest, "no hardware config or device changes provided")
 		return
 	}
@@ -506,7 +638,7 @@ func (s *Server) handleUpdateInstanceHardware(w http.ResponseWriter, r *http.Req
 	if hc == nil {
 		return
 	}
-	op, err := hc.PatchInstanceHardware(r.Context(), req.Project, name, cfg, devices)
+	op, err := hc.PatchInstanceHardware(r.Context(), req.Project, name, cfg, devices, req.RemoveDevices)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "update instance hardware failed: "+err.Error())
 		return
@@ -518,13 +650,15 @@ func (s *Server) handleUpdateInstanceHardware(w http.ResponseWriter, r *http.Req
 		}
 	}
 	s.authSvc.RecordAudit(r.Context(), actor, "instance.hardware.update", "instance", hostID+"/"+req.Project+"/"+name, "success", map[string]any{
-		"config_keys": len(cfg),
-		"devices":     len(devices),
+		"config_keys":     len(cfg),
+		"devices":         len(devices),
+		"removed_devices": req.RemoveDevices,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":   "updated",
-		"instance": name,
-		"config":   cfg,
-		"devices":  devices,
+		"status":          "updated",
+		"instance":        name,
+		"config":          cfg,
+		"devices":         devices,
+		"removed_devices": req.RemoveDevices,
 	})
 }

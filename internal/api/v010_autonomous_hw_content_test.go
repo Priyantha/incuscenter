@@ -35,6 +35,16 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"environment":{"server":"incus","server_version":"7.8"}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/1.0/cluster/members":
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"server_name":"node1","status":"Online"},{"server_name":"node2","status":"Online"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/storage-pools":
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"name":"ceph-pool","driver":"ceph"},{"name":"local-zfs","driver":"zfs"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/instances/db-shared":
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"name":"db-shared","type":"virtual-machine","status":"Stopped","expanded_devices":{"root":{"type":"disk","path":"/","pool":"ceph-pool"}}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/instances/app-shared":
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"name":"app-shared","type":"virtual-machine","status":"Running","expanded_devices":{"root":{"type":"disk","path":"/","pool":"ceph-pool"}}}}`))
+		case r.Method == http.MethodGet && (r.URL.Path == "/1.0/instances/web-local" || r.URL.Path == "/1.0/instances/app-local"):
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"name":"web-local","type":"virtual-machine","status":"Stopped","expanded_devices":{"root":{"type":"disk","path":"/","pool":"local-zfs"}}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/1.0/instances/vm-gpu":
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"name":"vm-gpu","type":"virtual-machine","status":"Stopped","config":{"limits.cpu":"0-3","security.secureboot":"false"},"devices":{"gpu0":{"type":"gpu","pci":"0000:01:00.0","gputype":"sriov"}}}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/1.0/networks":
 			target := r.URL.Query().Get("target")
 			mu.Lock()
@@ -205,11 +215,12 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		}
 	})
 
-	// 1b. Autonomous HA restart with fencing_confirmed=true restarts ONLY shared workload, refuses local zfs
+	// 1b. Autonomous HA restart with fencing_confirmed=true verifies real Incus storage driver:
+	// even if caller lies and sends driver="ceph" for web-local, server-side check sees local-zfs and REFUSES it!
 	t.Run("HA_Restart_Executes_Shared_Only", func(t *testing.T) {
 		rec := doReq(opCookie, http.MethodPost, "/api/v1/ops/ha/restart-plan", []byte(`{
 			"failed_host_id":"node1","host_id":"`+hostID+`","execute":true,"fencing_confirmed":true,
-			"instances":[{"name":"db-shared","driver":"ceph"},{"name":"web-local","driver":"zfs"}]
+			"instances":[{"name":"db-shared","driver":"ceph"},{"name":"web-local","driver":"ceph"}]
 		}`))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -220,20 +231,21 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 			Restarted   int  `json:"restarted"`
 			Decisions   []struct {
 				Name   string `json:"name"`
+				Driver string `json:"driver"`
 				Action string `json:"action"`
 			} `json:"decisions"`
 		}
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		if !out.Executed || out.Restarted != 1 || len(out.Decisions) != 2 || out.Decisions[0].Action != "restarted" || out.Decisions[1].Action != "refused" {
-			t.Fatalf("unexpected HA restart output: %+v", out)
+		if !out.Executed || out.Restarted != 1 || len(out.Decisions) != 2 || out.Decisions[0].Action != "restarted" || out.Decisions[1].Action != "refused" || out.Decisions[1].Driver != "zfs" {
+			t.Fatalf("expected server-side verification to refuse spoofed web-local (zfs), got: %+v", out)
 		}
 	})
 
-	// 2. Autonomous Maintenance migration migrates shared workload and blocks local
+	// 2. Autonomous Maintenance migration verifies real Incus storage driver (blocks spoofed app-local)
 	t.Run("Maintenance_Autonomous_Live_Migrate", func(t *testing.T) {
 		rec := doReq(opCookie, http.MethodPost, "/api/v1/ops/maintenance/plan", []byte(`{
 			"host_id":"`+hostID+`","member":"node1","target_member":"node2","execute":true,
-			"instances":[{"name":"app-shared","driver":"ceph"},{"name":"app-local","driver":"dir"}]
+			"instances":[{"name":"app-shared","driver":"ceph"},{"name":"app-local","driver":"ceph"}]
 		}`))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -341,6 +353,10 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		if !strings.Contains(gotHdr, "alias=ubuntu-gold") || !strings.Contains(gotHdr, "description=Golden+Ubuntu+24.04") {
 			t.Fatalf("expected X-Incus-aliases header with alias and description, got %q", gotHdr)
 		}
+		recDrift := doReq(viewerCookie, http.MethodGet, "/api/v1/images/library/status", nil)
+		if recDrift.Code != http.StatusOK || !strings.Contains(recDrift.Body.String(), `"ubuntu-gold"`) {
+			t.Fatalf("expected 200 with ubuntu-gold drift status, got %d: %s", recDrift.Code, recDrift.Body.String())
+		}
 	})
 
 	// 7. Custom storage volume backup import
@@ -389,6 +405,25 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		}
 		if pciDev, ok := devs["pci0"].(map[string]any); !ok || pciDev["pci.rebar"] != "true" {
 			t.Fatalf("expected pci0 with pci.rebar=true, got %+v", devs["pci0"])
+		}
+
+		// GET hardware inspects attached devices
+		recGet := doReq(opCookie, http.MethodGet, "/api/v1/hosts/"+hostID+"/instances/vm-gpu/hardware", nil)
+		if recGet.Code != http.StatusOK || !strings.Contains(recGet.Body.String(), `"gpu0"`) {
+			t.Fatalf("expected GET hardware to list gpu0, got %d: %s", recGet.Code, recGet.Body.String())
+		}
+
+		// Detach gpu0 via remove_devices sends null in PATCH devices map
+		recDel := doReq(opCookie, http.MethodPut, "/api/v1/hosts/"+hostID+"/instances/vm-gpu/hardware", []byte(`{"remove_devices":["gpu0"]}`))
+		if recDel.Code != http.StatusOK {
+			t.Fatalf("expected 200 on hardware detach, got %d: %s", recDel.Code, recDel.Body.String())
+		}
+		mu.Lock()
+		delDevs, _ := hwPatchPayload["devices"].(map[string]any)
+		mu.Unlock()
+		val, exists := delDevs["gpu0"]
+		if !exists || val != nil {
+			t.Fatalf("expected gpu0: null in PATCH payload for detach, got exists=%v val=%v", exists, val)
 		}
 	})
 }

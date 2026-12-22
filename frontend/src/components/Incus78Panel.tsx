@@ -68,9 +68,11 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
     usb_vendor: '', usb_product: '',
     enable_tpm: false,
   });
+  const [currentHw, setCurrentHw] = useState<{ config: Record<string, string>; devices: Record<string, Record<string, string>> } | null>(null);
 
   // Content Library Multi-Host Sync (v0.10)
   const [syncForm, setSyncForm] = useState({ alias: '', fingerprint: '', target_host_ids: [] as string[], public: false });
+  const [libraryDrift, setLibraryDrift] = useState<Array<{ alias: string; fingerprint: string; hosts: Array<{ host_id: string; host_name: string; status: string }> }>>([]);
 
   // Custom Volume Backup Import (v0.10)
   const [volImportForm, setVolImportForm] = useState({ pool: 'default', name: '' });
@@ -516,6 +518,19 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
                 <button
                   disabled={!hwForm.instance}
                   onClick={async () => {
+                    setErr('');
+                    try {
+                      const r = await req78<{ config: Record<string, string>; devices: Record<string, Record<string, string>> }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(hwForm.instance)}/hardware?project=${encodeURIComponent(hwForm.project)}`);
+                      setCurrentHw(r);
+                    } catch (e) { setCurrentHw(null); setErr(e instanceof Error ? e.message : 'Load hardware failed'); }
+                  }}
+                  className="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  Inspect Current Hardware
+                </button>
+                <button
+                  disabled={!hwForm.instance}
+                  onClick={async () => {
                     setErr(''); setMsg('');
                     const body: Record<string, unknown> = { project: hwForm.project };
                     if (hwForm.limits_cpu.trim()) body.limits_cpu = hwForm.limits_cpu.trim();
@@ -538,6 +553,41 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
                   Apply Hardware Patch
                 </button>
               </div>
+              {currentHw && (
+                <div className="border-t border-slate-200 dark:border-slate-800 pt-2 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    Attached Hardware Devices ({Object.keys(currentHw.devices || {}).length})
+                  </div>
+                  {Object.keys(currentHw.devices || {}).length === 0 ? (
+                    <div className="text-[11px] text-slate-400">No GPU, PCI, USB, or vTPM devices attached.</div>
+                  ) : (
+                    <div className="space-y-1">
+                      {Object.entries(currentHw.devices).map(([devName, spec]) => (
+                        <div key={devName} className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-50 dark:bg-slate-800 font-mono text-[11px]">
+                          <span><strong>{devName}</strong> ({spec.type}) {spec.pci || spec.address || spec.vendorid || ''}</span>
+                          <button
+                            onClick={async () => {
+                              setErr(''); setMsg('');
+                              try {
+                                await req78(`/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(hwForm.instance)}/hardware`, {
+                                  method: 'PUT',
+                                  body: JSON.stringify({ project: hwForm.project, remove_devices: [devName] }),
+                                });
+                                setMsg(`Detached device "${devName}" from "${hwForm.instance}".`);
+                                const r = await req78<{ config: Record<string, string>; devices: Record<string, Record<string, string>> }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(hwForm.instance)}/hardware?project=${encodeURIComponent(hwForm.project)}`);
+                                setCurrentHw(r);
+                              } catch (e) { setErr(e instanceof Error ? e.message : 'Detach failed'); }
+                            }}
+                            className="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-sans font-semibold cursor-pointer"
+                          >
+                            Detach
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="text-slate-400">Operator role required.</div>
@@ -570,28 +620,56 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
                   </label>
                 ))}
               </div>
-              <button
-                disabled={(!syncForm.alias && !syncForm.fingerprint) || syncForm.target_host_ids.length === 0}
-                onClick={async () => {
-                  setErr(''); setMsg('');
-                  try {
-                    const r = await req78<{ bytes: number; results: Array<{ host_id: string; status: string }> }>('/api/v1/images/library/sync', {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        alias: syncForm.alias.trim(),
-                        fingerprint: syncForm.fingerprint.trim(),
-                        source_host_id: hostId,
-                        target_host_ids: syncForm.target_host_ids,
-                        public: syncForm.public,
-                      }),
-                    });
-                    setMsg(`Synced golden image (${r.bytes} bytes) to ${r.results.length} target host(s).`);
-                  } catch (e) { setErr(e instanceof Error ? e.message : 'Image sync failed'); }
-                }}
-                className="px-3 py-1.5 rounded bg-slate-800 text-white font-semibold cursor-pointer disabled:opacity-40"
-              >
-                Sync Golden Image to Selected Hosts
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  disabled={(!syncForm.alias && !syncForm.fingerprint) || syncForm.target_host_ids.length === 0}
+                  onClick={async () => {
+                    setErr(''); setMsg('');
+                    try {
+                      const r = await req78<{ bytes: number; results: Array<{ host_id: string; status: string }> }>('/api/v1/images/library/sync', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          alias: syncForm.alias.trim(),
+                          fingerprint: syncForm.fingerprint.trim(),
+                          source_host_id: hostId,
+                          target_host_ids: syncForm.target_host_ids,
+                          public: syncForm.public,
+                        }),
+                      });
+                      setMsg(`Synced golden image (${r.bytes} bytes) to ${r.results.length} target host(s).`);
+                    } catch (e) { setErr(e instanceof Error ? e.message : 'Image sync failed'); }
+                  }}
+                  className="px-3 py-1.5 rounded bg-slate-800 text-white font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  Sync Golden Image to Selected Hosts
+                </button>
+                <button
+                  onClick={async () => {
+                    setErr('');
+                    try {
+                      const r = await req78<{ aliases: Array<{ alias: string; fingerprint: string; hosts: Array<{ host_id: string; host_name: string; status: string }> }> }>('/api/v1/images/library/status');
+                      setLibraryDrift(r.aliases || []);
+                    } catch (e) { setErr(e instanceof Error ? e.message : 'Drift check failed'); }
+                  }}
+                  className="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer"
+                >
+                  Check Sync Drift
+                </button>
+              </div>
+              {libraryDrift.length > 0 && (
+                <div className="space-y-1 text-[11px]">
+                  {libraryDrift.map((a) => (
+                    <div key={a.alias} className="px-2 py-1 rounded bg-slate-50 dark:bg-slate-800 flex flex-wrap items-center gap-2">
+                      <strong className="font-mono">{a.alias}</strong>
+                      {(a.hosts || []).map((h) => (
+                        <span key={h.host_id} className={`px-1.5 py-0.5 rounded font-mono ${h.status === 'synced' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                          {h.host_name}: {h.status}
+                        </span>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="border-t border-slate-200 dark:border-slate-800 pt-2.5 grid grid-cols-3 gap-2">
                 <input placeholder="Target pool (default)" value={volImportForm.pool} onChange={(e) => setVolImportForm({ ...volImportForm, pool: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />

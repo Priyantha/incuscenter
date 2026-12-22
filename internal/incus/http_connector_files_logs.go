@@ -650,8 +650,8 @@ func (c *HTTPConnector) WriteVolumeEntry(ctx context.Context, project, pool, vol
 	return nil
 }
 
-// PatchInstanceHardware merges device and config patches into an instance via PATCH /1.0/instances/{name}.
-func (c *HTTPConnector) PatchInstanceHardware(ctx context.Context, project, name string, config map[string]string, devices map[string]map[string]string) (*Operation, error) {
+// PatchInstanceHardware merges device/config patches and removes listed devices via PATCH /1.0/instances/{name}.
+func (c *HTTPConnector) PatchInstanceHardware(ctx context.Context, project, name string, config map[string]string, devices map[string]map[string]string, removeDevices []string) (*Operation, error) {
 	if project == "" {
 		project = "default"
 	}
@@ -660,8 +660,20 @@ func (c *HTTPConnector) PatchInstanceHardware(ctx context.Context, project, name
 	if len(config) > 0 {
 		body["config"] = config
 	}
-	if len(devices) > 0 {
-		body["devices"] = devices
+	if len(devices) > 0 || len(removeDevices) > 0 {
+		devPatch := map[string]any{}
+		for k, v := range devices {
+			devPatch[k] = v
+		}
+		for _, rem := range removeDevices {
+			rem = strings.TrimSpace(rem)
+			if rem != "" {
+				devPatch[rem] = nil
+			}
+		}
+		if len(devPatch) > 0 {
+			body["devices"] = devPatch
+		}
 	}
 	_, op, err := c.doJSON(ctx, http.MethodPatch, p, body, "", nil)
 	return op, err
