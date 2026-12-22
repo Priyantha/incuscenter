@@ -256,6 +256,21 @@ func migratePostgres(conn *sql.DB) error {
 			return fmt.Errorf("record postgres migration 9: %w", err)
 		}
 	}
+	if !applied[10] {
+		pgDDL := TranslateSchemaToPostgres(migration0010SQL)
+		for _, stmt := range splitSQLStatements(pgDDL) {
+			if _, err := conn.Exec(stmt); err != nil {
+				preview := stmt
+				if len(preview) > 120 {
+					preview = preview[:120] + "..."
+				}
+				return fmt.Errorf("exec postgres migration 10 (%s): %w", preview, err)
+			}
+		}
+		if _, err := conn.Exec("INSERT INTO schema_migrations (version,name) VALUES (?,?)", 10, "0010_v0_10_schedulers_and_backup_center"); err != nil {
+			return fmt.Errorf("record postgres migration 10: %w", err)
+		}
+	}
 	return nil
 }
 

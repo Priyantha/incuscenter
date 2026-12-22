@@ -32,6 +32,7 @@ func (s *Server) registerV010Routes(mux *http.ServeMux) {
 	// so scoped per-project/per-host operators can inspect and edit hardware on their granted instances.
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/hardware", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetInstanceHardware))
 	mux.HandleFunc("PUT /api/v1/hosts/{id}/instances/{name}/hardware", s.authSvc.RequireRole(auth.RoleViewer, s.handleUpdateInstanceHardware))
+	s.registerV010CenterRoutes(mux)
 }
 
 // handleImageLibrarySyncStatus compares registered golden image aliases against images present on each online host.

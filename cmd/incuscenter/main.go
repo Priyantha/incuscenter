@@ -186,6 +186,7 @@ func main() {
 		go apiSrv.ReconcileInterruptedTasks(ctx)
 		apiSrv.StartContinuousDRS(ctx)
 		apiSrv.StartStorageDRS(ctx)
+		apiSrv.StartV010AutonomousSchedulers(ctx)
 		go notifEng.Start(ctx)
 		go apiSrv.BillingEngine().Start(ctx, col.GetAllSnapshots)
 		go apiSrv.FederationEngine().Start(ctx, apiSrv.BuildLocalManifest)

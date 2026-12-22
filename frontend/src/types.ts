@@ -87,6 +87,18 @@ export interface HostResources {
   memory: { used: number; total: number };
   storage: { total: number };
   network: { total: number };
+  gpu?: {
+    total: number;
+    cards?: Array<{ driver?: string; vendor?: string; product?: string; pci_address: string }>;
+  };
+  pci?: {
+    total: number;
+    devices?: Array<{ driver?: string; vendor?: string; product?: string; pci_address: string; iommu_group: number }>;
+  };
+  usb?: {
+    total: number;
+    devices?: Array<{ vendor?: string; vendor_id: string; product?: string; product_id: string; bus_address: number }>;
+  };
 }
 
 export interface ConfigOrigin {

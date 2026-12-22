@@ -29,6 +29,7 @@ import { SnapshotsTab } from './SnapshotsTab';
 import { ConsoleTab } from './ConsoleTab';
 import { MigrateModal } from './MigrateModal';
 import { GuestFilesTab } from './GuestFilesTab';
+import { InstanceHardwareModal } from './InstanceHardwareModal';
 
 interface InstanceDetailProps {
   snapshot: HostSnapshot;
@@ -58,6 +59,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [confirmForce, setConfirmForce] = useState(false);
   const [showMigrate, setShowMigrate] = useState(false);
+  const [showHardware, setShowHardware] = useState(false);
   const [diskDevName, setDiskDevName] = useState('data');
   const [diskPool, setDiskPool] = useState(snapshot.storage_pools[0]?.name || '');
   const [diskVol, setDiskVol] = useState('');
@@ -579,6 +581,14 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-teal-300 bg-teal-50 hover:bg-teal-100 disabled:opacity-40 text-teal-800 cursor-pointer"
             >
               <ArrowRightLeft className="w-3.5 h-3.5" /> Migrate
+            </button>
+            <button
+              disabled={!canOperate || busy}
+              onClick={() => setShowHardware(true)}
+              title="Edit GPU/SR-IOV/MIG, PCI+IOMMU/ReBAR, USB, vTPM, UEFI, and CPU topology"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 cursor-pointer"
+            >
+              <Cpu className="w-3.5 h-3.5" /> Edit Hardware
             </button>
             <button
               disabled={!canOperate || busy}
@@ -1581,6 +1591,14 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
             });
             onRefresh();
           }}
+        />
+      )}
+      {showHardware && (
+        <InstanceHardwareModal
+          snapshot={snapshot}
+          instance={inst}
+          onClose={() => setShowHardware(false)}
+          onUpdated={() => onRefresh()}
         />
       )}
     </div>

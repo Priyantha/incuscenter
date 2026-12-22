@@ -1259,7 +1259,77 @@ var schemaMigrations = []SchemaMigration{
 			return nil
 		},
 	},
+	{
+		Version: 10,
+		Name:    "0010_v0_10_schedulers_and_backup_center",
+		Apply: func(conn *sql.DB) error {
+			if _, err := conn.Exec(migration0010SQL); err != nil {
+				return fmt.Errorf("migration 0010: %w", err)
+			}
+			return nil
+		},
+	},
 }
+
+const migration0010SQL = `
+CREATE TABLE IF NOT EXISTS autonomous_scheduler_policies (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	host_id TEXT NOT NULL,
+	target_host_ids_json TEXT NOT NULL DEFAULT '[]',
+	alias TEXT NOT NULL DEFAULT '',
+	interval_minutes INTEGER NOT NULL DEFAULT 60,
+	maintenance_window TEXT NOT NULL DEFAULT '',
+	max_failures INTEGER NOT NULL DEFAULT 3,
+	consecutive_failures INTEGER NOT NULL DEFAULT 0,
+	circuit_open INTEGER NOT NULL DEFAULT 0,
+	fencing_confirmed INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_run_at DATETIME,
+	last_status TEXT NOT NULL DEFAULT 'never',
+	last_message TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS offhost_backup_policies (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	workload_kind TEXT NOT NULL DEFAULT 'container',
+	target_type TEXT NOT NULL DEFAULT 'local_dir',
+	target_path TEXT NOT NULL,
+	s3_bucket TEXT NOT NULL DEFAULT '',
+	s3_prefix TEXT NOT NULL DEFAULT '',
+	interval_hours INTEGER NOT NULL DEFAULT 24,
+	retention_count INTEGER NOT NULL DEFAULT 7,
+	encrypt INTEGER NOT NULL DEFAULT 0,
+	verify_restore INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_run_at DATETIME,
+	last_status TEXT NOT NULL DEFAULT 'never',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS offhost_backup_runs (
+	id TEXT PRIMARY KEY,
+	policy_id TEXT NOT NULL,
+	host_id TEXT NOT NULL,
+	project TEXT NOT NULL DEFAULT 'default',
+	instance_name TEXT NOT NULL,
+	workload_kind TEXT NOT NULL DEFAULT 'container',
+	artifact_path TEXT NOT NULL DEFAULT '',
+	sha256 TEXT NOT NULL DEFAULT '',
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	encrypted INTEGER NOT NULL DEFAULT 0,
+	verified INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'running',
+	message TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`
 
 const migration0008SQL = `
 CREATE TABLE IF NOT EXISTS sdn_l7_load_balancers (

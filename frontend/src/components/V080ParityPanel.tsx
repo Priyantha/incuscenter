@@ -34,6 +34,12 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
   const [drsInstance, setDrsInstance] = useState('');
   const [drsExecute, setDrsExecute] = useState(false);
   const [autoOutput, setAutoOutput] = useState('');
+  const [schedulers, setSchedulers] = useState<Array<{
+    id: string; name: string; kind: string; host_id: string; interval_minutes: number;
+    maintenance_window: string; max_failures: number; consecutive_failures: number;
+    circuit_open: boolean; last_status: string; last_message: string;
+  }>>([]);
+  const [newSched, setNewSched] = useState({ name: '', kind: 'compute_drs', alias: '', interval_minutes: 60, maintenance_window: '02:00-05:00', max_failures: 3, fencing_confirmed: false });
 
   const resolveRootDriver = (snap: HostSnapshot | undefined, inst: NonNullable<HostSnapshot['instances']>[number]): string => {
     const rootPool = inst.expanded_devices?.root?.pool || inst.devices?.root?.pool || '';
@@ -45,6 +51,8 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
     try {
       const r = await reqJSON<{ folders: Array<{ id: string; name: string; location: string }> }>('/api/v1/inventory/folders');
       setFolders(r.folders || []);
+      const s = await reqJSON<{ schedulers: typeof schedulers }>('/api/v1/ops/schedulers');
+      setSchedulers(s.schedulers || []);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Load failed');
     }
@@ -168,6 +176,79 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
           {autoOutput && <pre className="p-2 rounded bg-slate-950 text-emerald-300 text-[11px] max-h-40 overflow-auto">{autoOutput}</pre>}
         </section>
       )}
+
+      {/* Opt-In Background Schedulers (Maintenance Windows & Circuit Breakers) */}
+      <section className="rounded border border-slate-200 dark:border-slate-700 p-3 space-y-2.5 text-xs">
+        <h3 className="font-bold">Opt-In Background Schedulers (Maintenance Windows & Circuit Breakers)</h3>
+        {canOperate && (
+          <div className="grid grid-cols-2 md:grid-cols-6 gap-2">
+            <input placeholder="Schedule name" value={newSched.name} onChange={(e) => setNewSched({ ...newSched, name: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent" />
+            <select value={newSched.kind} onChange={(e) => setNewSched({ ...newSched, kind: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent">
+              <option value="compute_drs">compute_drs</option>
+              <option value="ha_restart">ha_restart</option>
+              <option value="image_sync">image_sync</option>
+            </select>
+            <input placeholder="Window UTC (02:00-05:00)" value={newSched.maintenance_window} onChange={(e) => setNewSched({ ...newSched, maintenance_window: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent font-mono" />
+            <input type="number" min={1} value={newSched.interval_minutes} onChange={(e) => setNewSched({ ...newSched, interval_minutes: Number(e.target.value) || 60 })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent" title="Interval (minutes)" />
+            <input placeholder="Image alias (for image_sync)" value={newSched.alias} onChange={(e) => setNewSched({ ...newSched, alias: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent" />
+            <button
+              disabled={!newSched.name || !selectedHost}
+              onClick={async () => {
+                setErr(''); setMsg('');
+                try {
+                  const targetIDs = snapshots.filter((s) => s.host.id !== selectedHost).map((s) => s.host.id);
+                  await reqJSON('/api/v1/ops/schedulers', {
+                    method: 'POST',
+                    body: JSON.stringify({ ...newSched, host_id: selectedHost, target_host_ids: targetIDs }),
+                  });
+                  setNewSched({ ...newSched, name: '' });
+                  setMsg('Background scheduler created.');
+                  await load();
+                } catch (ex) { setErr(ex instanceof Error ? ex.message : 'Create failed'); }
+              }}
+              className="px-3 py-1 rounded bg-[#087363] text-white font-semibold cursor-pointer disabled:opacity-40"
+            >
+              Add Schedule
+            </button>
+          </div>
+        )}
+        <div className="space-y-1">
+          {schedulers.map((sc) => (
+            <div key={sc.id} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-50 dark:bg-slate-800">
+              <span>
+                <strong>{sc.name}</strong> · <span className="font-mono">{sc.kind}</span> · every {sc.interval_minutes}m
+                {sc.maintenance_window ? ` · window ${sc.maintenance_window} UTC` : ' · always'}
+                {' · '}status: <strong>{sc.circuit_open ? 'CIRCUIT OPEN' : sc.last_status}</strong>
+                {sc.last_message ? ` (${sc.last_message})` : ''}
+              </span>
+              {canOperate && (
+                <span className="space-x-1.5">
+                  <button onClick={async () => {
+                    setErr(''); setMsg('');
+                    try {
+                      const r = await reqJSON<{ status: string; message: string }>(`/api/v1/ops/schedulers/${encodeURIComponent(sc.id)}/run?force=true`, { method: 'POST' });
+                      setMsg(`${sc.name}: ${r.status} — ${r.message}`);
+                      await load();
+                    } catch (ex) { setErr(ex instanceof Error ? ex.message : 'Run failed'); await load(); }
+                  }} className="px-2 py-0.5 rounded bg-slate-800 text-white cursor-pointer">Run</button>
+                  {sc.circuit_open && (
+                    <button onClick={async () => {
+                      await reqJSON(`/api/v1/ops/schedulers/${encodeURIComponent(sc.id)}/reset-circuit`, { method: 'POST' });
+                      setMsg(`Circuit reset for ${sc.name}.`);
+                      await load();
+                    }} className="px-2 py-0.5 rounded bg-amber-600 text-white cursor-pointer">Reset Circuit</button>
+                  )}
+                  <button onClick={async () => {
+                    await reqJSON(`/api/v1/ops/schedulers/${encodeURIComponent(sc.id)}`, { method: 'DELETE' });
+                    await load();
+                  }} className="px-2 py-0.5 rounded border border-red-300 text-red-700 cursor-pointer">Delete</button>
+                </span>
+              )}
+            </div>
+          ))}
+          {schedulers.length === 0 && <div className="text-slate-400">No background schedulers configured.</div>}
+        </div>
+      </section>
 
       <section className="rounded border border-slate-200 dark:border-slate-700 p-3 space-y-2">
         <h3 className="font-bold">Inventory folders</h3>
