@@ -52,6 +52,9 @@ func (s *Server) registerIncus78Routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/hosts/{id}/projects/{name}/restrictions-78", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateProject78Restrictions))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/files/info", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetInstanceFileInfo))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/files/copy", s.authSvc.RequireRole(auth.RoleOperator, s.handleCopyInstanceFile))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/files/info", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetVolumeFileInfo))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/files/copy", s.authSvc.RequireRole(auth.RoleOperator, s.handleCopyVolumeFile))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/images/upload", s.authSvc.RequireRole(auth.RoleOperator, s.handleUploadImageWithAliases))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/debug/locks", s.authSvc.RequireRole(auth.RoleAdmin, s.handleGetHostDebugLocks))
 }
 
@@ -492,4 +495,165 @@ func (s *Server) handleGetHostDebugLocks(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"host_id": hostID, "locks": locks})
+}
+
+func (s *Server) handleGetVolumeFileInfo(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("id")
+	pool := r.PathValue("pool")
+	volType := r.PathValue("type")
+	volume := r.PathValue("volume")
+	project := r.URL.Query().Get("project")
+	if project == "" {
+		project = "default"
+	}
+	filePath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if filePath == "" || !strings.HasPrefix(filePath, "/") {
+		writeError(w, http.StatusBadRequest, "absolute path query parameter is required")
+		return
+	}
+	hc := s.getHTTPConnector(w, r, hostID)
+	if hc == nil {
+		return
+	}
+	info, err := hc.GetVolumeFileInfo(r.Context(), project, pool, volType, volume, filePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleCopyVolumeFile(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	srcHostID := r.PathValue("id")
+	srcPool := r.PathValue("pool")
+	srcType := r.PathValue("type")
+	srcVol := r.PathValue("volume")
+	var req struct {
+		SourceProject string `json:"source_project"`
+		SourcePath    string `json:"source_path"`
+		TargetHostID  string `json:"target_host_id"`
+		TargetProject string `json:"target_project"`
+		TargetPool    string `json:"target_pool"`
+		TargetType    string `json:"target_type"`
+		TargetVolume  string `json:"target_volume"`
+		TargetPath    string `json:"target_path"`
+		Mode          string `json:"mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.SourceProject == "" {
+		req.SourceProject = "default"
+	}
+	if req.TargetHostID == "" {
+		req.TargetHostID = srcHostID
+	}
+	if req.TargetProject == "" {
+		req.TargetProject = req.SourceProject
+	}
+	if req.TargetPool == "" {
+		req.TargetPool = srcPool
+	}
+	if req.TargetType == "" {
+		req.TargetType = srcType
+	}
+	req.SourcePath = strings.TrimSpace(req.SourcePath)
+	req.TargetVolume = strings.TrimSpace(req.TargetVolume)
+	req.TargetPath = strings.TrimSpace(req.TargetPath)
+	if !strings.HasPrefix(req.SourcePath, "/") || !strings.HasPrefix(req.TargetPath, "/") || req.TargetVolume == "" {
+		writeError(w, http.StatusBadRequest, "absolute source_path, target_path, and target_volume are required")
+		return
+	}
+	srcHC := s.getHTTPConnector(w, r, srcHostID)
+	if srcHC == nil {
+		return
+	}
+	dstHC := s.getHTTPConnector(w, r, req.TargetHostID)
+	if dstHC == nil {
+		return
+	}
+	if info, iErr := srcHC.GetVolumeFileInfo(r.Context(), req.SourceProject, srcPool, srcType, srcVol, req.SourcePath); iErr == nil && info != nil && info.Size > maxInstanceFileCopyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("source volume file size (%d bytes) exceeds %d byte copy limit", info.Size, maxInstanceFileCopyBytes))
+		return
+	}
+	data, tooLarge, err := srcHC.ReadVolumeFileBounded(r.Context(), req.SourceProject, srcPool, srcType, srcVol, req.SourcePath, maxInstanceFileCopyBytes)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "read source volume file failed: "+err.Error())
+		return
+	}
+	if tooLarge {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("source volume file exceeds %d byte copy limit; copy aborted without writing", maxInstanceFileCopyBytes))
+		return
+	}
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = "0644"
+	}
+	if err := dstHC.WriteVolumeFile(r.Context(), req.TargetProject, req.TargetPool, req.TargetType, req.TargetVolume, req.TargetPath, data, mode); err != nil {
+		writeError(w, http.StatusBadGateway, "write target volume file failed: "+err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "storage.volume.file.copy", "volume", srcHostID+"/"+srcPool+"/"+srcVol, "success", map[string]any{
+		"source_path":   req.SourcePath,
+		"target_host":   req.TargetHostID,
+		"target_pool":   req.TargetPool,
+		"target_volume": req.TargetVolume,
+		"target_path":   req.TargetPath,
+		"bytes":         len(data),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "copied",
+		"bytes":         len(data),
+		"source_volume": srcVol,
+		"target_volume": req.TargetVolume,
+		"target_path":   req.TargetPath,
+	})
+}
+
+func (s *Server) handleUploadImageWithAliases(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	hostID := r.PathValue("id")
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	if project == "" {
+		project = "default"
+	}
+	aliasName := strings.TrimSpace(r.URL.Query().Get("alias"))
+	aliasDesc := strings.TrimSpace(r.URL.Query().Get("alias_description"))
+	public := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("public")), "true") || r.URL.Query().Get("public") == "1"
+
+	hc := s.getHTTPConnector(w, r, hostID)
+	if hc == nil {
+		return
+	}
+	var aliases []incus.ImageAliasSpec
+	if aliasName != "" {
+		aliases = append(aliases, incus.ImageAliasSpec{Name: aliasName, Description: aliasDesc})
+	}
+	ct := r.Header.Get("Content-Type")
+	op, err := hc.UploadImageWithAliases(r.Context(), project, aliases, public, ct, r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "image upload failed: "+err.Error())
+		return
+	}
+	if op != nil && op.ID != "" {
+		if _, wErr := hc.WaitOperation(r.Context(), op.ID); wErr != nil {
+			writeError(w, http.StatusBadGateway, "image upload operation failed: "+wErr.Error())
+			return
+		}
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "image.upload", "host", hostID, "success", map[string]any{
+		"project":           project,
+		"alias":             aliasName,
+		"alias_description": aliasDesc,
+		"public":            public,
+	})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"status":            "uploaded",
+		"project":           project,
+		"alias":             aliasName,
+		"alias_description": aliasDesc,
+		"public":            public,
+	})
 }

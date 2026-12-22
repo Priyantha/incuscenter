@@ -11,15 +11,15 @@ IncusCenter tracks and integrates the new API extensions, features, and operatio
 | 3 | **Access control for sensitive config keys** (`authorization_view_sensitive`) | ✅ Built | Redacts `cloud-init.*`, `environment.*`, `systemd.credential.*`, `systemd.credential-binary.*`, `user.*` for read-only viewers |
 | 4 | **Importing a backup as a copy** (`backup_import_copy`) | ✅ Built | Sends `X-Incus-copy: true` automatically on test-restore and optionally via `?copy=true` on backup import |
 | 5 | **Migration & network peering in restricted projects** | ✅ Built | `PUT /api/v1/hosts/{id}/projects/{name}/restrictions-78` (`restricted.migrations.servers`, `restricted.networks.peers`) |
-| 6 | **Copying files between instances** | ✅ Built | `POST /api/v1/hosts/{id}/instances/{name}/files/copy` (same-host, cross-host & cross-project, audited) |
-| 7 | **File information** | ✅ Built | `GET /api/v1/hosts/{id}/instances/{name}/files/info?path=...` via `HEAD /1.0/instances/{name}/files` |
+| 6 | **Copying files between instances & volumes** | ✅ Built | `POST /api/v1/hosts/{id}/instances/{name}/files/copy` & `POST /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/files/copy` (same-host, cross-host & cross-project, fail-closed `413` > 16 MiB) |
+| 7 | **File information (instances & volumes)** | ✅ Built | `GET /api/v1/hosts/{id}/instances/{name}/files/info` & `GET /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/files/info` via `HEAD` |
 | 8 | **Storage volume snapshot state** (`storage_volume_snapshot_state`) | ✅ Built | `GET /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/snapshots/{snap}/state` |
 | 9 | **Loki tenant ID** (`logging_loki_tenant`) | ✅ Built | `POST /api/v1/hosts/{id}/logging/loki` (`logging.<name>.target.tenant`) |
 | 10 | **ML-DSA certificates** | ⏳ Go 1.27+ | Post-quantum ML-DSA PKCS#8 keys become active automatically once built with Go 1.27+ |
 | 11 | **Snapshots of running VMs without a pause** | ✅ Native in Incus 7.8 | Automatically active for all IncusCenter VM snapshots on Incus 7.8 hosts |
 | 12 | **Discarding dirty bitmaps** (`instances_debug_repair_discard_bitmaps`) | ✅ Built | `POST /api/v1/hosts/{id}/instances/{name}/repair` (`discard-bitmaps`, `rebuild-config-volume`, `rebuild-nvram`) |
 | 13 | **IncusOS metrics (`incusos_*`)** | ✅ Built | Parsed from `/1.0/metrics` into `HostSnapshot.IncusOSMetrics` |
-| 14 | **Image alias descriptions on upload** (`image_import_alias_description`) | 📋 Tracked | Detected in `GET /api/v1/hosts/{id}/capabilities/7.8`; upload header support tracked for follow-up |
+| 14 | **Image alias descriptions on upload** (`image_import_alias_description`) | ✅ Built | `POST /api/v1/hosts/{id}/images/upload?alias=...&alias_description=...` sends URL-encoded `X-Incus-aliases` header |
 | 15 | **Line-based progress reporting (`INCUS_PROGRESS=line`)** | ℹ️ CLI-only | Client CLI environment variable; IncusCenter uses native async operation WebSockets |
 
 ## Additional Incus 7.8 Improvements Covered

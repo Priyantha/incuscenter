@@ -52,6 +52,12 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
   // Restricted project 7.8 options (admin)
   const [projForm, setProjForm] = useState({ project: '', restricted_migrations_servers: '', restricted_networks_peers: '', description: '' });
 
+  // Volume File Info & Copy (#6, #7) + Image Upload with Alias Description (#14)
+  const [volFileForm, setVolFileForm] = useState({ pool: 'default', volume: '', path: '/data/config', target_volume: '', target_path: '/data/config.bak' });
+  const [volFileResult, setVolFileResult] = useState<Record<string, unknown> | null>(null);
+  const [imgUploadForm, setImgUploadForm] = useState({ alias: '', alias_description: '', public: false });
+  const [imgFile, setImgFile] = useState<File | null>(null);
+
   // Debug locks (admin)
   const [debugLocks, setDebugLocks] = useState('');
 
@@ -335,6 +341,102 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
             </div>
           </div>
         )}
+
+        {/* Custom Volume File Info & Copy (#6 & #7) */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-2.5 text-xs">
+          <h4 className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+            <Copy className="w-3.5 h-3.5 text-teal-600" /> Custom Volume File Info & Copy (Incus 7.8)
+          </h4>
+          {canOperate ? (
+            <div className="space-y-2">
+              <div className="grid grid-cols-3 gap-2">
+                <input placeholder="Pool (default)" value={volFileForm.pool} onChange={(e) => setVolFileForm({ ...volFileForm, pool: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="Source volume" value={volFileForm.volume} onChange={(e) => setVolFileForm({ ...volFileForm, volume: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="Source path" value={volFileForm.path} onChange={(e) => setVolFileForm({ ...volFileForm, path: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                <input placeholder="Target volume" value={volFileForm.target_volume} onChange={(e) => setVolFileForm({ ...volFileForm, target_volume: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="Target path" value={volFileForm.target_path} onChange={(e) => setVolFileForm({ ...volFileForm, target_path: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                <div className="flex gap-1.5">
+                  <button
+                    disabled={!volFileForm.volume}
+                    onClick={async () => {
+                      setErr('');
+                      try {
+                        const r = await req78<Record<string, unknown>>(`/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(volFileForm.pool)}/volumes/custom/${encodeURIComponent(volFileForm.volume)}/files/info?path=${encodeURIComponent(volFileForm.path)}`);
+                        setVolFileResult(r);
+                      } catch (e) { setVolFileResult(null); setErr(e instanceof Error ? e.message : 'Volume file info failed'); }
+                    }}
+                    className="flex-1 px-2 py-1 rounded bg-slate-800 text-white font-semibold cursor-pointer disabled:opacity-40"
+                  >
+                    Info
+                  </button>
+                  <button
+                    disabled={!volFileForm.volume || !volFileForm.target_volume}
+                    onClick={async () => {
+                      setErr(''); setMsg('');
+                      try {
+                        const r = await req78<{ bytes: number }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(volFileForm.pool)}/volumes/custom/${encodeURIComponent(volFileForm.volume)}/files/copy`, {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            source_path: volFileForm.path,
+                            target_pool: volFileForm.pool,
+                            target_volume: volFileForm.target_volume,
+                            target_path: volFileForm.target_path,
+                          }),
+                        });
+                        setMsg(`Copied ${r.bytes} bytes to volume ${volFileForm.target_volume}:${volFileForm.target_path}.`);
+                      } catch (e) { setErr(e instanceof Error ? e.message : 'Volume file copy failed'); }
+                    }}
+                    className="flex-1 px-2 py-1 rounded bg-[#087363] text-white font-semibold cursor-pointer disabled:opacity-40"
+                  >
+                    Copy
+                  </button>
+                </div>
+              </div>
+              {volFileResult && <pre className="p-2 rounded bg-slate-950 text-emerald-300 text-[11px] overflow-x-auto">{JSON.stringify(volFileResult, null, 2)}</pre>}
+            </div>
+          ) : (
+            <div className="text-slate-400">Operator role required.</div>
+          )}
+        </div>
+
+        {/* Image Upload with Alias Description (#14) */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-2.5 text-xs">
+          <h4 className="font-bold text-slate-900 dark:text-slate-100">Image Upload with Alias Description (`image_import_alias_description`)</h4>
+          {canOperate ? (
+            <div className="grid grid-cols-2 gap-2">
+              <input placeholder="Alias name (e.g. ubuntu-gold)" value={imgUploadForm.alias} onChange={(e) => setImgUploadForm({ ...imgUploadForm, alias: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+              <input placeholder="Alias description" value={imgUploadForm.alias_description} onChange={(e) => setImgUploadForm({ ...imgUploadForm, alias_description: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+              <input type="file" onChange={(e) => setImgFile(e.target.files?.[0] || null)} className="text-[11px]" />
+              <button
+                disabled={!imgFile}
+                onClick={async () => {
+                  if (!imgFile) return;
+                  setErr(''); setMsg('');
+                  try {
+                    const q = new URLSearchParams();
+                    if (imgUploadForm.alias) q.set('alias', imgUploadForm.alias);
+                    if (imgUploadForm.alias_description) q.set('alias_description', imgUploadForm.alias_description);
+                    if (imgUploadForm.public) q.set('public', 'true');
+                    const res = await fetch(`/api/v1/hosts/${encodeURIComponent(hostId)}/images/upload?${q.toString()}`, {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: { 'Content-Type': 'application/octet-stream' },
+                      body: imgFile,
+                    });
+                    const d = await res.json().catch(() => ({}));
+                    if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+                    setMsg(`Uploaded image with alias "${imgUploadForm.alias || '(none)'}" and description.`);
+                  } catch (e) { setErr(e instanceof Error ? e.message : 'Image upload failed'); }
+                }}
+                className="px-3 py-1.5 rounded bg-[#087363] text-white font-semibold cursor-pointer disabled:opacity-40"
+              >
+                Upload Image
+              </button>
+            </div>
+          ) : (
+            <div className="text-slate-400">Operator role required.</div>
+          )}
+        </div>
       </div>
     </div>
   );

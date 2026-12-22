@@ -360,3 +360,180 @@ func (c *HTTPConnector) ReadInstanceFileBounded(ctx context.Context, project, na
 	}
 	return data, false, nil
 }
+
+// GetVolumeFileInfo performs a HEAD request on /1.0/storage-pools/{pool}/volumes/{type}/{volume}/files
+// to inspect metadata (type, UID, GID, mode, size) without downloading file contents (Incus 7.8 #7).
+func (c *HTTPConnector) GetVolumeFileInfo(ctx context.Context, project, pool, volType, volume, filePath string) (*InstanceFileInfo, error) {
+	if project == "" {
+		project = "default"
+	}
+	if volType == "" {
+		volType = "custom"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/%s/%s/files?project=%s&path=%s",
+		url.PathEscape(pool), url.PathEscape(volType), url.PathEscape(volume),
+		url.QueryEscape(project), url.QueryEscape(filePath))
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.baseURL+p, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("volume file info HTTP %d", resp.StatusCode)
+	}
+	fileType := resp.Header.Get("X-Incus-type")
+	if fileType == "" {
+		fileType = resp.Header.Get("X-LXD-type")
+	}
+	uid := resp.Header.Get("X-Incus-uid")
+	if uid == "" {
+		uid = resp.Header.Get("X-LXD-uid")
+	}
+	gid := resp.Header.Get("X-Incus-gid")
+	if gid == "" {
+		gid = resp.Header.Get("X-LXD-gid")
+	}
+	mode := resp.Header.Get("X-Incus-mode")
+	if mode == "" {
+		mode = resp.Header.Get("X-LXD-mode")
+	}
+	return &InstanceFileInfo{
+		Path: filePath,
+		Type: fileType,
+		UID:  uid,
+		GID:  gid,
+		Mode: mode,
+		Size: resp.ContentLength,
+	}, nil
+}
+
+// ReadVolumeFileBounded reads a file from a custom storage volume up to maxBytes.
+// Returns (nil, true, nil) if the file exceeds maxBytes so callers fail closed (HTTP 413).
+func (c *HTTPConnector) ReadVolumeFileBounded(ctx context.Context, project, pool, volType, volume, filePath string, maxBytes int64) ([]byte, bool, error) {
+	if project == "" {
+		project = "default"
+	}
+	if volType == "" {
+		volType = "custom"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/%s/%s/files?project=%s&path=%s",
+		url.PathEscape(pool), url.PathEscape(volType), url.PathEscape(volume),
+		url.QueryEscape(project), url.QueryEscape(filePath))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+p, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, false, fmt.Errorf("incus read volume file HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, true, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, true, nil
+	}
+	return data, false, nil
+}
+
+// WriteVolumeFile writes a file into a custom storage volume via POST /1.0/storage-pools/{pool}/volumes/{type}/{volume}/files.
+func (c *HTTPConnector) WriteVolumeFile(ctx context.Context, project, pool, volType, volume, filePath string, data []byte, mode string) error {
+	if project == "" {
+		project = "default"
+	}
+	if volType == "" {
+		volType = "custom"
+	}
+	if mode == "" {
+		mode = "0644"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/%s/%s/files?project=%s&path=%s",
+		url.PathEscape(pool), url.PathEscape(volType), url.PathEscape(volume),
+		url.QueryEscape(project), url.QueryEscape(filePath))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, strings.NewReader(string(data)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Incus-type", "file")
+	req.Header.Set("X-Incus-mode", mode)
+	req.Header.Set("X-Incus-write", "overwrite")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("incus write volume file HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// ImageAliasSpec represents an alias name and optional description for Incus 7.8 image_import_alias_description.
+type ImageAliasSpec struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// UploadImageWithAliases uploads an image archive to POST /1.0/images with Incus 7.8
+// X-Incus-aliases header carrying URL-encoded alias and description pairs.
+func (c *HTTPConnector) UploadImageWithAliases(ctx context.Context, project string, aliases []ImageAliasSpec, public bool, contentType string, body io.Reader) (*Operation, error) {
+	if project == "" {
+		project = "default"
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	p := "/1.0/images?project=" + url.QueryEscape(project)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	if public {
+		req.Header.Set("X-Incus-public", "1")
+	}
+	if len(aliases) > 0 {
+		vals := url.Values{}
+		for _, a := range aliases {
+			name := strings.TrimSpace(a.Name)
+			if name == "" {
+				continue
+			}
+			vals.Add("alias", name)
+			vals.Add("description", strings.TrimSpace(a.Description))
+		}
+		if encoded := vals.Encode(); encoded != "" {
+			req.Header.Set("X-Incus-aliases", encoded)
+		}
+	}
+	longClient := &http.Client{Transport: c.client.Transport, Timeout: 0}
+	resp, err := longClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("incus upload image HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var env struct {
+		Metadata Operation `json:"metadata"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&env)
+	return &env.Metadata, nil
+}

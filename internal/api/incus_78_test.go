@@ -25,6 +25,7 @@ func TestIncus78Day1Support(t *testing.T) {
 		projPatchMethod   string
 		projPatchHasDesc  bool
 		fileWriteCount    int
+		imageAliasesHdr   string
 		createdVMCfg      map[string]any
 	)
 
@@ -105,6 +106,12 @@ func TestIncus78Day1Support(t *testing.T) {
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("X-Incus-type", "file")
 			_, _ = w.Write([]byte("127.0.0.1 localhost\n"))
+		case r.Method == http.MethodPost && r.URL.Path == "/1.0/images":
+			mu.Lock()
+			imageAliasesHdr = r.Header.Get("X-Incus-aliases")
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"type":"async","status_code":100,"operation":"/1.0/operations/op-img","metadata":{"id":"op-img","status":"Running","status_code":103}}`))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files"):
 			mu.Lock()
 			fileWriteCount++
@@ -323,4 +330,51 @@ func TestIncus78Day1Support(t *testing.T) {
 	if rrLocks.Code != http.StatusOK || !strings.Contains(rrLocks.Body.String(), `"locks":"[]\n"`) {
 		t.Fatalf("debug locks failed: %d %s", rrLocks.Code, rrLocks.Body.String())
 	}
+
+	// 13. Custom Storage Volume File Info (#7) & File Copy (#6) + 413 oversized guard.
+	rrVolInfo := c.call(t, "GET", "hosts/target/storage-pools/default/volumes/custom/vol1/files/info?path=/data/app.conf", nil)
+	if rrVolInfo.Code != http.StatusOK || !strings.Contains(rrVolInfo.Body.String(), `"mode":"0644"`) {
+		t.Fatalf("volume file info failed: %d %s", rrVolInfo.Code, rrVolInfo.Body.String())
+	}
+	vVolInfoReq := httptest.NewRequest(http.MethodGet, "/api/v1/hosts/target/storage-pools/default/volumes/custom/vol1/files/info?path=/data/app.conf", nil)
+	vVolInfoReq.AddCookie(viewerCookie)
+	vVolInfoRec := httptest.NewRecorder()
+	c.h.ServeHTTP(vVolInfoRec, vVolInfoReq)
+	if vVolInfoRec.Code != http.StatusForbidden {
+		t.Fatalf("expected viewer 403 on volume file info, got %d", vVolInfoRec.Code)
+	}
+	rrVolCopy := c.call(t, "POST", "hosts/target/storage-pools/default/volumes/custom/vol1/files/copy", map[string]string{
+		"source_path": "/data/app.conf", "target_volume": "vol2", "target_path": "/data/app.conf.bak",
+	})
+	if rrVolCopy.Code != http.StatusOK || !strings.Contains(rrVolCopy.Body.String(), `"bytes":20`) {
+		t.Fatalf("volume file copy failed: %d %s", rrVolCopy.Code, rrVolCopy.Body.String())
+	}
+	mu.Lock()
+	volWritesBefore := fileWriteCount
+	mu.Unlock()
+	rrVolCopyBig := c.call(t, "POST", "hosts/target/storage-pools/default/volumes/custom/vol1/files/copy", map[string]string{
+		"source_path": "/var/huge.bin", "target_volume": "vol2", "target_path": "/var/huge.bin",
+	})
+	if rrVolCopyBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized volume file copy, got %d: %s", rrVolCopyBig.Code, rrVolCopyBig.Body.String())
+	}
+	mu.Lock()
+	if fileWriteCount != volWritesBefore {
+		t.Fatalf("oversized volume file copy must not write to target volume")
+	}
+	mu.Unlock()
+
+	// 14. Image upload with alias + description in X-Incus-aliases (image_import_alias_description).
+	imgReq := httptest.NewRequest(http.MethodPost, "/api/v1/hosts/target/images/upload?alias=ubuntu-gold&alias_description=Golden+Ubuntu+Image&public=true", bytes.NewReader([]byte("dummy-image-tar")))
+	imgReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: c.session})
+	imgRec := httptest.NewRecorder()
+	c.h.ServeHTTP(imgRec, imgReq)
+	if imgRec.Code != http.StatusCreated {
+		t.Fatalf("image upload with alias description failed: %d %s", imgRec.Code, imgRec.Body.String())
+	}
+	mu.Lock()
+	if !strings.Contains(imageAliasesHdr, "alias=ubuntu-gold") || !strings.Contains(imageAliasesHdr, "description=Golden+Ubuntu+Image") {
+		t.Fatalf("expected X-Incus-aliases with alias and description, got %q", imageAliasesHdr)
+	}
+	mu.Unlock()
 }
