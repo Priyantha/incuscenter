@@ -35,9 +35,10 @@ func TestV010SchedulersAndUnifiedBackupCenter(t *testing.T) {
 		restoreCopyHdr string
 		restoreCalls   int
 		syncedAliasHdr string
-		haNode2Offline bool
+		haNode2Status  string
 		startedByHA    []string
 	)
+	haNode2Status = "Online"
 	c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -45,13 +46,9 @@ func TestV010SchedulersAndUnifiedBackupCenter(t *testing.T) {
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"environment":{"server":"incus","server_version":"7.8"}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/1.0/cluster/members":
 			mu.Lock()
-			off := haNode2Offline
+			st := haNode2Status
 			mu.Unlock()
-			if off {
-				_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"server_name":"node1","status":"Online"},{"server_name":"node2","status":"Offline"}]}`))
-			} else {
-				_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"server_name":"node1","status":"Online"},{"server_name":"node2","status":"Online"}]}`))
-			}
+			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"server_name":"node1","status":"Online"},{"server_name":"node2","status":"` + st + `"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/1.0/storage-pools":
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"name":"ceph-pool","driver":"ceph"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/1.0/instances":
@@ -177,7 +174,18 @@ func TestV010SchedulersAndUnifiedBackupCenter(t *testing.T) {
 		if len(startedByHA) != 0 {
 			t.Fatalf("HA scheduler must NOT start intentionally stopped workloads when all members are Online, started=%v", startedByHA)
 		}
-		haNode2Offline = true
+		// Evacuated member (maintenance) MUST ALSO start 0 workloads!
+		haNode2Status = "Evacuated"
+		mu.Unlock()
+		rEvac := doReq(http.MethodPost, "/api/v1/ops/schedulers/"+created.ID+"/run", nil)
+		if rEvac.Code != http.StatusOK {
+			t.Fatalf("expected 200 on Evacuated member, got %d: %s", rEvac.Code, rEvac.Body.String())
+		}
+		mu.Lock()
+		if len(startedByHA) != 0 {
+			t.Fatalf("HA scheduler must NOT restart workloads on Evacuated member, started=%v", startedByHA)
+		}
+		haNode2Status = "Offline"
 		mu.Unlock()
 
 		// node2 Offline -> MUST start ONLY failed-node-vm (node2), NEVER intentional-stop (node1)!
@@ -187,7 +195,7 @@ func TestV010SchedulersAndUnifiedBackupCenter(t *testing.T) {
 		}
 		mu.Lock()
 		gotStarted := append([]string(nil), startedByHA...)
-		haNode2Offline = false
+		haNode2Status = "Online"
 		mu.Unlock()
 		if len(gotStarted) != 1 || gotStarted[0] != "failed-node-vm" {
 			t.Fatalf("expected HA scheduler to restart ONLY failed-node-vm from offline node2, got %v", gotStarted)

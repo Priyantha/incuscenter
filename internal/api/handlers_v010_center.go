@@ -495,9 +495,10 @@ func (s *Server) executeAutonomousScheduler(ctx context.Context, actor *auth.Use
 		if err != nil {
 			return recordOutcome(fmt.Errorf("list cluster members: %w", err), "")
 		}
+		// Only strictly "Offline" members qualify as failed hosts (never "Evacuated" or "Blocked").
 		offlineMembers := map[string]bool{}
 		for _, m := range cms {
-			if !strings.EqualFold(m.Status, "Online") {
+			if strings.EqualFold(m.Status, "Offline") {
 				offlineMembers[m.ServerName] = true
 			}
 		}
@@ -599,6 +600,42 @@ func validateOffHostDirPath(p string) error {
 		}
 	}
 	return nil
+}
+
+// resolveAndValidateOffHostDir resolves symlinks on the nearest existing ancestor BEFORE
+// creating any directory so a symlinked parent (e.g. /data -> /etc) can never cause MkdirAll
+// to create directories inside protected system paths.
+func resolveAndValidateOffHostDir(rawPath string) (string, error) {
+	if err := validateOffHostDirPath(rawPath); err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(strings.TrimSpace(rawPath))
+	// Walk upward until we hit an existing path component.
+	cur := clean
+	var missingParts []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		missingParts = append([]string{filepath.Base(cur)}, missingParts...)
+		cur = parent
+	}
+	resolvedAncestor, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return "", fmt.Errorf("resolve ancestor symlinks: %w", err)
+	}
+	candidate := resolvedAncestor
+	for _, part := range missingParts {
+		candidate = filepath.Join(candidate, part)
+	}
+	if err := validateOffHostDirPath(candidate); err != nil {
+		return "", fmt.Errorf("resolved symlink target rejected: %w", err)
+	}
+	return candidate, nil
 }
 
 func (s *Server) handleGetBackupCenter(w http.ResponseWriter, r *http.Request) {
@@ -819,15 +856,14 @@ func (s *Server) executeOffHostBackupPolicy(ctx context.Context, actor *auth.Use
 	if p.TargetType == "s3_compatible" {
 		return http.StatusNotImplemented, nil, fmt.Errorf("s3_compatible direct SigV4 upload is not configured yet; mount the target via nfs_path or local_dir")
 	}
-	if err := validateOffHostDirPath(p.TargetPath); err != nil {
+	candidateDir, err := resolveAndValidateOffHostDir(p.TargetPath)
+	if err != nil {
 		return http.StatusBadRequest, nil, err
 	}
-	if err := os.MkdirAll(p.TargetPath, 0o750); err != nil {
+	if err := os.MkdirAll(candidateDir, 0o750); err != nil {
 		return http.StatusInternalServerError, nil, fmt.Errorf("prepare target directory: %w", err)
 	}
-	// Resolve symlinks after MkdirAll and re-validate so a symlink inside an allowed directory
-	// cannot escape into /etc, /proc, /sys, /dev, /usr, /root, etc.
-	resolvedDir, err := filepath.EvalSymlinks(p.TargetPath)
+	resolvedDir, err := filepath.EvalSymlinks(candidateDir)
 	if err != nil {
 		return http.StatusBadRequest, nil, fmt.Errorf("resolve target directory symlinks: %w", err)
 	}
