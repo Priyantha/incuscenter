@@ -10,7 +10,7 @@ IncusCenter tracks and integrates the new API extensions, features, and operatio
 | 2 | **AMD SEV-SNP** (`amd_sev_snp`) | ✅ Built | `InstanceCreateSpec` (`security_sev`, `security_sev_es`, `security_sev_snp`) -> `security.sev.policy.snp=true` |
 | 3 | **Access control for sensitive config keys** (`authorization_view_sensitive`) | ✅ Built | Redacts `cloud-init.*`, `environment.*`, `systemd.credential.*`, `systemd.credential-binary.*`, `user.*` for read-only viewers |
 | 4 | **Importing a backup as a copy** (`backup_import_copy`) | ✅ Built | Sends `X-Incus-copy: true` automatically on test-restore and optionally via `?copy=true` on backup import |
-| 5 | **Migration & network peering in restricted projects** | ✅ Built | `PUT /api/v1/hosts/{id}/projects/{name}/restrictions-78` (`restricted.migrations.servers`, `restricted.networks.peers`) |
+| 5 | **Migration & network peering in restricted projects** | ✅ Built | `PATCH /api/v1/hosts/{id}/projects/{name}/restrictions-78` (`PATCH /1.0/projects/{name}` preserving existing limits/description) |
 | 6 | **Copying files between instances & volumes** | ✅ Built | `POST /api/v1/hosts/{id}/instances/{name}/files/copy` & `POST /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/files/copy` (same-host, cross-host & cross-project, fail-closed `413` > 16 MiB) |
 | 7 | **File information (instances & volumes)** | ✅ Built | `GET /api/v1/hosts/{id}/instances/{name}/files/info` & `GET /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/files/info` via `HEAD` |
 | 8 | **Storage volume snapshot state** (`storage_volume_snapshot_state`) | ✅ Built | `GET /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/snapshots/{snap}/state` |
