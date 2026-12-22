@@ -163,6 +163,13 @@ func (s *Server) handleGetInstanceHardware(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+type stagedCopyEntry struct {
+	kind    string // "directory", "symlink", "file"
+	dstPath string
+	mode    string
+	data    []byte
+}
+
 func copyInstanceDirectoryRecursive(
 	ctx context.Context,
 	srcHC, dstHC *incus.HTTPConnector,
@@ -170,17 +177,16 @@ func copyInstanceDirectoryRecursive(
 	preserveSymlinks bool,
 	depth int,
 ) (int, int64, bool, error) {
+	// Phase 1: Stage and validate the entire tree in memory within the 16 MiB / 200-entry / depth-10 budget.
+	// Zero writes occur on the target if any entry exceeds the limit (fail-closed 413).
 	var totalBytes int64
-	entries := 0
+	var staged []stagedCopyEntry
 	var walk func(curSrc, curDst string, d int) (bool, error)
 	walk = func(curSrc, curDst string, d int) (bool, error) {
-		if d > maxRecursiveCopyDepth || entries >= maxRecursiveCopyEntries {
+		if d > maxRecursiveCopyDepth || len(staged) >= maxRecursiveCopyEntries {
 			return true, nil
 		}
-		if err := dstHC.WriteInstanceEntry(ctx, dstProj, dstName, curDst, "directory", "", "0755"); err != nil {
-			return false, err
-		}
-		entries++
+		staged = append(staged, stagedCopyEntry{kind: "directory", dstPath: curDst, mode: "0755"})
 		items, isDir, err := srcHC.ListInstanceDirectory(ctx, srcProj, srcName, curSrc)
 		if err != nil {
 			return false, err
@@ -189,7 +195,7 @@ func copyInstanceDirectoryRecursive(
 			return false, nil
 		}
 		for _, item := range items {
-			if entries >= maxRecursiveCopyEntries {
+			if len(staged) >= maxRecursiveCopyEntries {
 				return true, nil
 			}
 			childSrc := path.Join(curSrc, item)
@@ -206,10 +212,10 @@ func copyInstanceDirectoryRecursive(
 				if lErr != nil || tooBig {
 					return tooBig, lErr
 				}
-				if wErr := dstHC.WriteInstanceEntry(ctx, dstProj, dstName, childDst, "symlink", strings.TrimSpace(string(linkTarget)), "0777"); wErr != nil {
-					return false, wErr
-				}
-				entries++
+				staged = append(staged, stagedCopyEntry{
+					kind: "symlink", dstPath: childDst, mode: "0777",
+					data: []byte(strings.TrimSpace(string(linkTarget))),
+				})
 				continue
 			}
 			rem := maxInstanceFileCopyBytes - totalBytes
@@ -230,16 +236,33 @@ func copyInstanceDirectoryRecursive(
 			if info != nil && info.Mode != "" {
 				mode = info.Mode
 			}
-			if wErr := dstHC.WriteInstanceFile(ctx, dstProj, dstName, childDst, data, mode); wErr != nil {
-				return false, wErr
-			}
 			totalBytes += int64(len(data))
-			entries++
+			staged = append(staged, stagedCopyEntry{kind: "file", dstPath: childDst, mode: mode, data: data})
 		}
 		return false, nil
 	}
 	tooLarge, err := walk(srcDir, dstDir, depth)
-	return entries, totalBytes, tooLarge, err
+	if tooLarge || err != nil {
+		return 0, 0, tooLarge, err
+	}
+	// Phase 2: Commit staged entries to destination.
+	for _, e := range staged {
+		switch e.kind {
+		case "directory":
+			if wErr := dstHC.WriteInstanceEntry(ctx, dstProj, dstName, e.dstPath, "directory", "", e.mode); wErr != nil {
+				return 0, 0, false, wErr
+			}
+		case "symlink":
+			if wErr := dstHC.WriteInstanceEntry(ctx, dstProj, dstName, e.dstPath, "symlink", string(e.data), e.mode); wErr != nil {
+				return 0, 0, false, wErr
+			}
+		default:
+			if wErr := dstHC.WriteInstanceFile(ctx, dstProj, dstName, e.dstPath, e.data, e.mode); wErr != nil {
+				return 0, 0, false, wErr
+			}
+		}
+	}
+	return len(staged), totalBytes, false, nil
 }
 
 func copyVolumeDirectoryRecursive(
@@ -249,17 +272,15 @@ func copyVolumeDirectoryRecursive(
 	preserveSymlinks bool,
 	depth int,
 ) (int, int64, bool, error) {
+	// Phase 1: Stage and validate the entire tree in memory before writing anything (fail-closed 413).
 	var totalBytes int64
-	entries := 0
+	var staged []stagedCopyEntry
 	var walk func(curSrc, curDst string, d int) (bool, error)
 	walk = func(curSrc, curDst string, d int) (bool, error) {
-		if d > maxRecursiveCopyDepth || entries >= maxRecursiveCopyEntries {
+		if d > maxRecursiveCopyDepth || len(staged) >= maxRecursiveCopyEntries {
 			return true, nil
 		}
-		if err := dstHC.WriteVolumeEntry(ctx, dstProj, dstPool, dstType, dstVol, curDst, "directory", "", "0755"); err != nil {
-			return false, err
-		}
-		entries++
+		staged = append(staged, stagedCopyEntry{kind: "directory", dstPath: curDst, mode: "0755"})
 		items, isDir, err := srcHC.ListVolumeDirectory(ctx, srcProj, srcPool, srcType, srcVol, curSrc)
 		if err != nil {
 			return false, err
@@ -268,7 +289,7 @@ func copyVolumeDirectoryRecursive(
 			return false, nil
 		}
 		for _, item := range items {
-			if entries >= maxRecursiveCopyEntries {
+			if len(staged) >= maxRecursiveCopyEntries {
 				return true, nil
 			}
 			childSrc := path.Join(curSrc, item)
@@ -285,10 +306,10 @@ func copyVolumeDirectoryRecursive(
 				if lErr != nil || tooBig {
 					return tooBig, lErr
 				}
-				if wErr := dstHC.WriteVolumeEntry(ctx, dstProj, dstPool, dstType, dstVol, childDst, "symlink", strings.TrimSpace(string(linkTarget)), "0777"); wErr != nil {
-					return false, wErr
-				}
-				entries++
+				staged = append(staged, stagedCopyEntry{
+					kind: "symlink", dstPath: childDst, mode: "0777",
+					data: []byte(strings.TrimSpace(string(linkTarget))),
+				})
 				continue
 			}
 			rem := maxInstanceFileCopyBytes - totalBytes
@@ -309,16 +330,33 @@ func copyVolumeDirectoryRecursive(
 			if info != nil && info.Mode != "" {
 				mode = info.Mode
 			}
-			if wErr := dstHC.WriteVolumeFile(ctx, dstProj, dstPool, dstType, dstVol, childDst, data, mode); wErr != nil {
-				return false, wErr
-			}
 			totalBytes += int64(len(data))
-			entries++
+			staged = append(staged, stagedCopyEntry{kind: "file", dstPath: childDst, mode: mode, data: data})
 		}
 		return false, nil
 	}
 	tooLarge, err := walk(srcDir, dstDir, depth)
-	return entries, totalBytes, tooLarge, err
+	if tooLarge || err != nil {
+		return 0, 0, tooLarge, err
+	}
+	// Phase 2: Commit staged entries to destination volume.
+	for _, e := range staged {
+		switch e.kind {
+		case "directory":
+			if wErr := dstHC.WriteVolumeEntry(ctx, dstProj, dstPool, dstType, dstVol, e.dstPath, "directory", "", e.mode); wErr != nil {
+				return 0, 0, false, wErr
+			}
+		case "symlink":
+			if wErr := dstHC.WriteVolumeEntry(ctx, dstProj, dstPool, dstType, dstVol, e.dstPath, "symlink", string(e.data), e.mode); wErr != nil {
+				return 0, 0, false, wErr
+			}
+		default:
+			if wErr := dstHC.WriteVolumeFile(ctx, dstProj, dstPool, dstType, dstVol, e.dstPath, e.data, e.mode); wErr != nil {
+				return 0, 0, false, wErr
+			}
+		}
+	}
+	return len(staged), totalBytes, false, nil
 }
 
 // handleSyncImageLibrary exports a golden image from a source host (looked up by alias or fingerprint)
@@ -470,12 +508,16 @@ func (s *Server) handleImportVolumeBackupArchive(w http.ResponseWriter, r *http.
 	hostID := r.PathValue("id")
 	pool := r.PathValue("pool")
 	targetName := strings.TrimSpace(r.URL.Query().Get("name"))
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	if project == "" {
+		project = "default"
+	}
 
 	hc := s.getHTTPConnector(w, r, hostID)
 	if hc == nil {
 		return
 	}
-	op, err := hc.ImportVolumeBackup(r.Context(), pool, targetName, r.Body)
+	op, err := hc.ImportVolumeBackupInProject(r.Context(), project, pool, targetName, r.Body)
 	if err != nil {
 		s.authSvc.RecordAudit(r.Context(), actor, "storage.volume.backup.import", "storage_pool", hostID+"/"+pool, "failed", map[string]any{"name": targetName, "error": err.Error()})
 		writeError(w, http.StatusBadGateway, err.Error())

@@ -727,14 +727,33 @@ func (s *Server) handleComputeDRSTick(w http.ResponseWriter, r *http.Request) {
 			loads = append(loads, computeHostLoad{Name: h.Name, MemKnown: h.MemKnown, MemPct: h.MemPct})
 		}
 	} else {
-		// Read real host memory metrics from collector snapshots instead of requiring client-submitted values.
+		// Read real host memory metrics from collector snapshots scoped to the target cluster's members.
+		clusterMembers := map[string]bool{}
+		if strings.TrimSpace(req.HostID) != "" {
+			if conn, _, cErr := s.collector.GetConnector(r.Context(), req.HostID); cErr == nil {
+				if cms, mErr := conn.ListClusterMembers(r.Context()); mErr == nil {
+					for _, m := range cms {
+						if strings.EqualFold(m.Status, "Online") {
+							clusterMembers[m.ServerName] = true
+						}
+					}
+				}
+			}
+		}
 		snaps, _ := s.collector.GetAllSnapshots(r.Context())
 		for _, snap := range snaps {
+			memberName := snap.Host.Name
+			if snap.ServerInfo != nil && snap.ServerInfo.Environment.ServerName != "" {
+				memberName = snap.ServerInfo.Environment.ServerName
+			}
+			if len(clusterMembers) > 0 && !clusterMembers[memberName] {
+				continue
+			}
 			if snap.Resources != nil && snap.Resources.Memory.Total > 0 {
 				pct := float64(snap.Resources.Memory.Used) * 100.0 / float64(snap.Resources.Memory.Total)
-				loads = append(loads, computeHostLoad{Name: snap.Host.Name, MemKnown: true, MemPct: pct})
+				loads = append(loads, computeHostLoad{Name: memberName, MemKnown: true, MemPct: pct})
 			} else {
-				loads = append(loads, computeHostLoad{Name: snap.Host.Name, MemKnown: false})
+				loads = append(loads, computeHostLoad{Name: memberName, MemKnown: false})
 			}
 		}
 	}
@@ -782,6 +801,23 @@ func (s *Server) handleComputeDRSTick(w http.ResponseWriter, r *http.Request) {
 
 	hc := s.getHTTPConnector(w, r, req.HostID)
 	if hc == nil {
+		return
+	}
+	// Verify that target member "to" is an Online member of this host's Incus cluster (fail-closed).
+	cms, cmErr := hc.ListClusterMembers(r.Context())
+	if cmErr != nil {
+		writeError(w, http.StatusBadGateway, "cannot verify cluster members before compute DRS execution: "+cmErr.Error())
+		return
+	}
+	targetOnline := false
+	for _, m := range cms {
+		if m.ServerName == to && strings.EqualFold(m.Status, "Online") {
+			targetOnline = true
+			break
+		}
+	}
+	if !targetOnline {
+		writeError(w, http.StatusConflict, fmt.Sprintf("compute DRS target %q is not an Online cluster member of host %s", to, req.HostID))
 		return
 	}
 	op, err := hc.MigrateInstanceIntraCluster(r.Context(), proj, req.InstanceName, to, req.InstanceName, "", true, false)

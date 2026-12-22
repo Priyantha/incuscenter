@@ -24,6 +24,7 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		writtenEntries      []string
 		writtenVolEntries   []string
 		volBackupImported   bool
+		volBackupProject    string
 		hwPatchPayload      map[string]any
 		uploadedAliasesHdr  string
 	)
@@ -85,12 +86,16 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		case r.Method == http.MethodHead && r.URL.Path == "/1.0/instances/src-vm/files":
 			p := r.URL.Query().Get("path")
 			switch p {
-			case "/etc/app":
+			case "/etc/app", "/etc/huge-dir":
 				w.Header().Set("X-Incus-type", "directory")
 				w.Header().Set("X-Incus-mode", "0755")
 			case "/etc/app/link":
 				w.Header().Set("X-Incus-type", "symlink")
 				w.Header().Set("X-Incus-mode", "0777")
+			case "/etc/huge-dir/giant.bin":
+				w.Header().Set("X-Incus-type", "file")
+				w.Header().Set("X-Incus-mode", "0644")
+				w.Header().Set("Content-Length", "20971520")
 			default:
 				w.Header().Set("X-Incus-type", "file")
 				w.Header().Set("X-Incus-mode", "0644")
@@ -103,6 +108,9 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 			case "/etc/app":
 				w.Header().Set("X-Incus-type", "directory")
 				_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":["conf.ini","link"]}`))
+			case "/etc/huge-dir":
+				w.Header().Set("X-Incus-type", "directory")
+				_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":["small.txt","giant.bin"]}`))
 			case "/etc/app/link":
 				w.Header().Set("Content-Type", "application/octet-stream")
 				_, _ = w.Write([]byte("/etc/app/conf.ini"))
@@ -153,6 +161,7 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 			if len(body) > 0 {
 				mu.Lock()
 				volBackupImported = true
+				volBackupProject = r.URL.Query().Get("project")
 				mu.Unlock()
 			}
 			w.WriteHeader(http.StatusAccepted)
@@ -274,6 +283,14 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		if rec2.Code != http.StatusConflict {
 			t.Fatalf("expected 409 on cooldown retry, got %d: %s", rec2.Code, rec2.Body.String())
 		}
+		// Non-cluster target must be rejected with 409 before migrating
+		recBadTarget := doReq(opCookie, http.MethodPost, "/api/v1/ops/compute-drs/tick", []byte(`{
+			"host_id":"`+hostID+`","instance_name":"drs-vm-2","execute":true,"cooldown_sec":900,
+			"hosts":[{"name":"node1","mem_known":true,"mem_pct":85},{"name":"rogue-standalone","mem_known":true,"mem_pct":10}]
+		}`))
+		if recBadTarget.Code != http.StatusConflict {
+			t.Fatalf("expected 409 for non-cluster DRS target, got %d: %s", recBadTarget.Code, recBadTarget.Body.String())
+		}
 	})
 
 	// 4. Cluster-wide routed network does per-member ?target=node1, ?target=node2 then cluster commit
@@ -332,6 +349,23 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		if !strings.Contains(vJoined, "directory:/dir-copy") || !strings.Contains(vJoined, "symlink:/dir-copy/sym") {
 			t.Fatalf("expected directory and symlink writes on volume, got %v", volWrites)
 		}
+
+		// Oversized directory (>16 MiB total) MUST return 413 with ZERO writes to dst-vm!
+		mu.Lock()
+		writesBefore := len(writtenEntries)
+		mu.Unlock()
+		recHuge := doReq(opCookie, http.MethodPost, "/api/v1/hosts/"+hostID+"/instances/src-vm/files/copy", []byte(`{
+			"source_path":"/etc/huge-dir","target_instance":"dst-vm","target_path":"/etc/huge-copy","recursive":true,"preserve_symlinks":true
+		}`))
+		if recHuge.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413 on oversized recursive dir copy, got %d: %s", recHuge.Code, recHuge.Body.String())
+		}
+		mu.Lock()
+		writesAfter := len(writtenEntries)
+		mu.Unlock()
+		if writesAfter != writesBefore {
+			t.Fatalf("oversized recursive dir copy MUST write 0 entries before failing with 413 (wrote %d)", writesAfter-writesBefore)
+		}
 	})
 
 	// 6. Content Library multi-host sync exports from source and uploads with alias+description
@@ -359,9 +393,9 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		}
 	})
 
-	// 7. Custom storage volume backup import
+	// 7. Custom storage volume backup import (with explicit project query parameter)
 	t.Run("Custom_Volume_Backup_Import", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/hosts/"+hostID+"/storage-pools/default/volumes/custom/import-backup?name=restored-vol", bytes.NewReader([]byte("tar-archive-bytes")))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/hosts/"+hostID+"/storage-pools/default/volumes/custom/import-backup?name=restored-vol&project=tenant-a", bytes.NewReader([]byte("tar-archive-bytes")))
 		req.AddCookie(opCookie)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		rec := httptest.NewRecorder()
@@ -371,9 +405,10 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		}
 		mu.Lock()
 		imported := volBackupImported
+		gotProj := volBackupProject
 		mu.Unlock()
-		if !imported {
-			t.Fatalf("expected mock Incus to receive volume backup stream")
+		if !imported || gotProj != "tenant-a" {
+			t.Fatalf("expected mock Incus to receive volume backup stream in project tenant-a, got imported=%v project=%q", imported, gotProj)
 		}
 	})
 

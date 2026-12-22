@@ -104,9 +104,17 @@ func (c *HTTPConnector) UploadISOVolume(ctx context.Context, pool, name string, 
 	return nil, nil
 }
 
-// ImportVolumeBackup streams a custom volume backup tarball into a target storage pool (MI09).
+// ImportVolumeBackup streams a custom volume backup tarball into a target storage pool in the default project (MI09).
 func (c *HTTPConnector) ImportVolumeBackup(ctx context.Context, pool, name string, r io.Reader) (*Operation, error) {
-	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom", url.PathEscape(pool))
+	return c.ImportVolumeBackupInProject(ctx, "default", pool, name, r)
+}
+
+// ImportVolumeBackupInProject streams a custom volume backup tarball into a target storage pool and project.
+func (c *HTTPConnector) ImportVolumeBackupInProject(ctx context.Context, project, pool, name string, r io.Reader) (*Operation, error) {
+	if project == "" {
+		project = "default"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom?project=%s", url.PathEscape(pool), url.QueryEscape(project))
 	streamClient := &http.Client{Transport: c.client.Transport}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, r)
 	if err != nil {
