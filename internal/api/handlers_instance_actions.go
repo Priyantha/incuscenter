@@ -77,6 +77,10 @@ func (s *Server) handleExportVolumeBackup(w http.ResponseWriter, r *http.Request
 	hostID := r.PathValue("id")
 	pool := r.PathValue("pool")
 	name := r.PathValue("name")
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	if project == "" {
+		project = "default"
+	}
 	volumeOnly := r.URL.Query().Get("volume_only") == "true"
 
 	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
@@ -86,8 +90,8 @@ func (s *Server) handleExportVolumeBackup(w http.ResponseWriter, r *http.Request
 	}
 
 	backupName := fmt.Sprintf("incuscenter-vol-%d", time.Now().UTC().Unix())
-	task, _ := s.tasks.Create(r.Context(), hostID, actor, "volume.backup.export", "default", "volume", pool+"/"+name)
-	op, err := conn.CreateVolumeBackup(r.Context(), pool, name, backupName, volumeOnly)
+	task, _ := s.tasks.Create(r.Context(), hostID, actor, "volume.backup.export", project, "volume", pool+"/"+name)
+	op, err := conn.CreateVolumeBackup(r.Context(), project, pool, name, backupName, volumeOnly)
 	if err != nil {
 		if task != nil {
 			s.tasks.Complete(r.Context(), task.ID, "", "failed", err.Error())
@@ -107,10 +111,10 @@ func (s *Server) handleExportVolumeBackup(w http.ResponseWriter, r *http.Request
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, _ = conn.DeleteVolumeBackup(ctx, pool, name, backupName)
+		_, _ = conn.DeleteVolumeBackup(ctx, project, pool, name, backupName)
 	}()
 
-	rc, err := conn.DownloadVolumeBackup(r.Context(), pool, name, backupName)
+	rc, err := conn.DownloadVolumeBackup(r.Context(), project, pool, name, backupName)
 	if err != nil {
 		if task != nil {
 			s.tasks.Complete(r.Context(), task.ID, "", "failed", err.Error())

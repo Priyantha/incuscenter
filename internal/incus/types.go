@@ -551,9 +551,9 @@ type Connector interface {
 	CreateStorageVolume(ctx context.Context, pool, name, contentType, size, description string) error
 	ResizeStorageVolume(ctx context.Context, pool, volType, name, newSize string) error
 	DeleteStorageVolume(ctx context.Context, pool, volType, name string) error
-	CreateVolumeBackup(ctx context.Context, pool, name, backupName string, volumeOnly bool) (*Operation, error)
-	DownloadVolumeBackup(ctx context.Context, pool, name, backupName string) (io.ReadCloser, error)
-	DeleteVolumeBackup(ctx context.Context, pool, name, backupName string) (*Operation, error)
+	CreateVolumeBackup(ctx context.Context, project, pool, name, backupName string, volumeOnly bool) (*Operation, error)
+	DownloadVolumeBackup(ctx context.Context, project, pool, name, backupName string) (io.ReadCloser, error)
+	DeleteVolumeBackup(ctx context.Context, project, pool, name, backupName string) (*Operation, error)
 	ListNetworks(ctx context.Context) ([]Network, error)
 	CreateNetwork(ctx context.Context, name, netType, description string, config map[string]string) error
 	DeleteNetwork(ctx context.Context, name string) error

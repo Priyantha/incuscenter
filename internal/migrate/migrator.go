@@ -611,7 +611,15 @@ func (e *Engine) executeRelay(
 			volName := dev["source"]
 			backupName := fmt.Sprintf("incuscenter-mig-%d", time.Now().UTC().UnixNano())
 			progress(8, fmt.Sprintf("Migrating custom volume %s/%s → %s/%s (MI09)", srcPool, volName, dstHost.Name, targetPool))
-			op, err := srcConn.CreateVolumeBackup(ctx, srcPool, volName, backupName, req.InstanceOnly)
+			srcProj := req.SourceProject
+			if srcProj == "" {
+				srcProj = "default"
+			}
+			targetProj := req.TargetProject
+			if targetProj == "" {
+				targetProj = srcProj
+			}
+			op, err := srcConn.CreateVolumeBackup(ctx, srcProj, srcPool, volName, backupName, req.InstanceOnly)
 			if err != nil {
 				return nil, fmt.Errorf("export custom volume %s: %w", volName, err)
 			}
@@ -620,21 +628,14 @@ func (e *Engine) executeRelay(
 					return nil, fmt.Errorf("wait export custom volume %s: %w", volName, err)
 				}
 			}
-			rc, dlErr := srcConn.DownloadVolumeBackup(ctx, srcPool, volName, backupName)
+			rc, dlErr := srcConn.DownloadVolumeBackup(ctx, srcProj, srcPool, volName, backupName)
 			if dlErr != nil {
-				_, _ = srcConn.DeleteVolumeBackup(context.Background(), srcPool, volName, backupName)
+				_, _ = srcConn.DeleteVolumeBackup(context.Background(), srcProj, srcPool, volName, backupName)
 				return nil, fmt.Errorf("download custom volume %s: %w", volName, dlErr)
-			}
-			targetProj := req.TargetProject
-			if targetProj == "" {
-				targetProj = req.SourceProject
-			}
-			if targetProj == "" {
-				targetProj = "default"
 			}
 			impOp, impErr := dstHTTP.ImportVolumeBackupInProject(ctx, targetProj, targetPool, volName, rc)
 			_ = rc.Close()
-			_, _ = srcConn.DeleteVolumeBackup(context.Background(), srcPool, volName, backupName)
+			_, _ = srcConn.DeleteVolumeBackup(context.Background(), srcProj, srcPool, volName, backupName)
 			if impErr != nil {
 				return nil, fmt.Errorf("import custom volume %s to %s: %w", volName, targetPool, impErr)
 			}

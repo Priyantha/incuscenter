@@ -1132,17 +1132,17 @@ func (d *DemoConnector) RenameInstance(_ context.Context, _, oldName, newName st
 	return d.newOperationLocked("Renaming "+oldName+" to "+newName, "Success"), nil
 }
 
-func (d *DemoConnector) CreateVolumeBackup(_ context.Context, pool, name, backupName string, _ bool) (*Operation, error) {
+func (d *DemoConnector) CreateVolumeBackup(_ context.Context, _, pool, name, backupName string, _ bool) (*Operation, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.newOperationLocked("Creating volume backup "+backupName+" for "+pool+"/"+name, "Success"), nil
 }
 
-func (d *DemoConnector) DownloadVolumeBackup(_ context.Context, pool, name, backupName string) (io.ReadCloser, error) {
+func (d *DemoConnector) DownloadVolumeBackup(_ context.Context, _, pool, name, backupName string) (io.ReadCloser, error) {
 	return io.NopCloser(strings.NewReader("demo-volume-backup-" + pool + "-" + name + "-" + backupName)), nil
 }
 
-func (d *DemoConnector) DeleteVolumeBackup(_ context.Context, _, _, backupName string) (*Operation, error) {
+func (d *DemoConnector) DeleteVolumeBackup(_ context.Context, _, _, _, backupName string) (*Operation, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.newOperationLocked("Deleting volume backup "+backupName, "Success"), nil

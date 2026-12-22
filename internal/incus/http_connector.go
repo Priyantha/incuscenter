@@ -1321,8 +1321,12 @@ func (c *HTTPConnector) DeleteStorageVolume(ctx context.Context, pool, volType, 
 }
 
 // CreateVolumeBackup creates a compressed backup archive of an independent custom storage volume (BK02).
-func (c *HTTPConnector) CreateVolumeBackup(ctx context.Context, pool, name, backupName string, volumeOnly bool) (*Operation, error) {
-	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s/backups", url.PathEscape(pool), url.PathEscape(name))
+func (c *HTTPConnector) CreateVolumeBackup(ctx context.Context, project, pool, name, backupName string, volumeOnly bool) (*Operation, error) {
+	if project == "" {
+		project = "default"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s/backups?project=%s",
+		url.PathEscape(pool), url.PathEscape(name), url.QueryEscape(project))
 	body := map[string]any{
 		"name":                  backupName,
 		"volume_only":           volumeOnly,
@@ -1333,9 +1337,12 @@ func (c *HTTPConnector) CreateVolumeBackup(ctx context.Context, pool, name, back
 }
 
 // DownloadVolumeBackup streams the exported custom volume tarball from Incus (BK02).
-func (c *HTTPConnector) DownloadVolumeBackup(ctx context.Context, pool, name, backupName string) (io.ReadCloser, error) {
-	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s/backups/%s/export",
-		url.PathEscape(pool), url.PathEscape(name), url.PathEscape(backupName))
+func (c *HTTPConnector) DownloadVolumeBackup(ctx context.Context, project, pool, name, backupName string) (io.ReadCloser, error) {
+	if project == "" {
+		project = "default"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s/backups/%s/export?project=%s",
+		url.PathEscape(pool), url.PathEscape(name), url.PathEscape(backupName), url.QueryEscape(project))
 	streamClient := &http.Client{Transport: c.client.Transport}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+p, nil)
 	if err != nil {
@@ -1353,9 +1360,12 @@ func (c *HTTPConnector) DownloadVolumeBackup(ctx context.Context, pool, name, ba
 	return resp.Body, nil
 }
 
-func (c *HTTPConnector) DeleteVolumeBackup(ctx context.Context, pool, name, backupName string) (*Operation, error) {
-	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s/backups/%s",
-		url.PathEscape(pool), url.PathEscape(name), url.PathEscape(backupName))
+func (c *HTTPConnector) DeleteVolumeBackup(ctx context.Context, project, pool, name, backupName string) (*Operation, error) {
+	if project == "" {
+		project = "default"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s/backups/%s?project=%s",
+		url.PathEscape(pool), url.PathEscape(name), url.PathEscape(backupName), url.QueryEscape(project))
 	_, op, err := c.doJSON(ctx, http.MethodDelete, p, nil, "", nil)
 	return op, err
 }
