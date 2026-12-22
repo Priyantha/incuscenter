@@ -625,7 +625,14 @@ func (e *Engine) executeRelay(
 				_, _ = srcConn.DeleteVolumeBackup(context.Background(), srcPool, volName, backupName)
 				return nil, fmt.Errorf("download custom volume %s: %w", volName, dlErr)
 			}
-			impOp, impErr := dstHTTP.ImportVolumeBackup(ctx, targetPool, volName, rc)
+			targetProj := req.TargetProject
+			if targetProj == "" {
+				targetProj = req.SourceProject
+			}
+			if targetProj == "" {
+				targetProj = "default"
+			}
+			impOp, impErr := dstHTTP.ImportVolumeBackupInProject(ctx, targetProj, targetPool, volName, rc)
 			_ = rc.Close()
 			_, _ = srcConn.DeleteVolumeBackup(context.Background(), srcPool, volName, backupName)
 			if impErr != nil {

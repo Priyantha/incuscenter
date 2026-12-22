@@ -25,6 +25,7 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		writtenVolEntries   []string
 		volBackupImported   bool
 		volBackupProject    string
+		failClusterMembers  bool
 		hwPatchPayload      map[string]any
 		uploadedAliasesHdr  string
 	)
@@ -35,6 +36,14 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/1.0":
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"environment":{"server":"incus","server_version":"7.8"}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/1.0/cluster/members":
+			mu.Lock()
+			failCM := failClusterMembers
+			mu.Unlock()
+			if failCM {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"type":"error","error":"cluster members unavailable"}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"server_name":"node1","status":"Online"},{"server_name":"node2","status":"Online"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/1.0/storage-pools":
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[{"name":"ceph-pool","driver":"ceph"},{"name":"local-zfs","driver":"zfs"}]}`))
@@ -290,6 +299,19 @@ func TestV010AutonomousHardwareContentAndClusterRouted(t *testing.T) {
 		}`))
 		if recBadTarget.Code != http.StatusConflict {
 			t.Fatalf("expected 409 for non-cluster DRS target, got %d: %s", recBadTarget.Code, recBadTarget.Body.String())
+		}
+		// Collector fallback with failing ListClusterMembers MUST fail closed with 502 (never mix foreign hosts)
+		mu.Lock()
+		failClusterMembers = true
+		mu.Unlock()
+		recFailCM := doReq(opCookie, http.MethodPost, "/api/v1/ops/compute-drs/tick", []byte(`{
+			"host_id":"`+hostID+`","execute":false
+		}`))
+		mu.Lock()
+		failClusterMembers = false
+		mu.Unlock()
+		if recFailCM.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 when cluster member list fails on collector fallback, got %d: %s", recFailCM.Code, recFailCM.Body.String())
 		}
 	})
 

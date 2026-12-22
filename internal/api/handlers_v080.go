@@ -726,34 +726,41 @@ func (s *Server) handleComputeDRSTick(w http.ResponseWriter, r *http.Request) {
 		for _, h := range req.Hosts {
 			loads = append(loads, computeHostLoad{Name: h.Name, MemKnown: h.MemKnown, MemPct: h.MemPct})
 		}
-	} else {
-		// Read real host memory metrics from collector snapshots scoped to the target cluster's members.
+	} else if strings.TrimSpace(req.HostID) != "" {
+		// Fail-closed: require a successful cluster member list for host_id.
+		// Never fall back to unrelated hosts across the control plane if member discovery fails or returns 0 Online members.
+		conn, _, cErr := s.collector.GetConnector(r.Context(), req.HostID)
+		if cErr != nil {
+			writeError(w, http.StatusBadGateway, "host connector unavailable for compute DRS metrics: "+cErr.Error())
+			return
+		}
+		cms, mErr := conn.ListClusterMembers(r.Context())
+		if mErr != nil {
+			writeError(w, http.StatusBadGateway, "cannot list cluster members for compute DRS metrics: "+mErr.Error())
+			return
+		}
 		clusterMembers := map[string]bool{}
-		if strings.TrimSpace(req.HostID) != "" {
-			if conn, _, cErr := s.collector.GetConnector(r.Context(), req.HostID); cErr == nil {
-				if cms, mErr := conn.ListClusterMembers(r.Context()); mErr == nil {
-					for _, m := range cms {
-						if strings.EqualFold(m.Status, "Online") {
-							clusterMembers[m.ServerName] = true
-						}
-					}
-				}
+		for _, m := range cms {
+			if strings.EqualFold(m.Status, "Online") {
+				clusterMembers[m.ServerName] = true
 			}
 		}
-		snaps, _ := s.collector.GetAllSnapshots(r.Context())
-		for _, snap := range snaps {
-			memberName := snap.Host.Name
-			if snap.ServerInfo != nil && snap.ServerInfo.Environment.ServerName != "" {
-				memberName = snap.ServerInfo.Environment.ServerName
-			}
-			if len(clusterMembers) > 0 && !clusterMembers[memberName] {
-				continue
-			}
-			if snap.Resources != nil && snap.Resources.Memory.Total > 0 {
-				pct := float64(snap.Resources.Memory.Used) * 100.0 / float64(snap.Resources.Memory.Total)
-				loads = append(loads, computeHostLoad{Name: memberName, MemKnown: true, MemPct: pct})
-			} else {
-				loads = append(loads, computeHostLoad{Name: memberName, MemKnown: false})
+		if len(clusterMembers) > 0 {
+			snaps, _ := s.collector.GetAllSnapshots(r.Context())
+			for _, snap := range snaps {
+				memberName := snap.Host.Name
+				if snap.ServerInfo != nil && snap.ServerInfo.Environment.ServerName != "" {
+					memberName = snap.ServerInfo.Environment.ServerName
+				}
+				if !clusterMembers[memberName] {
+					continue
+				}
+				if snap.Resources != nil && snap.Resources.Memory.Total > 0 {
+					pct := float64(snap.Resources.Memory.Used) * 100.0 / float64(snap.Resources.Memory.Total)
+					loads = append(loads, computeHostLoad{Name: memberName, MemKnown: true, MemPct: pct})
+				} else {
+					loads = append(loads, computeHostLoad{Name: memberName, MemKnown: false})
+				}
 			}
 		}
 	}
