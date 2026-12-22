@@ -22,6 +22,9 @@ func TestIncus78Day1Support(t *testing.T) {
 		repairAction      string
 		lokiPatchConfig   map[string]string
 		projPatchConfig   map[string]string
+		projPatchMethod   string
+		projPatchHasDesc  bool
+		fileWriteCount    int
 		createdVMCfg      map[string]any
 	)
 
@@ -72,13 +75,19 @@ func TestIncus78Day1Support(t *testing.T) {
 			lokiPatchConfig = body.Config
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{}}`))
-		case r.Method == http.MethodPut && r.URL.Path == "/1.0/projects/tenant-a":
-			var body struct {
-				Config map[string]string `json:"config"`
+		case (r.Method == http.MethodPatch || r.Method == http.MethodPut) && r.URL.Path == "/1.0/projects/tenant-a":
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			cfg := map[string]string{}
+			if cm, ok := raw["config"].(map[string]any); ok {
+				for k, v := range cm {
+					cfg[k], _ = v.(string)
+				}
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
-			projPatchConfig = body.Config
+			projPatchMethod = r.Method
+			_, projPatchHasDesc = raw["description"]
+			projPatchConfig = cfg
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{}}`))
 		case r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/files"):
@@ -86,13 +95,20 @@ func TestIncus78Day1Support(t *testing.T) {
 			w.Header().Set("X-Incus-uid", "0")
 			w.Header().Set("X-Incus-gid", "0")
 			w.Header().Set("X-Incus-mode", "0644")
-			w.Header().Set("Content-Length", "122")
+			if r.URL.Query().Get("path") == "/var/huge.bin" {
+				w.Header().Set("Content-Length", "20971520") // 20 MiB > 16 MiB limit
+			} else {
+				w.Header().Set("Content-Length", "122")
+			}
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files"):
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("X-Incus-type", "file")
 			_, _ = w.Write([]byte("127.0.0.1 localhost\n"))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files"):
+			mu.Lock()
+			fileWriteCount++
+			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodGet && r.URL.Path == "/internal/debug/locks":
 			w.Header().Set("Content-Type", "text/plain")
@@ -194,9 +210,14 @@ func TestIncus78Day1Support(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 7. Loki multi-tenant logging (logging_loki_tenant).
+	// 7. Loki multi-tenant logging (logging_loki_tenant) + SSRF metadata block!
+	if rrLokiSSRF := c.call(t, "POST", "hosts/target/logging/loki", map[string]string{
+		"name": "loki01", "address": "http://169.254.169.254/latest/meta-data", "tenant": "evil",
+	}); rrLokiSSRF.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 SSRF block for Loki metadata address, got %d: %s", rrLokiSSRF.Code, rrLokiSSRF.Body.String())
+	}
 	rrLoki := c.call(t, "POST", "hosts/target/logging/loki", map[string]string{
-		"name": "loki01", "address": "https://loki.example.com", "tenant": "incus-prod", "types": "lifecycle,logging",
+		"name": "loki01", "address": "https://10.50.0.50:3100", "tenant": "incus-prod", "types": "lifecycle,logging",
 	})
 	if rrLoki.Code != http.StatusOK {
 		t.Fatalf("configure Loki failed: %d %s", rrLoki.Code, rrLoki.Body.String())
@@ -207,8 +228,9 @@ func TestIncus78Day1Support(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 8. Restricted project migrations_servers & networks_peers.
-	rrProj := c.call(t, "PUT", "hosts/target/projects/tenant-a/restrictions-78", map[string]string{
+	// 8. Restricted project migrations_servers & networks_peers MUST use PATCH (never PUT)
+	// and MUST NOT wipe description or force restricted=true unless requested!
+	rrProj := c.call(t, "PATCH", "hosts/target/projects/tenant-a/restrictions-78", map[string]string{
 		"restricted_migrations_servers": "incus01,incus02",
 		"restricted_networks_peers":     "shared-net",
 	})
@@ -216,6 +238,15 @@ func TestIncus78Day1Support(t *testing.T) {
 		t.Fatalf("project 7.8 restrictions failed: %d %s", rrProj.Code, rrProj.Body.String())
 	}
 	mu.Lock()
+	if projPatchMethod != http.MethodPatch {
+		t.Fatalf("expected PATCH /1.0/projects/tenant-a (never PUT), got %s", projPatchMethod)
+	}
+	if projPatchHasDesc {
+		t.Fatalf("empty description must not be sent on PATCH (would wipe existing description)")
+	}
+	if _, forced := projPatchConfig["restricted"]; forced {
+		t.Fatalf("restricted must not be forced to true unless explicitly requested: %+v", projPatchConfig)
+	}
 	if projPatchConfig["restricted.migrations.servers"] != "incus01,incus02" || projPatchConfig["restricted.networks.peers"] != "shared-net" {
 		t.Fatalf("unexpected project restrictions config: %+v", projPatchConfig)
 	}
@@ -271,6 +302,21 @@ func TestIncus78Day1Support(t *testing.T) {
 	if rrCopy.Code != http.StatusOK || !strings.Contains(rrCopy.Body.String(), `"bytes":20`) {
 		t.Fatalf("cross-instance file copy failed: %d %s", rrCopy.Code, rrCopy.Body.String())
 	}
+	// Oversized file (>16 MiB) MUST fail closed with 413 Request Entity Too Large and NEVER write!
+	mu.Lock()
+	writesBefore := fileWriteCount
+	mu.Unlock()
+	rrCopyBig := c.call(t, "POST", "hosts/target/instances/web-01/files/copy", map[string]string{
+		"source_path": "/var/huge.bin", "target_instance": "web-02", "target_path": "/var/huge.bin",
+	})
+	if rrCopyBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized file copy, got %d: %s", rrCopyBig.Code, rrCopyBig.Body.String())
+	}
+	mu.Lock()
+	if fileWriteCount != writesBefore {
+		t.Fatalf("oversized file copy must not write to target instance (writes %d -> %d)", writesBefore, fileWriteCount)
+	}
+	mu.Unlock()
 
 	// 12. Incus 7.8 /internal/debug/locks diagnostic endpoint (admin only).
 	rrLocks := c.call(t, "GET", "hosts/target/debug/locks", nil)

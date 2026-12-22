@@ -302,8 +302,12 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
                   setErr(''); setMsg('');
                   try {
                     await req78(`/api/v1/hosts/${encodeURIComponent(hostId)}/projects/${encodeURIComponent(projForm.project)}/restrictions-78`, {
-                      method: 'PUT',
-                      body: JSON.stringify(projForm),
+                      method: 'PATCH',
+                      body: JSON.stringify({
+                        restricted_migrations_servers: projForm.restricted_migrations_servers,
+                        restricted_networks_peers: projForm.restricted_networks_peers,
+                        ...(projForm.description.trim() ? { description: projForm.description.trim() } : {}),
+                      }),
                     });
                     setMsg(`Updated Incus 7.8 project restrictions on "${projForm.project}".`);
                   } catch (e) { setErr(e instanceof Error ? e.message : 'Project update failed'); }

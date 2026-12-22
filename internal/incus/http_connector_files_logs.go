@@ -311,3 +311,52 @@ func (c *HTTPConnector) GetDebugLocks(ctx context.Context) (string, error) {
 	}
 	return string(raw), nil
 }
+
+// PatchProject merges only the specified config keys (and optional description) into an Incus project
+// via PATCH /1.0/projects/{name}, preserving all existing project limits and restrictions.
+func (c *HTTPConnector) PatchProject(ctx context.Context, name string, description *string, config map[string]string) error {
+	body := map[string]any{}
+	if description != nil {
+		body["description"] = *description
+	}
+	if len(config) > 0 {
+		body["config"] = config
+	}
+	_, _, err := c.doJSON(ctx, http.MethodPatch, "/1.0/projects/"+url.PathEscape(name), body, "", nil)
+	return err
+}
+
+// ReadInstanceFileBounded reads a file from an instance up to maxBytes.
+// If the file exceeds maxBytes, it returns (nil, true, nil) so callers can fail closed (HTTP 413)
+// instead of silently truncating the payload.
+func (c *HTTPConnector) ReadInstanceFileBounded(ctx context.Context, project, name, filePath string, maxBytes int64) ([]byte, bool, error) {
+	if project == "" {
+		project = "default"
+	}
+	p := fmt.Sprintf("/1.0/instances/%s/files?project=%s&path=%s",
+		url.PathEscape(name), url.QueryEscape(project), url.QueryEscape(filePath))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+p, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, false, fmt.Errorf("incus read file HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, true, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, true, nil
+	}
+	return data, false, nil
+}

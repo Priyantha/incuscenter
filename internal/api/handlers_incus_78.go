@@ -9,7 +9,10 @@ import (
 
 	"incuscenter/internal/auth"
 	"incuscenter/internal/incus"
+	"incuscenter/internal/outbound"
 )
+
+const maxInstanceFileCopyBytes int64 = 16 * 1024 * 1024 // 16 MiB hard cap; fail closed with 413 above this
 
 // Incus 7.8 Day-1 Feature Support:
 // - network_type_routed (managed routed networks with ipv4.subnets/ipv6.subnets/parent/vlan/vrf)
@@ -45,6 +48,7 @@ func (s *Server) registerIncus78Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/hosts/{id}/storage-pools/{pool}/volumes/{type}/{volume}/snapshots/{snap}/state", s.authSvc.RequireRole(auth.RoleViewer, s.handleGetVolumeSnapshotState))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/repair", s.authSvc.RequireRole(auth.RoleOperator, s.handleRepairInstance))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/logging/loki", s.authSvc.RequireRole(auth.RoleAdmin, s.handleConfigureLokiLogging))
+	mux.HandleFunc("PATCH /api/v1/hosts/{id}/projects/{name}/restrictions-78", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateProject78Restrictions))
 	mux.HandleFunc("PUT /api/v1/hosts/{id}/projects/{name}/restrictions-78", s.authSvc.RequireRole(auth.RoleAdmin, s.handleUpdateProject78Restrictions))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/files/info", s.authSvc.RequireRole(auth.RoleOperator, s.handleGetInstanceFileInfo))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/instances/{name}/files/copy", s.authSvc.RequireRole(auth.RoleOperator, s.handleCopyInstanceFile))
@@ -293,6 +297,10 @@ func (s *Server) handleConfigureLokiLogging(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "address must be an http:// or https:// Loki endpoint URL")
 		return
 	}
+	if err := outbound.Check(req.Address); err != nil {
+		writeError(w, http.StatusBadRequest, "Loki address blocked by outbound SSRF policy: "+err.Error())
+		return
+	}
 	hc := s.getHTTPConnector(w, r, hostID)
 	if hc == nil {
 		return
@@ -321,37 +329,51 @@ func (s *Server) handleUpdateProject78Restrictions(w http.ResponseWriter, r *htt
 	hostID := r.PathValue("id")
 	projName := r.PathValue("name")
 	var req struct {
-		Description                 string `json:"description"`
-		RestrictedMigrationsServers string `json:"restricted_migrations_servers"`
-		RestrictedNetworksPeers     string `json:"restricted_networks_peers"`
+		Description                 *string `json:"description,omitempty"`
+		Restricted                  *bool   `json:"restricted,omitempty"`
+		RestrictedMigrationsServers string  `json:"restricted_migrations_servers"`
+		RestrictedNetworksPeers     string  `json:"restricted_networks_peers"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	conn, _, err := s.collector.GetConnector(r.Context(), hostID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+	hc := s.getHTTPConnector(w, r, hostID)
+	if hc == nil {
 		return
 	}
-	cfg := map[string]string{
-		"restricted": "true",
+	cfg := map[string]string{}
+	if req.Restricted != nil {
+		if *req.Restricted {
+			cfg["restricted"] = "true"
+		} else {
+			cfg["restricted"] = "false"
+		}
 	}
-	if strings.TrimSpace(req.RestrictedMigrationsServers) != "" {
-		cfg["restricted.migrations.servers"] = strings.TrimSpace(req.RestrictedMigrationsServers)
+	if v := strings.TrimSpace(req.RestrictedMigrationsServers); v != "" {
+		cfg["restricted.migrations.servers"] = v
 	}
-	if strings.TrimSpace(req.RestrictedNetworksPeers) != "" {
-		cfg["restricted.networks.peers"] = strings.TrimSpace(req.RestrictedNetworksPeers)
+	if v := strings.TrimSpace(req.RestrictedNetworksPeers); v != "" {
+		cfg["restricted.networks.peers"] = v
 	}
-	if err := conn.UpdateProject(r.Context(), projName, strings.TrimSpace(req.Description), cfg); err != nil {
-		writeError(w, http.StatusBadGateway, "update project restrictions failed: "+err.Error())
+	var descPtr *string
+	if req.Description != nil && strings.TrimSpace(*req.Description) != "" {
+		d := strings.TrimSpace(*req.Description)
+		descPtr = &d
+	}
+	if len(cfg) == 0 && descPtr == nil {
+		writeError(w, http.StatusBadRequest, "at least one restriction key or description is required")
 		return
 	}
-	s.authSvc.RecordAudit(r.Context(), actor, "project.restrictions.update", "project", hostID+"/"+projName, "success", map[string]any{
-		"restricted.migrations.servers": cfg["restricted.migrations.servers"],
-		"restricted.networks.peers":     cfg["restricted.networks.peers"],
+	// Use PATCH /1.0/projects/{name} so existing project limits, restrictions, and description are preserved.
+	if err := hc.PatchProject(r.Context(), projName, descPtr, cfg); err != nil {
+		writeError(w, http.StatusBadGateway, "patch project restrictions failed: "+err.Error())
+		return
+	}
+	s.authSvc.RecordAudit(r.Context(), actor, "project.restrictions.patch", "project", hostID+"/"+projName, "success", map[string]any{
+		"keys": cfg,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"project": projName, "config": cfg})
+	writeJSON(w, http.StatusOK, map[string]any{"project": projName, "patched_config": cfg})
 }
 
 func (s *Server) handleGetInstanceFileInfo(w http.ResponseWriter, r *http.Request) {
@@ -411,9 +433,8 @@ func (s *Server) handleCopyInstanceFile(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "absolute source_path, target_path, and target_instance are required")
 		return
 	}
-	srcConn, _, err := s.collector.GetConnector(r.Context(), srcHostID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "source host: "+err.Error())
+	srcHC := s.getHTTPConnector(w, r, srcHostID)
+	if srcHC == nil {
 		return
 	}
 	dstConn, _, err := s.collector.GetConnector(r.Context(), req.TargetHostID)
@@ -421,9 +442,18 @@ func (s *Server) handleCopyInstanceFile(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "target host: "+err.Error())
 		return
 	}
-	data, _, err := srcConn.ReadInstanceFile(r.Context(), req.SourceProject, srcName, req.SourcePath)
+	// Pre-check size via HEAD /files so oversized files fail closed (413) before reading or writing.
+	if info, iErr := srcHC.GetInstanceFileInfo(r.Context(), req.SourceProject, srcName, req.SourcePath); iErr == nil && info != nil && info.Size > maxInstanceFileCopyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("source file size (%d bytes) exceeds %d byte copy limit", info.Size, maxInstanceFileCopyBytes))
+		return
+	}
+	data, tooLarge, err := srcHC.ReadInstanceFileBounded(r.Context(), req.SourceProject, srcName, req.SourcePath, maxInstanceFileCopyBytes)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "read source file failed: "+err.Error())
+		return
+	}
+	if tooLarge {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("source file exceeds %d byte copy limit; copy aborted without writing", maxInstanceFileCopyBytes))
 		return
 	}
 	mode := strings.TrimSpace(req.Mode)
