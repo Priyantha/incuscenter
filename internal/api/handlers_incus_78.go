@@ -168,35 +168,75 @@ func (s *Server) handleCreateRoutedNetwork(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	cfg := map[string]string{}
+	clusterCfg := map[string]string{}
+	memberCfg := map[string]string{}
 	if req.IPv4Subnets != "" {
-		cfg["ipv4.subnets"] = req.IPv4Subnets
+		clusterCfg["ipv4.subnets"] = req.IPv4Subnets
 	}
 	if req.IPv6Subnets != "" {
-		cfg["ipv6.subnets"] = req.IPv6Subnets
+		clusterCfg["ipv6.subnets"] = req.IPv6Subnets
 	}
 	if strings.TrimSpace(req.Parent) != "" {
-		cfg["parent"] = strings.TrimSpace(req.Parent)
+		memberCfg["parent"] = strings.TrimSpace(req.Parent)
 	}
 	if strings.TrimSpace(req.VLAN) != "" {
-		cfg["vlan"] = strings.TrimSpace(req.VLAN)
+		memberCfg["vlan"] = strings.TrimSpace(req.VLAN)
 	}
 	if strings.TrimSpace(req.VRF) != "" {
-		cfg["vrf"] = strings.TrimSpace(req.VRF)
+		memberCfg["vrf"] = strings.TrimSpace(req.VRF)
 	}
-	if err := conn.CreateNetwork(r.Context(), req.Name, "routed", strings.TrimSpace(req.Description), cfg); err != nil {
-		writeError(w, http.StatusBadGateway, "create routed network failed: "+err.Error())
-		return
+
+	// On a multi-node Incus cluster, routed networks require per-member (?target=<member>)
+	// preparation followed by the cluster-wide commit.
+	var clusterTargets []string
+	if cms, mErr := conn.ListClusterMembers(r.Context()); mErr == nil && len(cms) > 1 {
+		for _, m := range cms {
+			if strings.EqualFold(m.Status, "Online") {
+				clusterTargets = append(clusterTargets, m.ServerName)
+			}
+		}
+	}
+	if len(clusterTargets) > 1 {
+		hc, ok := conn.(*incus.HTTPConnector)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "cluster-wide routed network creation requires HTTP connector")
+			return
+		}
+		for _, member := range clusterTargets {
+			if err := hc.CreateNetworkForTarget(r.Context(), member, req.Name, "routed", "", memberCfg); err != nil {
+				writeError(w, http.StatusBadGateway, fmt.Sprintf("prepare routed network on member %s failed: %v", member, err))
+				return
+			}
+		}
+		if err := hc.CreateNetworkForTarget(r.Context(), "", req.Name, "routed", strings.TrimSpace(req.Description), clusterCfg); err != nil {
+			writeError(w, http.StatusBadGateway, "commit cluster-wide routed network failed: "+err.Error())
+			return
+		}
+	} else {
+		cfg := map[string]string{}
+		for k, v := range clusterCfg {
+			cfg[k] = v
+		}
+		for k, v := range memberCfg {
+			cfg[k] = v
+		}
+		if err := conn.CreateNetwork(r.Context(), req.Name, "routed", strings.TrimSpace(req.Description), cfg); err != nil {
+			writeError(w, http.StatusBadGateway, "create routed network failed: "+err.Error())
+			return
+		}
 	}
 	s.collector.PollHost(r.Context(), hostID)
 	s.authSvc.RecordAudit(r.Context(), actor, "network.routed.create", "network", hostID+"/"+req.Name, "success", map[string]any{
-		"ipv4_subnets": req.IPv4Subnets,
-		"ipv6_subnets": req.IPv6Subnets,
+		"ipv4_subnets":    req.IPv4Subnets,
+		"ipv6_subnets":    req.IPv6Subnets,
+		"cluster_members": clusterTargets,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"name":   req.Name,
-		"type":   "routed",
-		"config": cfg,
+		"name":            req.Name,
+		"type":            "routed",
+		"cluster_members": clusterTargets,
+		"config":          clusterCfg,
+		"member_config":   memberCfg,
 	})
 }
 
@@ -408,13 +448,15 @@ func (s *Server) handleCopyInstanceFile(w http.ResponseWriter, r *http.Request) 
 	srcHostID := r.PathValue("id")
 	srcName := r.PathValue("name")
 	var req struct {
-		SourceProject  string `json:"source_project"`
-		SourcePath     string `json:"source_path"`
-		TargetHostID   string `json:"target_host_id"`
-		TargetProject  string `json:"target_project"`
-		TargetInstance string `json:"target_instance"`
-		TargetPath     string `json:"target_path"`
-		Mode           string `json:"mode"`
+		SourceProject    string `json:"source_project"`
+		SourcePath       string `json:"source_path"`
+		TargetHostID     string `json:"target_host_id"`
+		TargetProject    string `json:"target_project"`
+		TargetInstance   string `json:"target_instance"`
+		TargetPath       string `json:"target_path"`
+		Mode             string `json:"mode"`
+		Recursive        bool   `json:"recursive"`
+		PreserveSymlinks bool   `json:"preserve_symlinks"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -445,8 +487,60 @@ func (s *Server) handleCopyInstanceFile(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "target host: "+err.Error())
 		return
 	}
-	// Pre-check size via HEAD /files so oversized files fail closed (413) before reading or writing.
-	if info, iErr := srcHC.GetInstanceFileInfo(r.Context(), req.SourceProject, srcName, req.SourcePath); iErr == nil && info != nil && info.Size > maxInstanceFileCopyBytes {
+	// Pre-check type & size via HEAD /files so oversized files fail closed (413) before reading or writing.
+	info, _ := srcHC.GetInstanceFileInfo(r.Context(), req.SourceProject, srcName, req.SourcePath)
+	if info != nil && info.Type == "directory" {
+		if !req.Recursive {
+			writeError(w, http.StatusBadRequest, "source_path is a directory; set recursive=true to copy directories")
+			return
+		}
+		dstHC := s.getHTTPConnector(w, r, req.TargetHostID)
+		if dstHC == nil {
+			return
+		}
+		copiedFiles, totalBytes, tooLarge, copyErr := copyInstanceDirectoryRecursive(r.Context(), srcHC, dstHC, req.SourceProject, srcName, req.TargetProject, req.TargetInstance, req.SourcePath, req.TargetPath, req.PreserveSymlinks, 0)
+		if tooLarge {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("recursive directory copy exceeded %d byte / entry limit", maxInstanceFileCopyBytes))
+			return
+		}
+		if copyErr != nil {
+			writeError(w, http.StatusBadGateway, "recursive directory copy failed: "+copyErr.Error())
+			return
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "instance.file.copy", "instance", srcHostID+"/"+srcName, "success", map[string]any{
+			"source_path": req.SourcePath, "target_instance": req.TargetInstance, "target_path": req.TargetPath,
+			"recursive": true, "entries": copiedFiles, "bytes": totalBytes,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "copied", "recursive": true, "entries": copiedFiles, "bytes": totalBytes,
+			"source_instance": srcName, "target_instance": req.TargetInstance, "target_path": req.TargetPath,
+		})
+		return
+	}
+	if info != nil && info.Type == "symlink" && req.PreserveSymlinks {
+		dstHC := s.getHTTPConnector(w, r, req.TargetHostID)
+		if dstHC == nil {
+			return
+		}
+		targetData, tooLarge, err := srcHC.ReadInstanceFileBounded(r.Context(), req.SourceProject, srcName, req.SourcePath, 4096)
+		if err != nil || tooLarge {
+			writeError(w, http.StatusBadGateway, "read symlink target failed")
+			return
+		}
+		if err := dstHC.WriteInstanceEntry(r.Context(), req.TargetProject, req.TargetInstance, req.TargetPath, "symlink", strings.TrimSpace(string(targetData)), "0777"); err != nil {
+			writeError(w, http.StatusBadGateway, "write symlink failed: "+err.Error())
+			return
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "instance.file.copy", "instance", srcHostID+"/"+srcName, "success", map[string]any{
+			"source_path": req.SourcePath, "target_instance": req.TargetInstance, "target_path": req.TargetPath, "symlink": true,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "copied", "type": "symlink", "symlink_target": strings.TrimSpace(string(targetData)),
+			"source_instance": srcName, "target_instance": req.TargetInstance, "target_path": req.TargetPath,
+		})
+		return
+	}
+	if info != nil && info.Size > maxInstanceFileCopyBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("source file size (%d bytes) exceeds %d byte copy limit", info.Size, maxInstanceFileCopyBytes))
 		return
 	}
@@ -530,15 +624,17 @@ func (s *Server) handleCopyVolumeFile(w http.ResponseWriter, r *http.Request) {
 	srcType := r.PathValue("type")
 	srcVol := r.PathValue("volume")
 	var req struct {
-		SourceProject string `json:"source_project"`
-		SourcePath    string `json:"source_path"`
-		TargetHostID  string `json:"target_host_id"`
-		TargetProject string `json:"target_project"`
-		TargetPool    string `json:"target_pool"`
-		TargetType    string `json:"target_type"`
-		TargetVolume  string `json:"target_volume"`
-		TargetPath    string `json:"target_path"`
-		Mode          string `json:"mode"`
+		SourceProject    string `json:"source_project"`
+		SourcePath       string `json:"source_path"`
+		TargetHostID     string `json:"target_host_id"`
+		TargetProject    string `json:"target_project"`
+		TargetPool       string `json:"target_pool"`
+		TargetType       string `json:"target_type"`
+		TargetVolume     string `json:"target_volume"`
+		TargetPath       string `json:"target_path"`
+		Mode             string `json:"mode"`
+		Recursive        bool   `json:"recursive"`
+		PreserveSymlinks bool   `json:"preserve_symlinks"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -574,7 +670,51 @@ func (s *Server) handleCopyVolumeFile(w http.ResponseWriter, r *http.Request) {
 	if dstHC == nil {
 		return
 	}
-	if info, iErr := srcHC.GetVolumeFileInfo(r.Context(), req.SourceProject, srcPool, srcType, srcVol, req.SourcePath); iErr == nil && info != nil && info.Size > maxInstanceFileCopyBytes {
+	info, _ := srcHC.GetVolumeFileInfo(r.Context(), req.SourceProject, srcPool, srcType, srcVol, req.SourcePath)
+	if info != nil && info.Type == "directory" {
+		if !req.Recursive {
+			writeError(w, http.StatusBadRequest, "source_path is a directory; set recursive=true to copy directories")
+			return
+		}
+		copiedEntries, totalBytes, tooLarge, copyErr := copyVolumeDirectoryRecursive(r.Context(), srcHC, dstHC, req.SourceProject, srcPool, srcType, srcVol, req.TargetProject, req.TargetPool, req.TargetType, req.TargetVolume, req.SourcePath, req.TargetPath, req.PreserveSymlinks, 0)
+		if tooLarge {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("recursive volume directory copy exceeded %d byte / entry limit", maxInstanceFileCopyBytes))
+			return
+		}
+		if copyErr != nil {
+			writeError(w, http.StatusBadGateway, "recursive volume directory copy failed: "+copyErr.Error())
+			return
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "storage.volume.file.copy", "volume", srcHostID+"/"+srcPool+"/"+srcVol, "success", map[string]any{
+			"source_path": req.SourcePath, "target_volume": req.TargetVolume, "target_path": req.TargetPath,
+			"recursive": true, "entries": copiedEntries, "bytes": totalBytes,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "copied", "recursive": true, "entries": copiedEntries, "bytes": totalBytes,
+			"source_volume": srcVol, "target_volume": req.TargetVolume, "target_path": req.TargetPath,
+		})
+		return
+	}
+	if info != nil && info.Type == "symlink" && req.PreserveSymlinks {
+		targetData, tooLarge, lErr := srcHC.ReadVolumeFileBounded(r.Context(), req.SourceProject, srcPool, srcType, srcVol, req.SourcePath, 4096)
+		if lErr != nil || tooLarge {
+			writeError(w, http.StatusBadGateway, "read volume symlink target failed")
+			return
+		}
+		if wErr := dstHC.WriteVolumeEntry(r.Context(), req.TargetProject, req.TargetPool, req.TargetType, req.TargetVolume, req.TargetPath, "symlink", strings.TrimSpace(string(targetData)), "0777"); wErr != nil {
+			writeError(w, http.StatusBadGateway, "write volume symlink failed: "+wErr.Error())
+			return
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "storage.volume.file.copy", "volume", srcHostID+"/"+srcPool+"/"+srcVol, "success", map[string]any{
+			"source_path": req.SourcePath, "target_volume": req.TargetVolume, "target_path": req.TargetPath, "symlink": true,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "copied", "type": "symlink", "symlink_target": strings.TrimSpace(string(targetData)),
+			"source_volume": srcVol, "target_volume": req.TargetVolume, "target_path": req.TargetPath,
+		})
+		return
+	}
+	if info != nil && info.Size > maxInstanceFileCopyBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("source volume file size (%d bytes) exceeds %d byte copy limit", info.Size, maxInstanceFileCopyBytes))
 		return
 	}

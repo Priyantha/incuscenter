@@ -44,7 +44,7 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
   // File info & copy forms
   const [fileInfoForm, setFileInfoForm] = useState({ project: 'default', instance: '', path: '/etc/hosts' });
   const [fileInfoResult, setFileInfoResult] = useState<Record<string, unknown> | null>(null);
-  const [fileCopyForm, setFileCopyForm] = useState({ source_instance: '', source_path: '/etc/hosts', target_host_id: '', target_instance: '', target_path: '/tmp/hosts.copy', mode: '0644' });
+  const [fileCopyForm, setFileCopyForm] = useState({ source_instance: '', source_path: '/etc/hosts', target_host_id: '', target_instance: '', target_path: '/tmp/hosts.copy', mode: '0644', recursive: false, preserve_symlinks: true });
 
   // Loki multi-tenant form (admin)
   const [lokiForm, setLokiForm] = useState({ name: 'loki01', address: 'https://loki.example.com', tenant: 'incus', types: 'lifecycle,logging' });
@@ -53,10 +53,28 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
   const [projForm, setProjForm] = useState({ project: '', restricted_migrations_servers: '', restricted_networks_peers: '', description: '' });
 
   // Volume File Info & Copy (#6, #7) + Image Upload with Alias Description (#14)
-  const [volFileForm, setVolFileForm] = useState({ pool: 'default', volume: '', path: '/data/config', target_volume: '', target_path: '/data/config.bak' });
+  const [volFileForm, setVolFileForm] = useState({ pool: 'default', volume: '', path: '/data/config', target_volume: '', target_path: '/data/config.bak', recursive: false, preserve_symlinks: true });
   const [volFileResult, setVolFileResult] = useState<Record<string, unknown> | null>(null);
   const [imgUploadForm, setImgUploadForm] = useState({ alias: '', alias_description: '', public: false });
   const [imgFile, setImgFile] = useState<File | null>(null);
+
+  // Virtual Hardware & CPU Topology Editor (v0.10)
+  const [hwForm, setHwForm] = useState({
+    instance: '', project: 'default',
+    limits_cpu: '', limits_cpu_nodes: '', limits_cpu_allowance: '', limits_cpu_priority: '',
+    secure_boot: '' as '' | 'true' | 'false', security_csm: '' as '' | 'true' | 'false', boot_autostart: '' as '' | 'true' | 'false',
+    gpu_pci: '', gpu_type: 'physical', gpu_mig_ci: '', gpu_mig_gi: '',
+    pci_address: '', pci_rebar: false,
+    usb_vendor: '', usb_product: '',
+    enable_tpm: false,
+  });
+
+  // Content Library Multi-Host Sync (v0.10)
+  const [syncForm, setSyncForm] = useState({ alias: '', fingerprint: '', target_host_ids: [] as string[], public: false });
+
+  // Custom Volume Backup Import (v0.10)
+  const [volImportForm, setVolImportForm] = useState({ pool: 'default', name: '' });
+  const [volImportFile, setVolImportFile] = useState<File | null>(null);
 
   // Debug locks (admin)
   const [debugLocks, setDebugLocks] = useState('');
@@ -245,12 +263,18 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
                 <input placeholder="Source path (/etc/hosts)" value={fileCopyForm.source_path} onChange={(e) => setFileCopyForm({ ...fileCopyForm, source_path: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
                 <input placeholder="Target instance" value={fileCopyForm.target_instance} onChange={(e) => setFileCopyForm({ ...fileCopyForm, target_instance: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
                 <input placeholder="Target path (/tmp/hosts)" value={fileCopyForm.target_path} onChange={(e) => setFileCopyForm({ ...fileCopyForm, target_path: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                  <input type="checkbox" checked={fileCopyForm.recursive} onChange={(e) => setFileCopyForm({ ...fileCopyForm, recursive: e.target.checked })} /> Recursive (-r)
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                  <input type="checkbox" checked={fileCopyForm.preserve_symlinks} onChange={(e) => setFileCopyForm({ ...fileCopyForm, preserve_symlinks: e.target.checked })} /> Preserve symlinks
+                </label>
                 <button
                   disabled={!fileCopyForm.source_instance || !fileCopyForm.target_instance}
                   onClick={async () => {
                     setErr(''); setMsg('');
                     try {
-                      const r = await req78<{ bytes: number }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(fileCopyForm.source_instance)}/files/copy`, {
+                      const r = await req78<{ bytes: number; entries?: number; recursive?: boolean }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(fileCopyForm.source_instance)}/files/copy`, {
                         method: 'POST',
                         body: JSON.stringify({
                           source_path: fileCopyForm.source_path,
@@ -258,9 +282,13 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
                           target_instance: fileCopyForm.target_instance,
                           target_path: fileCopyForm.target_path,
                           mode: fileCopyForm.mode,
+                          recursive: fileCopyForm.recursive,
+                          preserve_symlinks: fileCopyForm.preserve_symlinks,
                         }),
                       });
-                      setMsg(`Copied ${r.bytes} bytes to ${fileCopyForm.target_instance}:${fileCopyForm.target_path}.`);
+                      setMsg(r.recursive
+                        ? `Copied ${r.entries || 0} entries (${r.bytes} bytes) recursively to ${fileCopyForm.target_instance}:${fileCopyForm.target_path}.`
+                        : `Copied ${r.bytes} bytes to ${fileCopyForm.target_instance}:${fileCopyForm.target_path}.`);
                     } catch (e) { setErr(e instanceof Error ? e.message : 'File copy failed'); }
                   }}
                   className="col-span-2 flex items-center justify-center gap-1 px-3 py-1.5 rounded bg-[#087363] text-white font-semibold cursor-pointer disabled:opacity-40"
@@ -374,16 +402,20 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
                     onClick={async () => {
                       setErr(''); setMsg('');
                       try {
-                        const r = await req78<{ bytes: number }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(volFileForm.pool)}/volumes/custom/${encodeURIComponent(volFileForm.volume)}/files/copy`, {
+                        const r = await req78<{ bytes: number; entries?: number; recursive?: boolean }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(volFileForm.pool)}/volumes/custom/${encodeURIComponent(volFileForm.volume)}/files/copy`, {
                           method: 'POST',
                           body: JSON.stringify({
                             source_path: volFileForm.path,
                             target_pool: volFileForm.pool,
                             target_volume: volFileForm.target_volume,
                             target_path: volFileForm.target_path,
+                            recursive: volFileForm.recursive,
+                            preserve_symlinks: volFileForm.preserve_symlinks,
                           }),
                         });
-                        setMsg(`Copied ${r.bytes} bytes to volume ${volFileForm.target_volume}:${volFileForm.target_path}.`);
+                        setMsg(r.recursive
+                          ? `Copied ${r.entries || 0} volume entries (${r.bytes} bytes) recursively to ${volFileForm.target_volume}:${volFileForm.target_path}.`
+                          : `Copied ${r.bytes} bytes to volume ${volFileForm.target_volume}:${volFileForm.target_path}.`);
                       } catch (e) { setErr(e instanceof Error ? e.message : 'Volume file copy failed'); }
                     }}
                     className="flex-1 px-2 py-1 rounded bg-[#087363] text-white font-semibold cursor-pointer disabled:opacity-40"
@@ -391,6 +423,14 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
                     Copy
                   </button>
                 </div>
+              </div>
+              <div className="flex items-center gap-4 text-[11px] text-slate-600 dark:text-slate-300">
+                <label className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={volFileForm.recursive} onChange={(e) => setVolFileForm({ ...volFileForm, recursive: e.target.checked })} /> Recursive (-r)
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={volFileForm.preserve_symlinks} onChange={(e) => setVolFileForm({ ...volFileForm, preserve_symlinks: e.target.checked })} /> Preserve symlinks
+                </label>
               </div>
               {volFileResult && <pre className="p-2 rounded bg-slate-950 text-emerald-300 text-[11px] overflow-x-auto">{JSON.stringify(volFileResult, null, 2)}</pre>}
             </div>
@@ -432,6 +472,154 @@ export const Incus78Panel: React.FC<Props> = ({ snapshots, userRole }) => {
               >
                 Upload Image
               </button>
+            </div>
+          ) : (
+            <div className="text-slate-400">Operator role required.</div>
+          )}
+        </div>
+
+        {/* Virtual Hardware & CPU Topology Editor */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-2.5 text-xs">
+          <h4 className="font-bold text-slate-900 dark:text-slate-100">Virtual Hardware & CPU Topology Editor (GPU / SR-IOV / MIG / PCI ReBAR / USB / vTPM)</h4>
+          {canOperate ? (
+            <div className="space-y-2">
+              <div className="grid grid-cols-3 gap-2">
+                <select value={hwForm.instance} onChange={(e) => setHwForm({ ...hwForm, instance: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
+                  <option value="">Select instance...</option>
+                  {hostInstances.map((i) => <option key={i.name} value={i.name}>{i.name} ({i.type})</option>)}
+                </select>
+                <input placeholder="limits.cpu (e.g. 4 or 0-3)" value={hwForm.limits_cpu} onChange={(e) => setHwForm({ ...hwForm, limits_cpu: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="limits.cpu.nodes (NUMA)" value={hwForm.limits_cpu_nodes} onChange={(e) => setHwForm({ ...hwForm, limits_cpu_nodes: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <select value={hwForm.gpu_type} onChange={(e) => setHwForm({ ...hwForm, gpu_type: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
+                  <option value="physical">GPU: physical</option>
+                  <option value="sriov">GPU: SR-IOV</option>
+                  <option value="mdev">GPU: vGPU (mdev)</option>
+                  <option value="mig">GPU: NVIDIA MIG</option>
+                </select>
+                <input placeholder="GPU PCI (e.g. 0000:01:00.0)" value={hwForm.gpu_pci} onChange={(e) => setHwForm({ ...hwForm, gpu_pci: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                <input placeholder="PCI Passthrough addr" value={hwForm.pci_address} onChange={(e) => setHwForm({ ...hwForm, pci_address: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                <input placeholder="USB vendorid (e.g. 046d)" value={hwForm.usb_vendor} onChange={(e) => setHwForm({ ...hwForm, usb_vendor: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                <input placeholder="USB productid (e.g. c52b)" value={hwForm.usb_product} onChange={(e) => setHwForm({ ...hwForm, usb_product: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                <select value={hwForm.secure_boot} onChange={(e) => setHwForm({ ...hwForm, secure_boot: e.target.value as '' | 'true' | 'false' })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
+                  <option value="">SecureBoot: unchanged</option>
+                  <option value="true">SecureBoot: on</option>
+                  <option value="false">SecureBoot: off</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-600 dark:text-slate-300">
+                <label className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={hwForm.pci_rebar} onChange={(e) => setHwForm({ ...hwForm, pci_rebar: e.target.checked })} /> PCI ReBAR
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={hwForm.enable_tpm} onChange={(e) => setHwForm({ ...hwForm, enable_tpm: e.target.checked })} /> Attach vTPM 2.0
+                </label>
+                <button
+                  disabled={!hwForm.instance}
+                  onClick={async () => {
+                    setErr(''); setMsg('');
+                    const body: Record<string, unknown> = { project: hwForm.project };
+                    if (hwForm.limits_cpu.trim()) body.limits_cpu = hwForm.limits_cpu.trim();
+                    if (hwForm.limits_cpu_nodes.trim()) body.limits_cpu_nodes = hwForm.limits_cpu_nodes.trim();
+                    if (hwForm.secure_boot !== '') body.secure_boot = hwForm.secure_boot === 'true';
+                    if (hwForm.gpu_pci.trim()) body.gpu = { pci: hwForm.gpu_pci.trim(), gputype: hwForm.gpu_type, mig_ci: hwForm.gpu_mig_ci.trim(), mig_gi: hwForm.gpu_mig_gi.trim() };
+                    if (hwForm.pci_address.trim()) body.pci = { address: hwForm.pci_address.trim(), rebar: hwForm.pci_rebar };
+                    if (hwForm.usb_vendor.trim() || hwForm.usb_product.trim()) body.usb = { vendorid: hwForm.usb_vendor.trim(), productid: hwForm.usb_product.trim() };
+                    if (hwForm.enable_tpm) body.enable_tpm = true;
+                    try {
+                      await req78(`/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(hwForm.instance)}/hardware`, {
+                        method: 'PUT',
+                        body: JSON.stringify(body),
+                      });
+                      setMsg(`Updated virtual hardware on "${hwForm.instance}".`);
+                    } catch (e) { setErr(e instanceof Error ? e.message : 'Hardware update failed'); }
+                  }}
+                  className="ml-auto px-3 py-1.5 rounded bg-[#087363] text-white font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  Apply Hardware Patch
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="text-slate-400">Operator role required.</div>
+          )}
+        </div>
+
+        {/* Content Library Multi-Host Sync & Custom Volume Backup Import */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3 text-xs">
+          <h4 className="font-bold text-slate-900 dark:text-slate-100">Content Library Multi-Host Image Sync & Volume Backup Import</h4>
+          {canOperate ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                <input placeholder="Registered alias (e.g. ubuntu-gold)" value={syncForm.alias} onChange={(e) => setSyncForm({ ...syncForm, alias: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="Fingerprint (optional if alias registered)" value={syncForm.fingerprint} onChange={(e) => setSyncForm({ ...syncForm, fingerprint: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {snapshots.filter((s) => s.host.id !== hostId).map((s) => (
+                  <label key={s.host.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px]">
+                    <input
+                      type="checkbox"
+                      checked={syncForm.target_host_ids.includes(s.host.id)}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                          ? [...syncForm.target_host_ids, s.host.id]
+                          : syncForm.target_host_ids.filter((id) => id !== s.host.id);
+                        setSyncForm({ ...syncForm, target_host_ids: next });
+                      }}
+                    />
+                    {s.host.name}
+                  </label>
+                ))}
+              </div>
+              <button
+                disabled={(!syncForm.alias && !syncForm.fingerprint) || syncForm.target_host_ids.length === 0}
+                onClick={async () => {
+                  setErr(''); setMsg('');
+                  try {
+                    const r = await req78<{ bytes: number; results: Array<{ host_id: string; status: string }> }>('/api/v1/images/library/sync', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        alias: syncForm.alias.trim(),
+                        fingerprint: syncForm.fingerprint.trim(),
+                        source_host_id: hostId,
+                        target_host_ids: syncForm.target_host_ids,
+                        public: syncForm.public,
+                      }),
+                    });
+                    setMsg(`Synced golden image (${r.bytes} bytes) to ${r.results.length} target host(s).`);
+                  } catch (e) { setErr(e instanceof Error ? e.message : 'Image sync failed'); }
+                }}
+                className="px-3 py-1.5 rounded bg-slate-800 text-white font-semibold cursor-pointer disabled:opacity-40"
+              >
+                Sync Golden Image to Selected Hosts
+              </button>
+
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-2.5 grid grid-cols-3 gap-2">
+                <input placeholder="Target pool (default)" value={volImportForm.pool} onChange={(e) => setVolImportForm({ ...volImportForm, pool: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input placeholder="New volume name (optional)" value={volImportForm.name} onChange={(e) => setVolImportForm({ ...volImportForm, name: e.target.value })} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                <input type="file" onChange={(e) => setVolImportFile(e.target.files?.[0] || null)} className="text-[11px]" />
+                <button
+                  disabled={!volImportFile || !volImportForm.pool}
+                  onClick={async () => {
+                    if (!volImportFile) return;
+                    setErr(''); setMsg('');
+                    try {
+                      const q = volImportForm.name.trim() ? `?name=${encodeURIComponent(volImportForm.name.trim())}` : '';
+                      const res = await fetch(`/api/v1/hosts/${encodeURIComponent(hostId)}/storage-pools/${encodeURIComponent(volImportForm.pool)}/volumes/custom/import-backup${q}`, {
+                        method: 'POST',
+                        credentials: 'include',
+                        headers: { 'Content-Type': 'application/octet-stream' },
+                        body: volImportFile,
+                      });
+                      const d = await res.json().catch(() => ({}));
+                      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+                      setMsg(`Imported custom volume backup into pool "${volImportForm.pool}".`);
+                    } catch (e) { setErr(e instanceof Error ? e.message : 'Volume backup import failed'); }
+                  }}
+                  className="col-span-3 px-3 py-1.5 rounded bg-[#087363] text-white font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  Import Custom Volume Backup (.tar.gz)
+                </button>
+              </div>
             </div>
           ) : (
             <div className="text-slate-400">Operator role required.</div>

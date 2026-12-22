@@ -537,3 +537,132 @@ func (c *HTTPConnector) UploadImageWithAliases(ctx context.Context, project stri
 	_ = json.NewDecoder(resp.Body).Decode(&env)
 	return &env.Metadata, nil
 }
+
+// WriteInstanceEntry creates a directory or symlink inside an instance (X-Incus-type: directory|symlink).
+func (c *HTTPConnector) WriteInstanceEntry(ctx context.Context, project, name, filePath, entryType, content, mode string) error {
+	if project == "" {
+		project = "default"
+	}
+	if mode == "" {
+		mode = "0755"
+	}
+	p := fmt.Sprintf("/1.0/instances/%s/files?project=%s&path=%s",
+		url.PathEscape(name), url.QueryEscape(project), url.QueryEscape(filePath))
+	var body io.Reader
+	if content != "" {
+		body = strings.NewReader(content)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Incus-type", entryType)
+	req.Header.Set("X-Incus-mode", mode)
+	req.Header.Set("X-Incus-write", "overwrite")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("incus write instance %s HTTP %d: %s", entryType, resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// ListVolumeDirectory lists entries in a custom storage volume directory.
+func (c *HTTPConnector) ListVolumeDirectory(ctx context.Context, project, pool, volType, volume, dirPath string) ([]string, bool, error) {
+	if project == "" {
+		project = "default"
+	}
+	if volType == "" {
+		volType = "custom"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/%s/%s/files?project=%s&path=%s",
+		url.PathEscape(pool), url.PathEscape(volType), url.PathEscape(volume),
+		url.QueryEscape(project), url.QueryEscape(dirPath))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+p, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, false, fmt.Errorf("incus list volume dir HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	ftype := strings.ToLower(resp.Header.Get("X-Incus-type"))
+	if ftype == "" {
+		ftype = strings.ToLower(resp.Header.Get("X-LXD-type"))
+	}
+	if ftype != "directory" {
+		return nil, false, nil
+	}
+	var env struct {
+		Metadata []string `json:"metadata"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		return nil, true, err
+	}
+	return env.Metadata, true, nil
+}
+
+// WriteVolumeEntry creates a directory or symlink inside a custom storage volume.
+func (c *HTTPConnector) WriteVolumeEntry(ctx context.Context, project, pool, volType, volume, filePath, entryType, content, mode string) error {
+	if project == "" {
+		project = "default"
+	}
+	if volType == "" {
+		volType = "custom"
+	}
+	if mode == "" {
+		mode = "0755"
+	}
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/%s/%s/files?project=%s&path=%s",
+		url.PathEscape(pool), url.PathEscape(volType), url.PathEscape(volume),
+		url.QueryEscape(project), url.QueryEscape(filePath))
+	var body io.Reader
+	if content != "" {
+		body = strings.NewReader(content)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Incus-type", entryType)
+	req.Header.Set("X-Incus-mode", mode)
+	req.Header.Set("X-Incus-write", "overwrite")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("incus write volume %s HTTP %d: %s", entryType, resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// PatchInstanceHardware merges device and config patches into an instance via PATCH /1.0/instances/{name}.
+func (c *HTTPConnector) PatchInstanceHardware(ctx context.Context, project, name string, config map[string]string, devices map[string]map[string]string) (*Operation, error) {
+	if project == "" {
+		project = "default"
+	}
+	p := fmt.Sprintf("/1.0/instances/%s?project=%s", url.PathEscape(name), url.QueryEscape(project))
+	body := map[string]any{}
+	if len(config) > 0 {
+		body["config"] = config
+	}
+	if len(devices) > 0 {
+		body["devices"] = devices
+	}
+	_, op, err := c.doJSON(ctx, http.MethodPatch, p, body, "", nil)
+	return op, err
+}

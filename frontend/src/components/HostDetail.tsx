@@ -922,6 +922,42 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
             )}
 
             <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              {canSync && (
+                <div className="px-4 py-2 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-600">
+                    Custom volumes support online/offline resize (including Incus 7.8 QCOW2 block growth while VM is stopped) and backup archive import/export.
+                  </span>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-teal-300 bg-white hover:bg-teal-50 text-teal-800 font-semibold cursor-pointer">
+                    Import Volume Backup (.tar.gz)
+                    <input
+                      type="file"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        const defaultPool = snapshot.storage_pools[0]?.name || 'default';
+                        const pool = window.prompt('Target storage pool for backup import:', defaultPool);
+                        if (!pool?.trim()) return;
+                        const volName = window.prompt('Optional new custom volume name (leave empty to keep archive name):', '');
+                        const q = volName?.trim() ? `?name=${encodeURIComponent(volName.trim())}` : '';
+                        try {
+                          const resp = await fetch(
+                            `/api/v1/hosts/${encodeURIComponent(host.id)}/storage-pools/${encodeURIComponent(pool.trim())}/volumes/custom/import-backup${q}`,
+                            { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/octet-stream' }, body: file }
+                          );
+                          const data = await resp.json().catch(() => ({}));
+                          if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+                          setVolMsg(`Imported custom volume backup into pool "${pool.trim()}".`);
+                          onSync();
+                        } catch (err) {
+                          window.alert(err instanceof Error ? err.message : 'Volume backup import failed');
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                   <tr>
@@ -979,19 +1015,24 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, canSync, onSyn
                             <span className="inline-flex items-center gap-1 shrink-0">
                               <button
                                 onClick={async () => {
-                                  const next = window.prompt(`New quota size for ${v.pool}/${v.name} (e.g. 50GiB):`, v.config?.size || '20GiB');
+                                  const isBlock = v.content_type === 'block';
+                                  const hint = isBlock
+                                    ? `New size for block/QCOW2 volume ${v.pool}/${v.name} (Incus 7.8 supports growing QCOW2 volumes while the VM is stopped; e.g. 50GiB):`
+                                    : `New quota size for ${v.pool}/${v.name} (e.g. 50GiB):`;
+                                  const next = window.prompt(hint, v.config?.size || '20GiB');
                                   if (!next?.trim()) return;
                                   try {
                                     await api.resizeStorageVolume(host.id, v.pool, v.type, v.name, next.trim());
+                                    setVolMsg(`Resized ${v.pool}/${v.name} to ${next.trim()}.`);
                                     onSync();
                                   } catch (err) {
                                     window.alert(err instanceof Error ? err.message : 'Resize failed');
                                   }
                                 }}
                                 className="text-[10px] px-1.5 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
-                                title="Resize custom volume quota"
+                                title={v.content_type === 'block' ? 'Resize custom block/QCOW2 volume (supported while attached VM is stopped in Incus 7.8)' : 'Resize custom volume quota'}
                               >
-                                Resize
+                                {v.content_type === 'block' ? 'Grow QCOW2' : 'Resize'}
                               </button>
                               <button
                                 onClick={async () => {

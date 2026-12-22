@@ -1544,6 +1544,12 @@ func (c *HTTPConnector) ResizeStorageVolume(ctx context.Context, pool, volType, 
 }
 
 func (c *HTTPConnector) CreateNetwork(ctx context.Context, name, netType, description string, config map[string]string) error {
+	return c.CreateNetworkForTarget(ctx, "", name, netType, description, config)
+}
+
+// CreateNetworkForTarget creates a network on a specific cluster member (?target=<member>)
+// or commits a cluster-wide / standalone network when target is empty.
+func (c *HTTPConnector) CreateNetworkForTarget(ctx context.Context, target, name, netType, description string, config map[string]string) error {
 	if netType == "" {
 		netType = "bridge"
 	}
@@ -1556,7 +1562,11 @@ func (c *HTTPConnector) CreateNetwork(ctx context.Context, name, netType, descri
 		"description": description,
 		"config":      config,
 	}
-	_, _, err := c.doJSON(ctx, http.MethodPost, "/1.0/networks", body, "", nil)
+	p := "/1.0/networks"
+	if strings.TrimSpace(target) != "" {
+		p += "?target=" + url.QueryEscape(strings.TrimSpace(target))
+	}
+	_, _, err := c.doJSON(ctx, http.MethodPost, p, body, "", nil)
 	return err
 }
 

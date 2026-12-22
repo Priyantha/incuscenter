@@ -7,11 +7,19 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"incuscenter/internal/auth"
 	"incuscenter/internal/billing"
 	"incuscenter/internal/incus"
+)
+
+var (
+	haRestartLockMu      sync.Mutex
+	haRestartInFlight    = map[string]bool{}
+	computeDRSCooldownMu sync.Mutex
+	computeDRSCooldowns  = map[string]time.Time{}
 )
 
 // v0.8.0 closes the catalog gaps that Incus can actually enforce:
@@ -470,9 +478,14 @@ func storageIsShared(driver string) bool {
 }
 
 func (s *Server) handleHARestartPlan(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
 	var req struct {
-		FailedHostID string              `json:"failed_host_id"`
-		Instances    []haRestartInstance `json:"instances"`
+		FailedHostID     string              `json:"failed_host_id"`
+		HostID           string              `json:"host_id"`
+		TargetMember     string              `json:"target_member"`
+		Execute          bool                `json:"execute"`
+		FencingConfirmed bool                `json:"fencing_confirmed"`
+		Instances        []haRestartInstance `json:"instances"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -484,22 +497,126 @@ func (s *Server) handleHARestartPlan(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 		Reason string `json:"reason"`
 	}
-	out := make([]decision, 0, len(req.Instances))
-	restartable := 0
-	for _, inst := range req.Instances {
-		if storageIsShared(inst.Driver) {
-			restartable++
-			out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "eligible", Reason: "root pool is shared; a restart on another member is possible"})
-		} else {
-			out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "refused", Reason: "root pool is local; refusing restart rather than claiming vSphere HA"})
+	if req.Execute {
+		if strings.TrimSpace(req.HostID) == "" {
+			writeError(w, http.StatusBadRequest, "host_id is required when execute=true")
+			return
+		}
+		if !req.FencingConfirmed {
+			writeError(w, http.StatusConflict, "autonomous HA restart refused: fencing_confirmed=true is required to prevent split-brain")
+			return
+		}
+		lockKey := strings.TrimSpace(req.FailedHostID)
+		if lockKey == "" {
+			lockKey = strings.TrimSpace(req.HostID)
+		}
+		haRestartLockMu.Lock()
+		if haRestartInFlight[lockKey] {
+			haRestartLockMu.Unlock()
+			writeError(w, http.StatusConflict, "HA restart already in progress for "+lockKey)
+			return
+		}
+		haRestartInFlight[lockKey] = true
+		haRestartLockMu.Unlock()
+		defer func() {
+			haRestartLockMu.Lock()
+			delete(haRestartInFlight, lockKey)
+			haRestartLockMu.Unlock()
+		}()
+	}
+
+	var conn incus.Connector
+	if req.Execute {
+		var err error
+		conn, _, err = s.collector.GetConnector(r.Context(), req.HostID)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "host connector unavailable: "+err.Error())
+			return
 		}
 	}
+
+	out := make([]decision, 0, len(req.Instances))
+	restartable := 0
+	restarted := 0
+	var execErrors []string
+	for _, inst := range req.Instances {
+		if !storageIsShared(inst.Driver) {
+			out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "refused", Reason: "root pool is local; refusing restart rather than claiming shared-storage HA"})
+			continue
+		}
+		restartable++
+		if !req.Execute {
+			out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "eligible", Reason: "root pool is shared; a restart on another member is possible"})
+			continue
+		}
+		proj := inst.Project
+		if proj == "" {
+			proj = "default"
+		}
+		if strings.TrimSpace(req.TargetMember) != "" {
+			if hc, ok := conn.(*incus.HTTPConnector); ok {
+				migOp, mErr := hc.MigrateInstanceIntraCluster(r.Context(), proj, inst.Name, strings.TrimSpace(req.TargetMember), inst.Name, "", false, false)
+				if mErr != nil {
+					execErrors = append(execErrors, fmt.Sprintf("%s migrate: %v", inst.Name, mErr))
+					out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "failed", Reason: "migrate failed: " + mErr.Error()})
+					continue
+				}
+				if migOp != nil && migOp.ID != "" {
+					if _, wErr := conn.WaitOperation(r.Context(), migOp.ID); wErr != nil {
+						execErrors = append(execErrors, fmt.Sprintf("%s migrate wait: %v", inst.Name, wErr))
+						out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "failed", Reason: "migrate wait failed: " + wErr.Error()})
+						continue
+					}
+				}
+			}
+		}
+		startOp, sErr := conn.UpdateInstanceState(r.Context(), proj, inst.Name, "start", false, 60)
+		if sErr != nil {
+			execErrors = append(execErrors, fmt.Sprintf("%s start: %v", inst.Name, sErr))
+			out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "failed", Reason: "start failed: " + sErr.Error()})
+			continue
+		}
+		if startOp != nil && startOp.ID != "" {
+			if _, wErr := conn.WaitOperation(r.Context(), startOp.ID); wErr != nil {
+				execErrors = append(execErrors, fmt.Sprintf("%s start wait: %v", inst.Name, wErr))
+				out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "failed", Reason: "start wait failed: " + wErr.Error()})
+				continue
+			}
+		}
+		restarted++
+		out = append(out, decision{Name: inst.Name, Driver: inst.Driver, Action: "restarted", Reason: "started on shared storage after confirmed fencing"})
+	}
+
+	if req.Execute {
+		auditStatus := "success"
+		httpCode := http.StatusOK
+		if len(execErrors) > 0 {
+			auditStatus = "failed"
+			httpCode = http.StatusBadGateway
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "ha.restart.execute", "host", req.FailedHostID, auditStatus, map[string]any{
+			"host_id":       req.HostID,
+			"target_member": req.TargetMember,
+			"restarted":     restarted,
+			"errors":        execErrors,
+		})
+		writeJSON(w, httpCode, map[string]any{
+			"failed_host_id": req.FailedHostID,
+			"executed":       true,
+			"restartable":    restartable,
+			"restarted":      restarted,
+			"errors":         execErrors,
+			"decisions":      out,
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"failed_host_id": req.FailedHostID,
 		"executed":       false,
 		"restartable":    restartable,
 		"decisions":      out,
-		"note":           "Plan only. IncusCenter does not power on local-disk workloads after a host failure.",
+		"note":           "Plan only (pass execute=true with fencing_confirmed=true to execute shared-storage restarts). Local-disk workloads are always refused.",
 	})
 }
 
@@ -535,8 +652,14 @@ func planComputeRebalance(hosts []computeHostLoad) (bool, string, string, string
 }
 
 func (s *Server) handleComputeDRSTick(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
 	var req struct {
-		Hosts []struct {
+		HostID       string `json:"host_id"`
+		Project      string `json:"project"`
+		InstanceName string `json:"instance_name"`
+		Execute      bool   `json:"execute"`
+		CooldownSec  int    `json:"cooldown_sec"`
+		Hosts        []struct {
 			Name     string  `json:"name"`
 			MemKnown bool    `json:"mem_known"`
 			MemPct   float64 `json:"mem_pct"`
@@ -551,20 +674,87 @@ func (s *Server) handleComputeDRSTick(w http.ResponseWriter, r *http.Request) {
 		loads = append(loads, computeHostLoad{Name: h.Name, MemKnown: h.MemKnown, MemPct: h.MemPct})
 	}
 	ok, reason, from, to := planComputeRebalance(loads)
+	if !req.Execute || !ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"move":     ok,
+			"executed": false,
+			"reason":   reason,
+			"from":     from,
+			"to":       to,
+			"limit":    1,
+			"note":     "Decision only (pass execute=true with host_id and instance_name to execute one cooldown-gated live move).",
+		})
+		return
+	}
+	if strings.TrimSpace(req.HostID) == "" || strings.TrimSpace(req.InstanceName) == "" {
+		writeError(w, http.StatusBadRequest, "host_id and instance_name are required when execute=true")
+		return
+	}
+	proj := strings.TrimSpace(req.Project)
+	if proj == "" {
+		proj = "default"
+	}
+	cooldown := time.Duration(req.CooldownSec) * time.Second
+	if cooldown <= 0 {
+		cooldown = 15 * time.Minute
+	}
+	cdKey := req.HostID + "/" + proj + "/" + req.InstanceName
+	computeDRSCooldownMu.Lock()
+	if last, exists := computeDRSCooldowns[cdKey]; exists && time.Since(last) < cooldown {
+		rem := int((cooldown - time.Since(last)).Seconds())
+		computeDRSCooldownMu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"move":            true,
+			"executed":        false,
+			"from":            from,
+			"to":              to,
+			"cooldown_remain": rem,
+			"error":           fmt.Sprintf("compute DRS cooldown active for %s (%ds remaining)", req.InstanceName, rem),
+		})
+		return
+	}
+	computeDRSCooldownMu.Unlock()
+
+	hc := s.getHTTPConnector(w, r, req.HostID)
+	if hc == nil {
+		return
+	}
+	op, err := hc.MigrateInstanceIntraCluster(r.Context(), proj, req.InstanceName, to, req.InstanceName, "", true, false)
+	if err != nil {
+		s.authSvc.RecordAudit(r.Context(), actor, "compute_drs.execute", "instance", cdKey, "failed", map[string]any{"from": from, "to": to, "error": err.Error()})
+		writeError(w, http.StatusBadGateway, "compute DRS migration failed: "+err.Error())
+		return
+	}
+	if op != nil && op.ID != "" {
+		if _, wErr := hc.WaitOperation(r.Context(), op.ID); wErr != nil {
+			s.authSvc.RecordAudit(r.Context(), actor, "compute_drs.execute", "instance", cdKey, "failed", map[string]any{"from": from, "to": to, "error": wErr.Error()})
+			writeError(w, http.StatusBadGateway, "compute DRS migration operation failed: "+wErr.Error())
+			return
+		}
+	}
+	computeDRSCooldownMu.Lock()
+	computeDRSCooldowns[cdKey] = time.Now().UTC()
+	computeDRSCooldownMu.Unlock()
+	s.authSvc.RecordAudit(r.Context(), actor, "compute_drs.execute", "instance", cdKey, "success", map[string]any{"from": from, "to": to, "reason": reason})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"move":   ok,
-		"reason": reason,
-		"from":   from,
-		"to":     to,
-		"limit":  1,
-		"note":   "Decision only. A move still goes through the existing migration limits and is not started by this tick.",
+		"move":     true,
+		"executed": true,
+		"instance": req.InstanceName,
+		"from":     from,
+		"to":       to,
+		"reason":   reason,
+		"limit":    1,
 	})
 }
 
 func (s *Server) handleMaintenancePlan(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
 	var req struct {
-		Member    string              `json:"member"`
-		Instances []haRestartInstance `json:"instances"`
+		HostID       string              `json:"host_id"`
+		Member       string              `json:"member"`
+		TargetMember string              `json:"target_member"`
+		Execute      bool                `json:"execute"`
+		Instances    []haRestartInstance `json:"instances"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -576,13 +766,70 @@ func (s *Server) handleMaintenancePlan(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 		Reason string `json:"reason"`
 	}
-	out := []row{}
-	for _, inst := range req.Instances {
-		if storageIsShared(inst.Driver) {
-			out = append(out, row{inst.Name, inst.Driver, "migrate", "use the storage migration path; do not call cluster evacuate for this disk"})
-		} else {
-			out = append(out, row{inst.Name, inst.Driver, "blocked", "local root disk cannot be moved by a maintenance evacuate"})
+	var hc *incus.HTTPConnector
+	if req.Execute {
+		if strings.TrimSpace(req.HostID) == "" || strings.TrimSpace(req.TargetMember) == "" {
+			writeError(w, http.StatusBadRequest, "host_id and target_member are required when execute=true")
+			return
 		}
+		hc = s.getHTTPConnector(w, r, req.HostID)
+		if hc == nil {
+			return
+		}
+	}
+	out := []row{}
+	migrated := 0
+	var execErrors []string
+	for _, inst := range req.Instances {
+		if !storageIsShared(inst.Driver) {
+			out = append(out, row{inst.Name, inst.Driver, "blocked", "local root disk cannot be moved by a maintenance evacuate"})
+			continue
+		}
+		if !req.Execute {
+			out = append(out, row{inst.Name, inst.Driver, "migrate", "use the storage migration path; do not call cluster evacuate for this disk"})
+			continue
+		}
+		proj := inst.Project
+		if proj == "" {
+			proj = "default"
+		}
+		op, err := hc.MigrateInstanceIntraCluster(r.Context(), proj, inst.Name, strings.TrimSpace(req.TargetMember), inst.Name, "", true, false)
+		if err != nil {
+			execErrors = append(execErrors, fmt.Sprintf("%s: %v", inst.Name, err))
+			out = append(out, row{inst.Name, inst.Driver, "failed", "migration failed: " + err.Error()})
+			continue
+		}
+		if op != nil && op.ID != "" {
+			if _, wErr := hc.WaitOperation(r.Context(), op.ID); wErr != nil {
+				execErrors = append(execErrors, fmt.Sprintf("%s: %v", inst.Name, wErr))
+				out = append(out, row{inst.Name, inst.Driver, "failed", "migration wait failed: " + wErr.Error()})
+				continue
+			}
+		}
+		migrated++
+		out = append(out, row{inst.Name, inst.Driver, "migrated", "migrated to " + req.TargetMember + " via intra-cluster live migration"})
+	}
+	if req.Execute {
+		auditStatus := "success"
+		httpCode := http.StatusOK
+		if len(execErrors) > 0 {
+			auditStatus = "failed"
+			httpCode = http.StatusBadGateway
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "maintenance.migrate.execute", "host", req.HostID+"/"+req.Member, auditStatus, map[string]any{
+			"target_member": req.TargetMember,
+			"migrated":      migrated,
+			"errors":        execErrors,
+		})
+		writeJSON(w, httpCode, map[string]any{
+			"member":        req.Member,
+			"target_member": req.TargetMember,
+			"executed":      true,
+			"migrated":      migrated,
+			"errors":        execErrors,
+			"instances":     out,
+		})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"member": req.Member, "executed": false, "instances": out})
 }

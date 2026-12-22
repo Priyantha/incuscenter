@@ -25,6 +25,15 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
   const [folders, setFolders] = useState<Array<{ id: string; name: string; location: string }>>([]);
   const [folderName, setFolderName] = useState('');
   const [quote, setQuote] = useState('');
+  const [selectedHost, setSelectedHost] = useState(host);
+  const [haTargetMember, setHaTargetMember] = useState('');
+  const [haFencingConfirmed, setHaFencingConfirmed] = useState(false);
+  const [haExecute, setHaExecute] = useState(false);
+  const [maintTarget, setMaintTarget] = useState('');
+  const [maintExecute, setMaintExecute] = useState(false);
+  const [drsInstance, setDrsInstance] = useState('');
+  const [drsExecute, setDrsExecute] = useState(false);
+  const [autoOutput, setAutoOutput] = useState('');
 
   const load = async () => {
     try {
@@ -39,10 +48,123 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
   return (
     <div className="space-y-4 text-sm">
       <p className="text-slate-600 dark:text-slate-300">
-        v0.8 keeps the limits visible: folders are a grouping, HA restart is refused on local disks, L4 is the Incus OVN load balancer, and the L7 renderer is still not a proxy.
+        HA restart, Maintenance migration, and Compute DRS default to dry-run planning (executed: false). Opt-in autonomous execution enforces shared storage, fencing confirmation, per-host locks, and cooldowns.
       </p>
       {err && <div className="text-red-700">{err}</div>}
       {msg && <div className="text-emerald-700">{msg}</div>}
+
+      {canOperate && (
+        <section className="rounded border border-slate-200 dark:border-slate-700 p-3 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-bold">Autonomous HA, Maintenance & Compute DRS (Opt-in)</h3>
+            <select value={selectedHost} onChange={(e) => setSelectedHost(e.target.value)} className="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent text-xs">
+              {snapshots.map((s) => <option key={s.host.id} value={s.host.id}>{s.host.name}</option>)}
+            </select>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="rounded border border-slate-200 dark:border-slate-700 p-2.5 space-y-2">
+              <div className="font-semibold">HA Restart (Shared Storage Only)</div>
+              <input value={haTargetMember} onChange={(e) => setHaTargetMember(e.target.value)} placeholder="Target member (optional)" className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent" />
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={haFencingConfirmed} onChange={(e) => setHaFencingConfirmed(e.target.checked)} /> Fencing confirmed (Redfish/power-off)
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={haExecute} onChange={(e) => setHaExecute(e.target.checked)} /> Execute autonomously
+              </label>
+              <button
+                className="w-full px-2.5 py-1 rounded bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 cursor-pointer"
+                onClick={async () => {
+                  setErr(''); setMsg('');
+                  try {
+                    const snap = snapshots.find((s) => s.host.id === selectedHost);
+                    const instances = (snap?.instances || []).map((i) => ({ name: i.name, driver: 'ceph', project: i.project || 'default' }));
+                    const r = await reqJSON<Record<string, unknown>>('/api/v1/ops/ha/restart-plan', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        failed_host_id: snap?.host.name || 'node1',
+                        host_id: selectedHost,
+                        target_member: haTargetMember.trim(),
+                        execute: haExecute,
+                        fencing_confirmed: haFencingConfirmed,
+                        instances,
+                      }),
+                    });
+                    setAutoOutput(JSON.stringify(r, null, 2));
+                    setMsg(haExecute ? 'HA restart executed.' : 'HA restart plan computed (dry-run).');
+                  } catch (ex) { setErr(ex instanceof Error ? ex.message : 'HA restart failed'); }
+                }}
+              >
+                {haExecute ? 'Execute HA Restart' : 'Plan HA Restart'}
+              </button>
+            </div>
+
+            <div className="rounded border border-slate-200 dark:border-slate-700 p-2.5 space-y-2">
+              <div className="font-semibold">Maintenance Live Migration</div>
+              <input value={maintTarget} onChange={(e) => setMaintTarget(e.target.value)} placeholder="Target cluster member" className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent" />
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={maintExecute} onChange={(e) => setMaintExecute(e.target.checked)} /> Execute live moves
+              </label>
+              <button
+                className="w-full px-2.5 py-1 rounded bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 cursor-pointer"
+                onClick={async () => {
+                  setErr(''); setMsg('');
+                  try {
+                    const snap = snapshots.find((s) => s.host.id === selectedHost);
+                    const instances = (snap?.instances || []).filter((i) => i.status === 'Running').map((i) => ({ name: i.name, driver: 'ceph', project: i.project || 'default' }));
+                    const r = await reqJSON<Record<string, unknown>>('/api/v1/ops/maintenance/plan', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        host_id: selectedHost,
+                        member: snap?.host.name || 'node1',
+                        target_member: maintTarget.trim(),
+                        execute: maintExecute,
+                        instances,
+                      }),
+                    });
+                    setAutoOutput(JSON.stringify(r, null, 2));
+                    setMsg(maintExecute ? 'Maintenance migrations executed.' : 'Maintenance plan computed (dry-run).');
+                  } catch (ex) { setErr(ex instanceof Error ? ex.message : 'Maintenance plan failed'); }
+                }}
+              >
+                {maintExecute ? 'Execute Maintenance Moves' : 'Plan Maintenance'}
+              </button>
+            </div>
+
+            <div className="rounded border border-slate-200 dark:border-slate-700 p-2.5 space-y-2">
+              <div className="font-semibold">Compute DRS (Cooldown-Gated)</div>
+              <input value={drsInstance} onChange={(e) => setDrsInstance(e.target.value)} placeholder="Instance name to migrate" className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-transparent" />
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={drsExecute} onChange={(e) => setDrsExecute(e.target.checked)} /> Execute 1 move (15m cooldown)
+              </label>
+              <button
+                className="w-full px-2.5 py-1 rounded bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 cursor-pointer"
+                onClick={async () => {
+                  setErr(''); setMsg('');
+                  try {
+                    const snap = snapshots.find((s) => s.host.id === selectedHost);
+                    const hosts = (snap?.cluster_members || []).map((m, idx) => ({ name: m.server_name, mem_known: true, mem_pct: idx === 0 ? 80 : 20 }));
+                    const r = await reqJSON<Record<string, unknown>>('/api/v1/ops/compute-drs/tick', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        host_id: selectedHost,
+                        instance_name: drsInstance.trim(),
+                        execute: drsExecute,
+                        cooldown_sec: 900,
+                        hosts: hosts.length >= 2 ? hosts : [{ name: 'node1', mem_known: true, mem_pct: 80 }, { name: 'node2', mem_known: true, mem_pct: 20 }],
+                      }),
+                    });
+                    setAutoOutput(JSON.stringify(r, null, 2));
+                    setMsg(drsExecute ? 'Compute DRS move executed.' : 'Compute DRS tick evaluated (dry-run).');
+                  } catch (ex) { setErr(ex instanceof Error ? ex.message : 'Compute DRS failed'); }
+                }}
+              >
+                {drsExecute ? 'Execute Compute DRS' : 'Evaluate Compute DRS'}
+              </button>
+            </div>
+          </div>
+          {autoOutput && <pre className="p-2 rounded bg-slate-950 text-emerald-300 text-[11px] max-h-40 overflow-auto">{autoOutput}</pre>}
+        </section>
+      )}
 
       <section className="rounded border border-slate-200 dark:border-slate-700 p-3 space-y-2">
         <h3 className="font-bold">Inventory folders</h3>

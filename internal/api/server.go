@@ -528,6 +528,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerK8sLifecycleRoutes(mux)
 	s.registerV080Routes(mux)
 	s.registerIncus78Routes(mux)
+	s.registerV010Routes(mux)
 
 	// Healthcheck
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
@@ -569,7 +570,7 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 
 // allowsLargeBody skips the 1 MiB JSON cap for routes that stream disk images or backup archives.
 func allowsLargeBody(p string) bool {
-	return strings.Contains(p, "/import") || strings.Contains(p, "/isos") || strings.Contains(p, "/proxmox/")
+	return strings.Contains(p, "/import") || strings.Contains(p, "/isos") || strings.Contains(p, "/proxmox/") || strings.Contains(p, "/images/upload")
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
