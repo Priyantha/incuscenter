@@ -176,7 +176,7 @@ export const MigrateModal: React.FC<MigrateModalProps> = ({
           <div>
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <ArrowRightLeft className="w-4 h-4 text-teal-600" />
-              Migrate Workload (vMotion) — <span className="font-mono text-teal-800">{instance.name}</span>
+              Migrate Workload — <span className="font-mono text-teal-800">{instance.name}</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               Source: <span className="font-semibold text-slate-700">{sourceSnapshot.host.name}</span>
@@ -335,7 +335,7 @@ export const MigrateModal: React.FC<MigrateModalProps> = ({
                 },
                 {
                   id: 'live' as MigrationMode,
-                  title: 'Live Migration (vMotion)',
+                  title: 'Live Migration',
                   sub: 'Zero-downtime QEMU live RAM + disk cutover for VMs (requires migration.stateful=true).',
                 },
                 {

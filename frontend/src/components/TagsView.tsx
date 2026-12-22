@@ -65,7 +65,7 @@ export const TagsView: React.FC<TagsViewProps> = ({ userRole }) => {
             <Tag className="w-5 h-5 text-teal-600" /> Tag Categories &amp; Metadata
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Organize hosts and workloads with vCenter-style tag categories. Single-cardinality categories enforce at most
+            Organize hosts and workloads with structured tag categories. Single-cardinality categories enforce at most
             one value per object (e.g. Environment, Cost Center, SLA Tier).
           </p>
         </div>

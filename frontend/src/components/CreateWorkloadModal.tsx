@@ -407,7 +407,7 @@ export const CreateWorkloadModal: React.FC<CreateWorkloadModalProps> = ({ snapsh
               <>
                 <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-slate-800">
                   <input type="checkbox" checked={statefulMig} onChange={(e) => setStatefulMig(e.target.checked)} />
-                  Enable Live vMotion (`migration.stateful=true`)
+                  Enable Stateful Live Migration (`migration.stateful=true`)
                 </label>
                 <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-slate-800">
                   <input type="checkbox" checked={secureBoot} onChange={(e) => setSecureBoot(e.target.checked)} />

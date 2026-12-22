@@ -269,7 +269,7 @@ export const V080ParityPanel: React.FC<Props> = ({ snapshots, userRole }) => {
 
       <section className="rounded border border-slate-200 dark:border-slate-700 p-3 space-y-2">
         <h3 className="font-bold">Chargeback quote</h3>
-        <p className="text-slate-500">Hours times the default rate card. Not a VCF cost engine.</p>
+        <p className="text-slate-500">Hours times the default rate card. Simple rate-card estimator.</p>
         {canOperate && (
           <button className="px-3 py-1 rounded border border-slate-300 dark:border-slate-600 cursor-pointer" onClick={async () => {
             setErr('');

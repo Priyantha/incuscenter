@@ -578,7 +578,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
             <button
               disabled={!canOperate || busy}
               onClick={() => setShowMigrate(true)}
-              title="Migrate or clone this workload to another host or cluster member (vMotion)"
+              title="Migrate or clone this workload to another host or cluster member"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-teal-300 bg-teal-50 hover:bg-teal-100 disabled:opacity-40 text-teal-800 cursor-pointer"
             >
               <ArrowRightLeft className="w-3.5 h-3.5" /> Migrate
@@ -1445,7 +1445,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
                       }}
                       className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold cursor-pointer"
                     >
-                      vMotion Stateful: {inst.expanded_config['migration.stateful'] === 'true' ? 'Enabled' : 'Disabled'}
+                      Stateful Live Migration: {inst.expanded_config['migration.stateful'] === 'true' ? 'Enabled' : 'Disabled'}
                     </button>
                   </>
                 )}

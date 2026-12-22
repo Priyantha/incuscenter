@@ -128,7 +128,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-700 pb-3">
         <div className="flex flex-wrap gap-2">
           {[
-            { id: 'svmotion', label: 'Live Storage vMotion' },
+            { id: 'svmotion', label: 'Live Storage Migration' },
             { id: 'ha', label: 'Control-Plane HA' },
             { id: 'rpools', label: 'Resource Pools' },
             { id: 'sdrs', label: 'Advanced Storage DRS' },
@@ -170,7 +170,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
       {subtab === 'svmotion' && (
         <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 space-y-4">
           <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Live Storage vMotion (Datastore Migration)</h3>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Live Storage Migration (Storage Pool Move)</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Live pool changes require a stateful VM and a different online member. Stop containers or same-host workloads before moving storage.
             </p>
@@ -223,7 +223,7 @@ export function V060EnterprisePanel({ snapshots, userRole, onRefreshTasks }: Pro
                 disabled={!svHost || svBlocked || !svTargetPool}
                 className="px-3 py-1.5 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
               >
-                Execute Storage vMotion
+                Execute Storage Migration
               </button>
             </div>
           )}
