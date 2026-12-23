@@ -1,5 +1,10 @@
 # IncusCenter
 
+> $${\color{red}IMPORTANT}$$ Development will have a short pauze during the Holiday season, development will resume at the end of January 2027..
+> 
+
+> 
+> 
 **A self-hosted, single-binary multi-host management plane for [Incus 7.x](https://linuxcontainers.org/incus/), [IncusOS](https://linuxcontainers.org/incus-os/), and LXD.**
 
 IncusCenter brings unified multi-host & multi-cluster inventory, real-time & historical telemetry, live compute & storage migration, Storage DRS, Control-Plane HA, OCI/Docker & Compose lifecycle management, Managed Kubernetes (`k3s` & `Talos Linux`), OVN Tenant VPCs, a Unified Backup & Restore Center, and RBAC/OIDC/2FA — packaged as a **single static Go binary** (`CGO_ENABLED=0`) with an embedded React UI and SQLite or PostgreSQL 17 backend.
@@ -149,3 +154,5 @@ curl -fsSL https://raw.githubusercontent.com/Priyantha/incuscenter/main/scripts/
 ## License
 
 Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for full details.
+
+
