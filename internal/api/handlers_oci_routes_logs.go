@@ -13,6 +13,7 @@ import (
 	"incuscenter/internal/auth"
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/incus"
+	"incuscenter/internal/outbound"
 )
 
 var reSafeDomain = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]{1,250}$`)
@@ -465,6 +466,9 @@ func (s *Server) handleCreateLogForwarder(w http.ResponseWriter, r *http.Request
 	}
 	if req.TargetType != "loki" {
 		req.TargetType = "syslog"
+	} else if err := outbound.Check(req.Endpoint); err != nil {
+		writeError(w, http.StatusBadRequest, "loki endpoint blocked by outbound SSRF policy: "+err.Error())
+		return
 	}
 	idHex, _ := crypto.RandomHex(6)
 	id := "logf-" + idHex
@@ -496,9 +500,13 @@ func (s *Server) handleApplyLogForwarder(w http.ResponseWriter, r *http.Request)
 
 	if tType == "loki" {
 		// Push a real test log batch to Grafana Loki /loki/api/v1/push
-		pushURL := strings.TrimRight(endpoint, "/")
+		pushURL := strings.TrimRight(strings.TrimSpace(endpoint), "/")
 		if !strings.HasSuffix(pushURL, "/loki/api/v1/push") {
 			pushURL += "/loki/api/v1/push"
+		}
+		if err := outbound.Check(pushURL); err != nil {
+			writeError(w, http.StatusBadRequest, "loki endpoint blocked by outbound SSRF policy: "+err.Error())
+			return
 		}
 		nowNs := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
 		payload, _ := json.Marshal(map[string]any{
@@ -515,7 +523,16 @@ func (s *Server) handleApplyLogForwarder(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+		lokiClient := &http.Client{
+			Timeout: 8 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return fmt.Errorf("too many redirects")
+				}
+				return outbound.Check(req.URL.String())
+			},
+		}
+		resp, err := lokiClient.Do(req)
 		if err != nil {
 			_, _ = s.db.ExecContext(r.Context(), `UPDATE log_forwarders SET last_status = ? WHERE id = ?`, "error: "+err.Error(), id)
 			writeError(w, http.StatusBadGateway, err.Error())

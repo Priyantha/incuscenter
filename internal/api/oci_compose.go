@@ -13,6 +13,7 @@ import (
 	"incuscenter/internal/compose"
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/incus"
+	"incuscenter/internal/outbound"
 )
 
 // OCIRevisionRecord stores immutable provenance and readiness probe status for a deployed OCI app (RG07, BE05).
@@ -114,6 +115,13 @@ func (s *Server) handleOCIDeploy(w http.ResponseWriter, r *http.Request) {
 	if spec.Name == "" || spec.Repository == "" {
 		writeError(w, http.StatusBadRequest, "name and repository are required")
 		return
+	}
+	spec.ProbeURL = strings.TrimSpace(spec.ProbeURL)
+	if spec.ProbeURL != "" {
+		if err := outbound.Check(spec.ProbeURL); err != nil {
+			writeError(w, http.StatusBadRequest, "probe_url blocked by outbound SSRF policy: "+err.Error())
+			return
+		}
 	}
 	if spec.Project == "" {
 		spec.Project = "default"
@@ -269,8 +277,13 @@ func (s *Server) handleProbeOCIRevision(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "revision not found")
 		return
 	}
-	if strings.TrimSpace(probeURL) == "" {
+	probeURL = strings.TrimSpace(probeURL)
+	if probeURL == "" {
 		writeError(w, http.StatusBadRequest, "no readiness probe URL configured for this application")
+		return
+	}
+	if err := outbound.Check(probeURL); err != nil {
+		writeError(w, http.StatusBadRequest, "probe_url blocked by outbound SSRF policy: "+err.Error())
 		return
 	}
 
@@ -281,7 +294,15 @@ func (s *Server) handleProbeOCIRevision(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("too many redirects")
+			}
+			return outbound.Check(req.URL.String())
+		},
+	}
 	now := time.Now().UTC()
 	status := "ready"
 	detail := ""

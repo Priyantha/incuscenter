@@ -5,12 +5,12 @@
 IncusCenter brings unified multi-host & multi-cluster inventory, real-time & historical telemetry, live compute & storage migration, Storage DRS, Control-Plane HA, OCI/Docker & Compose lifecycle management, Managed Kubernetes (`k3s` & `Talos Linux`), OVN Tenant VPCs, a Unified Backup & Restore Center, and RBAC/OIDC/2FA — packaged as a **single static Go binary** (`CGO_ENABLED=0`) with an embedded React UI and SQLite or PostgreSQL 17 backend.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-teal.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.10.2-087363.svg)](https://github.com/Priyantha/incuscenter/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.10.3-087363.svg)](https://github.com/Priyantha/incuscenter/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.26%2B%20%7C%201.27-00ADD8.svg)](https://go.dev/)
 [![Incus](https://img.shields.io/badge/Incus-7.8%20%2F%20IncusOS-087363.svg)](https://linuxcontainers.org/incus/)
 [![Roadmap](https://img.shields.io/badge/Public-Roadmap-slate.svg)](ROADMAP.md)
 
-> **What's next?** See our **[Public Roadmap](ROADMAP.md)** and the **[v0.10.2 Release Notes](docs/releases/v0.10.2.md)**.
+> **What's next?** See our **[Public Roadmap](ROADMAP.md)** and the **[v0.10.3 Release Notes](docs/releases/v0.10.3.md)**.
 
 ---
 
@@ -132,7 +132,7 @@ curl -fsSL https://raw.githubusercontent.com/Priyantha/incuscenter/main/scripts/
 
 ## Documentation
 - **[Public Roadmap](ROADMAP.md)** — shipped milestones, `v0.11.0` / `v1.0.0` plans & explicit non-goals
-- **[Latest Release Notes (`v0.10.2`)](docs/releases/v0.10.2.md)**
+- **[Latest Release Notes (`v0.10.3`)](docs/releases/v0.10.3.md)**
 - **[Incus 7.8 Day-1 Support](docs/incus-7.8-support.md)**
 - **[Control-Plane HA & Storage Operations](docs/control-plane-storage.md)**
 - **[PostgreSQL 17 Backend Guide](docs/database-postgresql.md)**
