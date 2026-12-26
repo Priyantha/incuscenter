@@ -1779,6 +1779,8 @@ func (c *HTTPConnector) DialOperationWebSocket(ctx context.Context, opID, secret
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
+		ReadBufferSize:   65536,
+		WriteBufferSize:  65536,
 	}
 	if tr, ok := c.client.Transport.(*http.Transport); ok {
 		dialer.NetDialContext = tr.DialContext

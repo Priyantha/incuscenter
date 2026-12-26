@@ -226,6 +226,17 @@ var wsUpgrader = websocket.Upgrader{
 	},
 }
 
+// vgaWSUpgrader negotiates the "binary" subprotocol requested by spice-html5 / spice-client
+// while still allowing plain WebSocket upgrades for the Incus VGA control channel.
+var vgaWSUpgrader = websocket.Upgrader{
+	ReadBufferSize:  65536,
+	WriteBufferSize: 65536,
+	Subprotocols:    []string{"binary"},
+	CheckOrigin: func(r *http.Request) bool {
+		return true
+	},
+}
+
 func (s *Server) handleInstanceExecWS(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	hostID := r.PathValue("id")
