@@ -374,7 +374,7 @@ func (s *Server) handleVGAChannelWS(w http.ResponseWriter, r *http.Request) {
 	if hc == nil {
 		return
 	}
-	clientWS, err := wsUpgrader.Upgrade(w, r, nil)
+	clientWS, err := vgaWSUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -382,6 +382,11 @@ func (s *Server) handleVGAChannelWS(w http.ResponseWriter, r *http.Request) {
 
 	incusWS, err := hc.DialOperationWebSocket(r.Context(), opID, secret)
 	if err != nil {
+		_ = clientWS.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "upstream VGA socket failed"),
+			time.Now().Add(2*time.Second),
+		)
 		return
 	}
 	defer incusWS.Close()
@@ -396,7 +401,7 @@ func (s *Server) handleVGAChannelWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
-				if wErr := clientWS.WriteMessage(websocket.BinaryMessage, data); wErr != nil {
+				if wErr := clientWS.WriteMessage(mt, data); wErr != nil {
 					return
 				}
 			}
@@ -408,11 +413,12 @@ func (s *Server) handleVGAChannelWS(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
-			if wErr := incusWS.WriteMessage(websocket.BinaryMessage, data); wErr != nil {
+			if wErr := incusWS.WriteMessage(mt, data); wErr != nil {
 				break
 			}
 		}
 	}
+	_ = incusWS.Close()
 	<-done
 }
 

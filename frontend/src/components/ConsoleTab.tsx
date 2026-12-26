@@ -30,11 +30,14 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
   const wsRef = useRef<WebSocket | null>(null);
   const dataDispRef = useRef<{ dispose: () => void } | null>(null);
   const spiceRef = useRef<SpiceMainConn | null>(null);
+  const vgaControlWsRef = useRef<WebSocket | null>(null);
   const spiceScreenRef = useRef<HTMLDivElement | null>(null);
+  const spiceViewportRef = useRef<HTMLDivElement | null>(null);
   const [mode, setMode] = useState<'exec' | 'serial' | 'bootlog' | 'instlogs' | 'vga'>('exec');
   const [shell, setShell] = useState('auto');
   const [connected, setConnected] = useState(false);
   const [vgaConnected, setVgaConnected] = useState(false);
+  const [vgaAgentActive, setVgaAgentActive] = useState(false);
   const [vgaStatus, setVgaStatus] = useState('');
   const [bootLog, setBootLog] = useState('');
   const [loadingLog, setLoadingLog] = useState(false);
@@ -54,10 +57,36 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
       }
       spiceRef.current = null;
     }
+    if (vgaControlWsRef.current) {
+      try {
+        vgaControlWsRef.current.onclose = null;
+        vgaControlWsRef.current.onerror = null;
+        vgaControlWsRef.current.close();
+      } catch {
+        /* ignore */
+      }
+      vgaControlWsRef.current = null;
+    }
     if (spiceScreenRef.current) {
       spiceScreenRef.current.innerHTML = '';
+      spiceScreenRef.current.style.height = '';
+      spiceScreenRef.current.style.cursor = 'auto';
     }
     setVgaConnected(false);
+    setVgaAgentActive(false);
+  };
+
+  const fitGuestDisplay = () => {
+    const sc = spiceRef.current as (SpiceMainConn & { resize_window?: (id: number, w: number, h: number, depth: number, x: number, y: number) => void }) | null;
+    const vp = spiceViewportRef.current;
+    if (!sc || !vp || typeof sc.resize_window !== 'function') return;
+    const w = Math.max(800, Math.floor((vp.clientWidth - 16) / 8) * 8);
+    const h = Math.max(600, Math.floor((Math.max(vp.clientHeight, 600) - 16) / 8) * 8);
+    try {
+      sc.resize_window(0, w, h, 32, 0, 0);
+    } catch {
+      /* ignore if vdagent is not ready */
+    }
   };
 
   const connectVGA = async () => {
@@ -66,28 +95,73 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
     try {
       const sess = await api.createVGASession(hostId, instanceName, project);
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsBase = `${proto}//${window.location.host}/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(instanceName)}/console/vga-ws`;
+
+      // Incus requires the VGA control WebSocket to stay connected for the lifetime of the session.
+      if (sess.secret_control) {
+        setVgaStatus('Opening Incus VGA control channel...');
+        const ctrlQs = new URLSearchParams({ op: sess.operation_id, secret: sess.secret_control });
+        const ctrlWs = new WebSocket(`${wsBase}?${ctrlQs.toString()}`);
+        vgaControlWsRef.current = ctrlWs;
+
+        await new Promise<void>((resolve, reject) => {
+          const timer = window.setTimeout(() => reject(new Error('Timed out opening VGA control channel')), 10000);
+          ctrlWs.onopen = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          ctrlWs.onerror = () => {
+            window.clearTimeout(timer);
+            reject(new Error('Failed to open VGA control WebSocket'));
+          };
+          ctrlWs.onclose = (ev) => {
+            window.clearTimeout(timer);
+            reject(new Error(`VGA control WebSocket closed before ready (code ${ev.code})`));
+          };
+        });
+
+        ctrlWs.onclose = () => {
+          if (vgaControlWsRef.current === ctrlWs) {
+            vgaControlWsRef.current = null;
+            setVgaConnected(false);
+            setVgaAgentActive(false);
+            setVgaStatus('VGA session ended by host');
+          }
+        };
+        ctrlWs.onerror = () => {
+          setVgaStatus('VGA control channel error');
+        };
+      }
+
       const qs = new URLSearchParams({ op: sess.operation_id, secret: sess.secret_io });
-      const uri = `${proto}//${window.location.host}/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(instanceName)}/console/vga-ws?${qs.toString()}`;
+      const uri = `${wsBase}?${qs.toString()}`;
       setVgaStatus('Connecting SPICE display channel...');
       const sc = new SpiceMainConn({
         uri,
         screen_id: `spice-screen-${hostId}-${instanceName}`,
         password: '',
+        scale_view: false,
         onsuccess: () => {
           setVgaConnected(true);
           setVgaStatus('SPICE/VGA connected');
+          window.setTimeout(() => {
+            const canvas = spiceScreenRef.current?.querySelector('canvas');
+            canvas?.focus?.();
+          }, 150);
         },
         onerror: (err: unknown) => {
           setVgaConnected(false);
+          setVgaAgentActive(false);
           setVgaStatus(`SPICE error: ${err instanceof Error ? err.message : String(err)}`);
         },
         onagent: () => {
+          setVgaAgentActive(true);
           setVgaStatus('SPICE/VGA connected (VDAGENT active)');
         },
       });
       spiceRef.current = sc;
     } catch (err) {
-      setVgaConnected(false);
+      disconnectVGA();
       setVgaStatus(err instanceof Error ? err.message : 'Failed to start SPICE/VGA session');
     }
   };
@@ -446,7 +520,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
             <div className="flex items-center gap-2">
               <span className={`w-2 h-2 rounded-full ${vgaConnected ? 'bg-emerald-400' : 'bg-slate-500'}`} />
               <span className="text-slate-300 font-medium">
-                {vgaStatus || 'Click Connect to open the browser SPICE/VGA graphical console'}
+                {vgaStatus || 'Click Connect VGA to open the browser SPICE graphical console'}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -461,6 +535,16 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
                 </button>
               ) : (
                 <>
+                  {vgaAgentActive && (
+                    <button
+                      type="button"
+                      onClick={fitGuestDisplay}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+                      title="Resize guest desktop to match viewport (requires spice-vdagent)"
+                    >
+                      <Monitor className="w-3.5 h-3.5" /> Fit Display
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -481,7 +565,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => spiceScreenRef.current?.requestFullscreen?.()}
+                    onClick={() => spiceViewportRef.current?.requestFullscreen?.()}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
                     title="Fullscreen"
                   >
@@ -499,10 +583,19 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
             </div>
           </div>
           <div
-            id={`spice-screen-${hostId}-${instanceName}`}
-            ref={spiceScreenRef}
-            className="min-h-[520px] w-full flex items-center justify-center overflow-auto bg-[#0b1622] p-2"
-          />
+            ref={spiceViewportRef}
+            onClick={() => {
+              const canvas = spiceScreenRef.current?.querySelector('canvas');
+              canvas?.focus?.();
+            }}
+            className="min-h-[540px] max-h-[78vh] w-full overflow-auto bg-[#0b1622] p-2 text-center"
+          >
+            <div
+              id={`spice-screen-${hostId}-${instanceName}`}
+              ref={spiceScreenRef}
+              className="relative inline-block leading-none text-left align-top"
+            />
+          </div>
         </div>
       )}
     </div>
